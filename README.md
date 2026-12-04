@@ -1,0 +1,169 @@
+# 希夷（XiyiML）v0.1.0-alpha
+
+**简体中文** · [English](README.en.md)
+
+希夷是用纯 Rust 构建的人工智能研究框架，在 CPU 上提供张量、自动求导、模型训练和推理。运行库零第三方依赖，禁止使用 `unsafe`。默认权重格式为 **SafeTensors**。
+
+## 选择下载文件
+
+| 想做什么 | 下载什么 |
+| --- | --- |
+| 在 Windows x86_64 安装命令行工具 | `xiyiml-0.1.0-alpha-windows-x86_64.msi` |
+| 在 Ubuntu 或 Debian x86_64 安装 | `xiyiml_0.1.0~alpha-1_amd64.deb` |
+| 免安装运行 | Windows 的 `-portable.zip` 或 Linux 的 `.tar.gz` 便携包，均附许可证。也可下载对应平台的单个可执行文件 |
+| 阅读、修改或直接编译框架和 CLI | `xiyiml-0.1.0-alpha-source.zip` |
+| 在现有 Rust 项目中使用库 | `xiyiml-0.1.0-alpha.crate` 或源码 ZIP |
+
+CLI 自带完整的 Rust 库源码和一个可运行的训练示例。运行 CLI、查看权重和试跑示例只需要对应平台的二进制。编译自己的 Rust 模型才需要 Rust 工具链。同目录的 `SHA256SUMS` 给出了发布文件的 SHA-256 校验值。
+
+## 1. 启动 CLI
+
+选择以下任一方式。命令中的 `$xiyi` 指向你选择的可执行文件。
+
+### Windows 安装包或免安装版
+
+双击 MSI 完成当前用户安装。在 PowerShell 中定位默认安装的程序。
+
+```powershell
+$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
+& $xiyi --version
+```
+
+使用便携 ZIP 时，在下载目录运行。
+
+```powershell
+Expand-Archive .\xiyiml-0.1.0-alpha-windows-x86_64-portable.zip -DestinationPath .\xiyiml-portable
+$xiyi = (Resolve-Path .\xiyiml-portable\xiyiml.exe).Path
+& $xiyi --version
+```
+
+下载单个 EXE 时，将 `$xiyi` 设为 `(Resolve-Path .\xiyiml-0.1.0-alpha-windows-x86_64.exe).Path`。MSI 可通过 Windows“已安装的应用”卸载。
+
+### Linux 安装包或免安装版
+
+在 Ubuntu 或 Debian 的下载目录安装本地 DEB，随后可以从任意目录使用 `xiyiml`。
+
+```sh
+sudo apt install ./xiyiml_0.1.0~alpha-1_amd64.deb
+xiyi=xiyiml
+"$xiyi" --version
+```
+
+便携版是静态 x86_64 Linux 程序，也可在 Alpine 上运行。
+
+```sh
+tar -xzf xiyiml-0.1.0-alpha-linux-x86_64.tar.gz
+xiyi="$PWD/xiyiml-0.1.0-alpha-linux-x86_64/xiyiml"
+"$xiyi" --version
+```
+
+如果下载的是单文件，在该文件所在目录运行。
+
+```sh
+chmod +x xiyiml-0.1.0-alpha-linux-x86_64
+xiyi="$PWD/xiyiml-0.1.0-alpha-linux-x86_64"
+"$xiyi" --version
+```
+
+卸载 DEB 使用 `sudo apt remove xiyiml`。你创建的项目和权重属于自己的工作目录。
+
+### 从源码直接构建并启动
+
+解压源码 ZIP，进入 `xiyiml-0.1.0-alpha` 目录。项目采用 Rust 2024 edition，固定工具链为 Rust 1.100.1。首次编译前安装 rustup。Windows 还需要 MSVC 构建工具及 Windows SDK，Ubuntu 最小安装可用 `sudo apt install gcc libc6-dev` 准备链接器和开发文件。[安装 rustup](https://rustup.rs/) · [Windows 构建工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+
+```sh
+rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+cargo build --release --locked --offline
+cargo build --release --locked --offline --manifest-path cli/Cargo.toml
+cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- --version
+cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo train from-source.safetensors
+cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo predict from-source.safetensors
+```
+
+这些命令依次构建库和 CLI，显示版本 `XiyiML 0.1.0-alpha`，再从源码启动训练和推理。首次运行会生成 `from-source.safetensors`，预测输出为 `5.0000`。使用 Cargo 默认输出目录时，Windows PowerShell 中设置 `$xiyi = (Resolve-Path .\cli\target\release\xiyiml.exe).Path`，Linux 中设置 `xiyi="$PWD/cli/target/release/xiyiml"`。
+
+## 2. 训练、查看权重、独立推理
+
+在可写目录运行下列三条命令。内置示例使用三个样本拟合 `y = 2x + 1`，以 SGD 训练线性层，将参数写入新文件，然后在另一个进程里重建模型、加载权重并预测 `x = 2`。
+
+**Windows PowerShell**
+
+```powershell
+& $xiyi demo train demo.safetensors
+& $xiyi inspect demo.safetensors
+& $xiyi demo predict demo.safetensors
+```
+
+**Linux**
+
+```sh
+"$xiyi" demo train demo.safetensors
+"$xiyi" inspect demo.safetensors
+"$xiyi" demo predict demo.safetensors
+```
+
+`inspect` 只读取 SafeTensors 文件头。这个模型含有 `bias`（F64，形状 `[1]`）和 `weight`（F64，形状 `[1, 1]`），最后的预测值为 **`5.0000`**。重复训练时请换用新文件名，`demo train` 会保护已有文件。`demo predict` 使用内置线性模型的结构，`inspect` 也可查看其他兼容权重文件。使用 `--help` 查看命令，`--license` 查看许可证全文。
+
+## 3. 创建自己的离线 Rust 项目
+
+在可写目录创建一个新项目。Windows 用 `& $xiyi new my-model`，Linux 用 `"$xiyi" new my-model`。安装好上文的 Rust 工具链后运行。
+
+```sh
+cd my-model
+cargo run --offline
+```
+
+应用会生成 `linear.safetensors` 并输出 `5.0000`。`src/model.rs` 定义训练数据、线性层、SGD 和推理逻辑，`src/main.rs` 负责保存与加载。可以从这里修改模型。完整库在 `vendor/xiyiml/`，通过相对路径引用，整个项目可以移动，也可在卸载 CLI 后继续构建。
+
+## 4. 接入已有 Rust 应用
+
+将源码 ZIP 解压到应用的同级目录，也可用 `tar -xf xiyiml-0.1.0-alpha.crate` 解出同名库目录。在应用的 `Cargo.toml` 中将以下依赖项合入已有的 `[dependencies]` 节。目录位置不同时调整 `path`。
+
+```toml
+[dependencies]
+xiyiml = { path = "../xiyiml-0.1.0-alpha", version = "=0.1.0-alpha" }
+```
+
+要在自己的应用中使用第 2 步的训练结果，将 `demo.safetensors` 放到应用根目录，创建 `examples/predict.rs`，写入以下代码。
+
+```rust
+use xiyiml::nn::{Linear, ModuleExt};
+use xiyiml::random::Rng;
+use xiyiml::{Result, Tensor, train};
+
+fn main() -> Result<()> {
+    let mut layer = Linear::new(1, 1, true, &mut Rng::new(0))?;
+    layer.load_for_inference("demo.safetensors")?;
+    let input = Tensor::new(vec![2.0], vec![1, 1])?;
+    let prediction = train::predict(&mut layer, &input)?;
+    println!("{:.4}", prediction.data()[0]);
+    Ok(())
+}
+```
+
+在应用根目录运行 `cargo run --offline --example predict`，应得到 `5.0000`。这里的 `[1, 1]` 表示一个样本、一个输入特征。
+
+保存模型使用 `save_weights`，加载时先构建参数名称、形状和数据类型匹配的模型。`Tensor::new` 与 `Linear::new` 默认使用 F64。使用 F32 时，输入、目标及训练和推理模型都应选择 F32。要恢复优化器和训练进度，使用 `checkpoint::save_training_checkpoint_with_metadata` 保存完整检查点。
+
+在解压后的框架目录运行以下命令，可以直接体验 F32 权重部署，并生成本地 API 手册。
+
+```sh
+cargo run --release --locked --offline --example deploy_weights -- export model.safetensors
+cargo run --release --locked --offline --example deploy_weights -- predict model.safetensors
+cargo doc --locked --offline --no-deps --open
+```
+
+## CPU 能力
+
+| 范围 | 当前实现 |
+| --- | --- |
+| 张量与求导 | F16、BF16、F32、F64、I64、Bool，视图、广播、反向求导、Jacobian、Hessian 和向量积 |
+| 建模 | 线性层、卷积、归一化、嵌入、循环网络、注意力与 Transformer，以及变长序列和 KV 缓存 |
+| 训练 | SGD、Adam、AdamW 等优化器，学习率调度、混合精度、数据加载、梯度累积、验证、早停与断点续训 |
+| 推理与研究工具 | SafeTensors 权重互换、INT8 量化、CPU 性能分析、稀疏运算、线性代数、FFT 与概率分布 |
+
+批训练和早停可参考回归示例，跨进程部署可参考权重示例。[回归训练](examples/regression.rs) · [权重部署](examples/deploy_weights.rs)
+
+## 许可证
+
+希夷采用 Apache License 2.0。[许可证全文](LICENSE)

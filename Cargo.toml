@@ -1,0 +1,35 @@
+[package]
+name = "xiyiml"
+version = "0.1.0-alpha"
+edition = "2024"
+rust-version = "1.100"
+description = "希夷（XiyiML）是一套使用安全 Rust 构建的人工智能研究框架。"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["machine-learning", "autograd", "ai", "tensor", "cpu"]
+categories = ["science", "mathematics", "algorithms"]
+include = [
+    "/src/**",
+    "/examples/deploy_weights.rs",
+    "/examples/regression.rs",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/rust-toolchain.toml",
+    "/README.md",
+    "/README.en.md",
+    "/LICENSE",
+]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
