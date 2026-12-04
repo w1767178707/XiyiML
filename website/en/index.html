@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="description" data-content-en="XiyiML is an AI research framework for CPUs, written in pure Rust. Explore model training, automatic differentiation, and SafeTensors inference." content="XiyiML is an AI research framework for CPUs, written in pure Rust. Explore model training, automatic differentiation, and SafeTensors inference.">
+  <link rel="canonical" href="https://w1767178707.github.io/XiyiML/en/">
+  <link rel="alternate" hreflang="zh-CN" href="https://w1767178707.github.io/XiyiML/">
+  <link rel="alternate" hreflang="en" href="https://w1767178707.github.io/XiyiML/en/">
+  <link rel="alternate" hreflang="x-default" href="https://w1767178707.github.io/XiyiML/">
+  <title data-en="XiyiML · AI research in pure Rust">XiyiML · AI research in pure Rust</title>
+  <link rel="icon" href="../mark.png" type="image/png">
+  <link rel="preload" href="../fonts/dm-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../style.css">
+  <noscript><style>.gallery canvas,.canvas-wrap,.plot-controls,.choices,.os-picker{display:none}.workbench,.gallery article{display:block}</style></noscript>
+  <script defer src="../site.js"></script>
+  <script defer src="../landscape.js"></script>
+  <script defer src="../gallery.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main" data-en="Skip to content">Skip to content</a>
+  <aside class="announcement"><a href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.0-alpha"><span data-en="XiyiML v0.1.0-alpha is available">XiyiML v0.1.0-alpha is available</span><strong data-en="Release notes">Release notes</strong></a></aside>
+  <header class="mast">
+    <div class="wrap mast-inner">
+      <a class="brand" href="#main" aria-label="XiyiML"><img src="../mark.png" alt="" width="33" height="33">XiyiML</a>
+      <nav aria-label="Navigation" data-aria-en="Navigation">
+        <a class="cap-nav" href="#capabilities" data-en="Capabilities">Capabilities</a>
+        <a href="#start" data-en="Quickstart">Quickstart</a>
+        <a href="#downloads" data-en="Downloads">Downloads</a>
+        <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/main/README.en.md" data-en="Guide">Guide</a>
+      </nav>
+      <div class="head-actions">
+        <a class="language" id="language" href="../" lang="zh-CN" aria-label="切换至简体中文">中文</a>
+        <a class="github" href="https://github.com/w1767178707/XiyiML">GitHub</a>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <img class="hero-image" src="../hero.webp" alt="" fetchpriority="high">
+      <div class="wrap intro">
+        <div class="hero-brand"><span class="pip"></span><span>希夷 · XiyiML</span></div>
+        <h1 id="hero-title"><span data-en="Build AI models">Build AI models</span><span data-en="in pure Rust.">in pure Rust.</span></h1>
+        <p class="lead" data-en="An open-source CPU framework for tensors, automatic differentiation, and training. Export SafeTensors weights and run inference in an independent application.">An open-source CPU framework for tensors, automatic differentiation, and training. Export SafeTensors weights and run inference in an independent application.</p>
+        <div class="hero-actions"><a class="btn solid" href="#start" data-en="Get started">Get started</a><a class="btn outline" href="#downloads" data-en="Download XiyiML">Download XiyiML</a></div>
+      </div>
+    </section>
+    <div class="spec-band"><div class="wrap specs">
+      <span><b>Rust 2024</b><small data-en="Edition">Edition</small></span>
+      <span><b data-en="Zero dependencies">Zero dependencies</b><small data-en="Core runtime">Core runtime</small></span>
+      <span><b>SafeTensors</b><small data-en="Default weights">Default weights</small></span>
+      <span><b>Apache 2.0</b><small data-en="Open source license">Open source license</small></span>
+    </div></div>
+    <section class="wrap capabilities" id="capabilities" aria-labelledby="cap-heading">
+      <header class="center-head"><h2 id="cap-heading" data-en="From model design to inference">From model design to inference</h2><p data-en="Explore three parts of the framework used in a CPU training workflow.">Explore three parts of the framework used in a CPU training workflow.</p></header>
+      <div class="gallery">
+        <article><canvas role="img" data-diagram="model" aria-label="Network with two inputs, eight hidden units, and two outputs" data-aria-en="Network with two inputs, eight hidden units, and two outputs"></canvas><div><h3 data-en="Define your model">Define your model</h3><p data-en="Compose layers in Sequential or implement Module for your own model.">Compose layers in Sequential or implement Module for your own model.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/tree/main/src/nn" data-en="Explore layers">Explore layers</a></div></article>
+        <article><canvas role="img" data-diagram="gradient" aria-label="Hyperbolic tangent and its derivative" data-aria-en="Hyperbolic tangent and its derivative"></canvas><div><h3 data-en="Differentiate and train">Differentiate and train</h3><p data-en="Backpropagate the loss and update parameters with SGD, Adam, or AdamW.">Backpropagate the loss and update parameters with SGD, Adam, or AdamW.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/main/examples/regression.rs" data-en="Training example">Training example</a></div></article>
+        <article><canvas role="img" data-diagram="weights" aria-label="An F32 weight matrix and bias stored together" data-aria-en="An F32 weight matrix and bias stored together"></canvas><div><h3 data-en="Deploy model weights">Deploy model weights</h3><p data-en="Export named parameters as SafeTensors and load them into a matching model.">Export named parameters as SafeTensors and load them into a matching model.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/main/examples/deploy_weights.rs" data-en="Inference example">Inference example</a></div></article>
+      </div>
+    </section>
+    <section class="lab-section" id="lab" aria-labelledby="lab-heading"><div class="wrap lab-grid">
+      <div class="lab-copy"><span class="lab-tag" data-en="Interactive demo">Interactive demo</span><h2 id="lab-heading" data-en="See how a model learns">See how a model learns</h2><p data-en="Fit y = 2x + 1 to three samples. Move the slider to see each weight update and the corresponding change in mean squared error.">Fit y = 2x + 1 to three samples. Move the slider to see each weight update and the corresponding change in mean squared error.</p><a class="textlink" href="#start" data-en="Run the Rust training example">Run the Rust training example</a></div>
+      <figure class="instrument">
+        <figcaption><span class="plot-title"><i class="plot-mark" aria-hidden="true"></i><span data-en="Loss landscape">Loss landscape</span></span><details class="plot-info"><summary><span class="plot-id">MSE (w, b)</span><span class="info-mark" aria-hidden="true">i</span><span class="sr" data-en="Model and training samples">Model and training samples</span></summary><p data-en="The model is y = wx + b. The three samples are (−1, −1), (0, 1) and (1, 3). Each step updates w and b using the gradient of mean squared error at a learning rate of 0.1.">The model is y = wx + b. The three samples are (−1, −1), (0, 1) and (1, 3). Each step updates w and b using the gradient of mean squared error at a learning rate of 0.1.</p></details></figcaption>
+        <div class="canvas-wrap"><canvas id="surface" role="img" aria-label="Mean squared error of a linear model, minimized at weight 2 and bias 1." data-aria-en="Mean squared error of a linear model, minimized at weight 2 and bias 1.">MSE = ⅔(w − 2)² + (b − 1)²</canvas></div>
+        <div class="plot-readings"><span><b>LOSS</b><output id="metric-loss">1.8639</output></span><span><b>w</b><output id="metric-w">0.533</output></span><span><b>b</b><output id="metric-b">0.345</output></span></div>
+        <div class="plot-controls"><button id="play" type="button" aria-pressed="false" aria-label="Play gradient descent" data-aria-en="Play gradient descent"><span data-play-icon aria-hidden="true">▶</span><span data-play-label data-en="Play">Play</span></button><label for="step" class="sr" data-en="Gradient descent step">Gradient descent step</label><input type="range" id="step" min="0" max="30" step="1" value="4"><span class="step-counter"><span data-en="Step">Step</span> <output id="epoch">04</output> / 30</span></div>
+        <noscript><p data-en="Three samples fit y = 2x + 1. Enable JavaScript to explore the loss surface.">Three samples fit y = 2x + 1. Enable JavaScript to explore the loss surface.</p></noscript>
+      </figure>
+    </div></section>
+    <section class="wrap section" id="start" aria-labelledby="start-heading">
+      <div class="section-head"><div><h2 id="start-heading" data-en="Run your first model">Run your first model</h2></div><a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/main/README.en.md" data-en="Read the full guide">Read the full guide</a></div>
+      <div class="workbench">
+        <div class="choices">
+          <div class="choice-head" data-en="Choose a starting point">Choose a starting point</div>
+          <div class="route-list" role="group" aria-label="Starting point" data-aria-en="Starting point">
+            <button class="route active" type="button" data-route="install" aria-pressed="true"><span data-en="Installer">Installer</span><small>MSI / DEB</small></button>
+            <button class="route" type="button" data-route="portable" aria-pressed="false"><span data-en="Portable binary">Portable binary</span><small>ZIP / TAR.GZ</small></button>
+            <button class="route" type="button" data-route="source" aria-pressed="false"><span data-en="Build from source">Build from source</span><small>RUST / CARGO</small></button>
+          </div>
+        </div>
+        <div class="command-pane">
+          <div class="terminal-top"><div role="group" class="os-picker" aria-label="Operating system" data-aria-en="Operating system"><button type="button" data-os="windows" aria-pressed="true">Windows</button><button type="button" data-os="linux" aria-pressed="false">Linux</button></div><button hidden id="copy" class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy">Copy</span></button></div>
+          <p id="instructions" data-en="Download and open the MSI. After installation, open PowerShell in a writable directory.">Download and open the MSI. After installation, open PowerShell in a writable directory.</p>
+          <pre tabindex="0"><code id="commands">$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
+&amp; $xiyi demo train demo.safetensors
+&amp; $xiyi inspect demo.safetensors
+&amp; $xiyi demo predict demo.safetensors</code></pre>
+          <div class="command-foot"><span><i class="tiny-line"></i><span data-en="Expected prediction">Expected prediction</span> <b>5.0000</b></span><a id="route-file" data-en="Download MSI" class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-windows-x86_64.msi">Download MSI</a></div>
+          <p id="copy-status" class="sr" role="status"></p>
+        </div>
+      </div>
+      <p class="model-note"><strong data-en="Your own model">Your own model</strong><span data-en="Run xiyiml new my-model to create a Rust project. Edit src/model.rs to change the layers and training data, then compile and run offline.">Run xiyiml new my-model to create a Rust project. Edit src/model.rs to change the layers and training data, then compile and run offline.</span> <a class="textlink model-doc" href="https://github.com/w1767178707/XiyiML/blob/main/README.en.md#3-create-an-offline-rust-project" data-en="Model tutorial">Model tutorial</a></p>
+    </section>
+    <section class="downloads" id="downloads" aria-labelledby="download-heading"><div class="wrap">
+      <div class="section-head"><div><h2 id="download-heading" data-en="Download XiyiML">Download XiyiML</h2></div><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.0-alpha" data-en="Release notes">Release notes</a></div>
+      <div class="file-grid">
+        <article><h3>Windows <small>x86_64</small></h3><p data-en="Per-user installer or standalone executable.">Per-user installer or standalone executable.</p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-windows-x86_64.msi" data-en="MSI installer">MSI installer</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-windows-x86_64-portable.zip" data-en="Portable ZIP">Portable ZIP</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-windows-x86_64.exe">EXE</a></div></article>
+        <article><h3>Linux <small>x86_64</small></h3><p data-en="DEB for Ubuntu and Debian, or a static binary.">DEB for Ubuntu and Debian, or a static binary.</p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml_0.1.0.alpha-1_amd64.deb" data-en="DEB installer">DEB installer</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-linux-x86_64.tar.gz">tar.gz</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-linux-x86_64" data-en="Static binary">Static binary</a></div></article>
+        <article><h3 data-en="Source &amp; library">Source &amp; library</h3><p data-en="Build the full CLI or use the library in a Rust project.">Build the full CLI or use the library in a Rust project.</p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-source.zip" data-en="Source ZIP">Source ZIP</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha.crate">.crate</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/SHA256SUMS">SHA256SUMS</a></div></article>
+      </div>
+    </div></section>
+  </main>
+  <footer class="wrap footer"><a class="brand" href="#main"><img src="../mark.png" alt="" width="25" height="25">XiyiML</a><div><a href="https://github.com/w1767178707/XiyiML/issues" data-en="Report an issue">Report an issue</a><a href="https://github.com/w1767178707/XiyiML/blob/main/LICENSE">Apache 2.0</a></div></footer>
+</body>
+</html>

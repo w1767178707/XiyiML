@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="description" data-content-en="XiyiML is an AI research framework for CPUs, written in pure Rust. Explore model training, automatic differentiation, and SafeTensors inference." content="希夷 XiyiML 是纯 Rust CPU 人工智能研究框架。探索损失曲面，构建模型，训练并导出 SafeTensors 权重。">
+  <link rel="canonical" href="https://w1767178707.github.io/XiyiML/">
+  <link rel="alternate" hreflang="zh-CN" href="https://w1767178707.github.io/XiyiML/">
+  <link rel="alternate" hreflang="en" href="https://w1767178707.github.io/XiyiML/en/">
+  <link rel="alternate" hreflang="x-default" href="https://w1767178707.github.io/XiyiML/">
+  <title data-en="XiyiML · AI research in pure Rust">希夷 XiyiML · 纯 Rust 人工智能研究框架</title>
+  <link rel="icon" href="./mark.png" type="image/png">
+  <link rel="preload" href="./fonts/dm-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./style.css">
+  <noscript><style>.gallery canvas,.canvas-wrap,.plot-controls,.choices,.os-picker{display:none}.workbench,.gallery article{display:block}</style></noscript>
+  <script defer src="./site.js"></script>
+  <script defer src="./landscape.js"></script>
+  <script defer src="./gallery.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main" data-en="Skip to content">跳至正文</a>
+  <aside class="announcement"><a href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.0-alpha"><span data-en="XiyiML v0.1.0-alpha is available">希夷 v0.1.0-alpha 已发布</span><strong data-en="Release notes">查看发行说明</strong></a></aside>
+  <header class="mast">
+    <div class="wrap mast-inner">
+      <a class="brand" href="#main" aria-label="希夷 XiyiML"><img src="./mark.png" alt="" width="33" height="33">XiyiML</a>
+      <nav aria-label="导航" data-aria-en="Navigation">
+        <a class="cap-nav" href="#capabilities" data-en="Capabilities">框架能力</a>
+        <a href="#start" data-en="Quickstart">快速开始</a>
+        <a href="#downloads" data-en="Downloads">下载</a>
+        <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/main/README.md" data-en="Guide">使用指南</a>
+      </nav>
+      <div class="head-actions">
+        <a class="language" id="language" href="./en/" lang="en" aria-label="Switch to English">EN</a>
+        <a class="github" href="https://github.com/w1767178707/XiyiML">GitHub</a>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <img class="hero-image" src="./hero.webp" alt="" fetchpriority="high">
+      <div class="wrap intro">
+        <div class="hero-brand"><span class="pip"></span><span>希夷 · XiyiML</span></div>
+        <h1 id="hero-title"><span data-en="Build AI models">构建人工智能模型</span><span data-en="in pure Rust.">用纯 Rust 训练与推理</span></h1>
+        <p class="lead" data-en="An open-source CPU framework for tensors, automatic differentiation, and training. Export SafeTensors weights and run inference in an independent application.">开源 CPU 人工智能研究框架，提供张量运算、自动求导与模型训练。用 SafeTensors 导出权重，在独立应用中完成推理。</p>
+        <div class="hero-actions"><a class="btn solid" href="#start" data-en="Get started">快速开始</a><a class="btn outline" href="#downloads" data-en="Download XiyiML">下载希夷</a></div>
+      </div>
+    </section>
+    <div class="spec-band"><div class="wrap specs">
+      <span><b>Rust 2024</b><small data-en="Edition">语言版本</small></span>
+      <span><b data-en="Zero dependencies">零第三方依赖</b><small data-en="Core runtime">核心运行库</small></span>
+      <span><b>SafeTensors</b><small data-en="Default weights">默认权重格式</small></span>
+      <span><b>Apache 2.0</b><small data-en="Open source license">开源许可证</small></span>
+    </div></div>
+    <section class="wrap capabilities" id="capabilities" aria-labelledby="cap-heading">
+      <header class="center-head"><h2 id="cap-heading" data-en="From model design to inference">从模型定义到独立推理</h2><p data-en="Explore three parts of the framework used in a CPU training workflow.">用同一套 Rust 接口搭建网络、求导训练和加载权重。</p></header>
+      <div class="gallery">
+        <article><canvas role="img" data-diagram="model" aria-label="两输入、八个隐藏单元、两输出的网络" data-aria-en="Network with two inputs, eight hidden units, and two outputs"></canvas><div><h3 data-en="Define your model">自定义网络</h3><p data-en="Compose layers in Sequential or implement Module for your own model.">用 Sequential 组合网络层，也可实现 Module 定义自己的模型。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/tree/main/src/nn" data-en="Explore layers">查看网络层</a></div></article>
+        <article><canvas role="img" data-diagram="gradient" aria-label="双曲正切函数及其导数曲线" data-aria-en="Hyperbolic tangent and its derivative"></canvas><div><h3 data-en="Differentiate and train">自动求导与训练</h3><p data-en="Backpropagate the loss and update parameters with SGD, Adam, or AdamW.">从损失开始反向传播，使用 SGD、Adam 或 AdamW 更新参数。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/main/examples/regression.rs" data-en="Training example">查看训练示例</a></div></article>
+        <article><canvas role="img" data-diagram="weights" aria-label="一个含 F32 权重矩阵和偏置的参数文件" data-aria-en="An F32 weight matrix and bias stored together"></canvas><div><h3 data-en="Deploy model weights">保存与加载权重</h3><p data-en="Export named parameters as SafeTensors and load them into a matching model.">默认将具名参数导出为 SafeTensors，在匹配的模型结构中加载。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/main/examples/deploy_weights.rs" data-en="Inference example">查看推理示例</a></div></article>
+      </div>
+    </section>
+    <section class="lab-section" id="lab" aria-labelledby="lab-heading"><div class="wrap lab-grid">
+      <div class="lab-copy"><span class="lab-tag" data-en="Interactive demo">交互演示</span><h2 id="lab-heading" data-en="See how a model learns">看看模型如何学习</h2><p data-en="Fit y = 2x + 1 to three samples. Move the slider to see each weight update and the corresponding change in mean squared error.">用三个样本拟合 y = 2x + 1。拖动滑块，观察每一步如何更新权重与偏置，以及均方误差怎样变化。</p><a class="textlink" href="#start" data-en="Run the Rust training example">运行 Rust 训练示例</a></div>
+      <figure class="instrument">
+        <figcaption><span class="plot-title"><i class="plot-mark" aria-hidden="true"></i><span data-en="Loss landscape">损失曲面</span></span><details class="plot-info"><summary><span class="plot-id">MSE (w, b)</span><span class="info-mark" aria-hidden="true">i</span><span class="sr" data-en="Model and training samples">模型与训练样本</span></summary><p data-en="The model is y = wx + b. The three samples are (−1, −1), (0, 1) and (1, 3). Each step updates w and b using the gradient of mean squared error at a learning rate of 0.1.">模型为 y = wx + b，样本为 (−1, −1)、(0, 1)、(1, 3)。每一步按均方误差的梯度更新 w 和 b，学习率为 0.1。</p></details></figcaption>
+        <div class="canvas-wrap"><canvas id="surface" role="img" aria-label="线性回归的均方误差曲面。最低点在权重 2、偏置 1。" data-aria-en="Mean squared error of a linear model, minimized at weight 2 and bias 1.">MSE = ⅔(w − 2)² + (b − 1)²</canvas></div>
+        <div class="plot-readings"><span><b>LOSS</b><output id="metric-loss">1.8639</output></span><span><b>w</b><output id="metric-w">0.533</output></span><span><b>b</b><output id="metric-b">0.345</output></span></div>
+        <div class="plot-controls"><button id="play" type="button" aria-pressed="false" aria-label="播放梯度下降" data-aria-en="Play gradient descent"><span data-play-icon aria-hidden="true">▶</span><span data-play-label data-en="Play">播放</span></button><label for="step" class="sr" data-en="Gradient descent step">梯度下降步数</label><input type="range" id="step" min="0" max="30" step="1" value="4"><span class="step-counter"><span data-en="Step">步数</span> <output id="epoch">04</output> / 30</span></div>
+        <noscript><p data-en="Three samples fit y = 2x + 1. Enable JavaScript to explore the loss surface.">三组样本拟合 y = 2x + 1。开启 JavaScript 可调节训练步数。</p></noscript>
+      </figure>
+    </div></section>
+    <section class="wrap section" id="start" aria-labelledby="start-heading">
+      <div class="section-head"><div><h2 id="start-heading" data-en="Run your first model">运行第一个模型</h2></div><a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/main/README.md" data-en="Read the full guide">阅读完整教程</a></div>
+      <div class="workbench">
+        <div class="choices">
+          <div class="choice-head" data-en="Choose a starting point">选择启动方式</div>
+          <div class="route-list" role="group" aria-label="启动方式" data-aria-en="Starting point">
+            <button class="route active" type="button" data-route="install" aria-pressed="true"><span data-en="Installer">安装包</span><small>MSI / DEB</small></button>
+            <button class="route" type="button" data-route="portable" aria-pressed="false"><span data-en="Portable binary">免安装二进制</span><small>ZIP / TAR.GZ</small></button>
+            <button class="route" type="button" data-route="source" aria-pressed="false"><span data-en="Build from source">从源码构建</span><small>RUST / CARGO</small></button>
+          </div>
+        </div>
+        <div class="command-pane">
+          <div class="terminal-top"><div role="group" class="os-picker" aria-label="操作系统" data-aria-en="Operating system"><button type="button" data-os="windows" aria-pressed="true">Windows</button><button type="button" data-os="linux" aria-pressed="false">Linux</button></div><button hidden id="copy" class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy">复制</span></button></div>
+          <p id="instructions" data-en="Download and open the MSI. After installation, open PowerShell in a writable directory.">下载并双击 MSI。安装完成后，在可写目录打开 PowerShell。</p>
+          <pre tabindex="0"><code id="commands">$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
+&amp; $xiyi demo train demo.safetensors
+&amp; $xiyi inspect demo.safetensors
+&amp; $xiyi demo predict demo.safetensors</code></pre>
+          <div class="command-foot"><span><i class="tiny-line"></i><span data-en="Expected prediction">预期预测值</span> <b>5.0000</b></span><a id="route-file" data-en="Download MSI" class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-windows-x86_64.msi">下载 MSI</a></div>
+          <p id="copy-status" class="sr" role="status"></p>
+        </div>
+      </div>
+      <p class="model-note"><strong data-en="Your own model">自定义模型</strong><span data-en="Run xiyiml new my-model to create a Rust project. Edit src/model.rs to change the layers and training data, then compile and run offline.">运行 xiyiml new my-model 生成 Rust 工程，在 src/model.rs 修改网络层和训练数据，再离线编译运行。</span> <a class="textlink model-doc" href="https://github.com/w1767178707/XiyiML/blob/main/README.md#3-创建自己的离线-rust-项目" data-en="Model tutorial">模型教程</a></p>
+    </section>
+    <section class="downloads" id="downloads" aria-labelledby="download-heading"><div class="wrap">
+      <div class="section-head"><div><h2 id="download-heading" data-en="Download XiyiML">下载希夷</h2></div><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.0-alpha" data-en="Release notes">发行说明</a></div>
+      <div class="file-grid">
+        <article><h3>Windows <small>x86_64</small></h3><p data-en="Per-user installer or standalone executable.">当前用户安装，也可直接运行单文件。</p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-windows-x86_64.msi" data-en="MSI installer">MSI 安装包</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-windows-x86_64-portable.zip" data-en="Portable ZIP">便携 ZIP</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-windows-x86_64.exe">EXE</a></div></article>
+        <article><h3>Linux <small>x86_64</small></h3><p data-en="DEB for Ubuntu and Debian, or a static binary.">Ubuntu、Debian 可用 DEB，亦提供静态程序。</p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml_0.1.0.alpha-1_amd64.deb" data-en="DEB installer">DEB 安装包</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-linux-x86_64.tar.gz">tar.gz</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-linux-x86_64" data-en="Static binary">静态程序</a></div></article>
+        <article><h3 data-en="Source &amp; library">源码与库</h3><p data-en="Build the full CLI or use the library in a Rust project.">构建完整 CLI，或在现有 Rust 工程接入框架。</p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha-source.zip" data-en="Source ZIP">源码 ZIP</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/xiyiml-0.1.0-alpha.crate">.crate</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.0-alpha/SHA256SUMS">SHA256SUMS</a></div></article>
+      </div>
+    </div></section>
+  </main>
+  <footer class="wrap footer"><a class="brand" href="#main"><img src="./mark.png" alt="" width="25" height="25">XiyiML</a><div><a href="https://github.com/w1767178707/XiyiML/issues" data-en="Report an issue">问题反馈</a><a href="https://github.com/w1767178707/XiyiML/blob/main/LICENSE">Apache 2.0</a></div></footer>
+</body>
+</html>

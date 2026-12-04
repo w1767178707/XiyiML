@@ -1,6 +1,6 @@
 # 希夷（XiyiML）v0.1.0-alpha
 
-**简体中文** · [English](README.en.md)
+**简体中文** · [English](README.en.md) · [项目主页](https://w1767178707.github.io/XiyiML/) · [下载 v0.1.0-alpha](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.0-alpha)
 
 希夷是用纯 Rust 构建的人工智能研究框架，在 CPU 上提供张量、自动求导、模型训练和推理。运行库零第三方依赖，禁止使用 `unsafe`。默认权重格式为 **SafeTensors**。
 
@@ -9,7 +9,7 @@
 | 想做什么 | 下载什么 |
 | --- | --- |
 | 在 Windows x86_64 安装命令行工具 | `xiyiml-0.1.0-alpha-windows-x86_64.msi` |
-| 在 Ubuntu 或 Debian x86_64 安装 | `xiyiml_0.1.0~alpha-1_amd64.deb` |
+| 在 Ubuntu 或 Debian x86_64 安装 | `xiyiml_0.1.0.alpha-1_amd64.deb` |
 | 免安装运行 | Windows 的 `-portable.zip` 或 Linux 的 `.tar.gz` 便携包，均附许可证。也可下载对应平台的单个可执行文件 |
 | 阅读、修改或直接编译框架和 CLI | `xiyiml-0.1.0-alpha-source.zip` |
 | 在现有 Rust 项目中使用库 | `xiyiml-0.1.0-alpha.crate` 或源码 ZIP |
@@ -41,10 +41,10 @@ $xiyi = (Resolve-Path .\xiyiml-portable\xiyiml.exe).Path
 
 ### Linux 安装包或免安装版
 
-在 Ubuntu 或 Debian 的下载目录安装本地 DEB，随后可以从任意目录使用 `xiyiml`。
+在 Ubuntu 或 Debian 的下载目录安装本地 DEB，随后可以从任意目录使用 `xiyiml`。下方命令使用 GitHub Releases 的文件名。如果使用本地构建的 DEB，请将文件名中的 `0.1.0.alpha` 换为 `0.1.0~alpha`。
 
 ```sh
-sudo apt install ./xiyiml_0.1.0~alpha-1_amd64.deb
+sudo apt install ./xiyiml_0.1.0.alpha-1_amd64.deb
 xiyi=xiyiml
 "$xiyi" --version
 ```

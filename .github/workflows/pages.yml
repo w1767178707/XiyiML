@@ -1,0 +1,39 @@
+name: Publish project homepage
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - website/**
+      - packaging/pages.py
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v6
+      - name: Generate the English homepage
+        run: python3 packaging/pages.py
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: website
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

@@ -1,6 +1,6 @@
 # XiyiML (希夷) v0.1.0-alpha
 
-[简体中文](README.md) · **English**
+[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Download v0.1.0-alpha](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.0-alpha)
 
 XiyiML is a pure Rust AI research framework for CPU tensors, automatic differentiation, model training, and inference. The runtime has no third-party dependencies and forbids `unsafe` code. **SafeTensors** is the default weight format.
 
@@ -9,7 +9,7 @@ XiyiML is a pure Rust AI research framework for CPU tensors, automatic different
 | Goal | Release file |
 | --- | --- |
 | Install the CLI on Windows x86_64 | `xiyiml-0.1.0-alpha-windows-x86_64.msi` |
-| Install on Ubuntu or Debian x86_64 | `xiyiml_0.1.0~alpha-1_amd64.deb` |
+| Install on Ubuntu or Debian x86_64 | `xiyiml_0.1.0.alpha-1_amd64.deb` |
 | Run without installing | The Windows `-portable.zip` or Linux `.tar.gz` includes the executable and license. You can also download the standalone executable for your platform |
 | Build or modify the framework and CLI | `xiyiml-0.1.0-alpha-source.zip` |
 | Use the library in an existing Rust application | `xiyiml-0.1.0-alpha.crate` or the source ZIP |
@@ -41,10 +41,10 @@ For the standalone EXE, set `$xiyi` to `(Resolve-Path .\xiyiml-0.1.0-alpha-windo
 
 ### Linux installer or portable binary
 
-On Ubuntu or Debian, install the local DEB from the download directory. You can then run `xiyiml` from any directory.
+On Ubuntu or Debian, install the local DEB from the download directory. You can then run `xiyiml` from any directory. The command uses the GitHub Releases filename. For a locally built DEB, replace `0.1.0.alpha` in the filename with `0.1.0~alpha`.
 
 ```sh
-sudo apt install ./xiyiml_0.1.0~alpha-1_amd64.deb
+sudo apt install ./xiyiml_0.1.0.alpha-1_amd64.deb
 xiyi=xiyiml
 "$xiyi" --version
 ```
