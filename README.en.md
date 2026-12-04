@@ -12,7 +12,7 @@ XiyiML is a pure Rust AI research framework for CPU tensors, automatic different
 | Install on Ubuntu or Debian x86_64 | `xiyiml_0.1.0.alpha-1_amd64.deb` |
 | Run without installing | The Windows `-portable.zip` or Linux `.tar.gz` includes the executable and license. You can also download the standalone executable for your platform |
 | Build or modify the framework and CLI | `xiyiml-0.1.0-alpha-source.zip` |
-| Use the library in an existing Rust application | `xiyiml-0.1.0-alpha.crate` or the source ZIP |
+| Use the library in an existing Rust application | [xiyiml on crates.io](https://crates.io/crates/xiyiml/0.1.0-alpha), the offline `xiyiml-0.1.0-alpha.crate` package, or the source ZIP |
 
 The CLI embeds the complete Rust library source and a runnable training example. The platform binary is all you need to run the CLI, inspect weights, or try the example. Compiling your own Rust model requires a Rust toolchain. The accompanying `SHA256SUMS` lists the SHA-256 digest for each release file.
 
@@ -117,7 +117,14 @@ The application writes `linear.safetensors` and prints `5.0000`. Edit `src/model
 
 ## 4. Use XiyiML in an existing Rust application
 
-Extract the source ZIP beside your application, or unpack the library with `tar -xf xiyiml-0.1.0-alpha.crate`. Both give you a directory named `xiyiml-0.1.0-alpha`. Add the dependency below to the existing `[dependencies]` section of your application’s `Cargo.toml`. Adjust `path` if you use a different layout.
+Run these commands from your application root to add the exact library version from crates.io and fetch the dependencies for the offline example below.
+
+```sh
+cargo add xiyiml@=0.1.0-alpha
+cargo fetch --locked
+```
+
+For offline use, extract the source ZIP beside your application, or unpack the library with `tar -xf xiyiml-0.1.0-alpha.crate`. Both give you a directory named `xiyiml-0.1.0-alpha`. Add the dependency below to the existing `[dependencies]` section of your application’s `Cargo.toml`. Adjust `path` if you use a different layout.
 
 ```toml
 [dependencies]

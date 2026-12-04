@@ -12,7 +12,7 @@
 | 在 Ubuntu 或 Debian x86_64 安装 | `xiyiml_0.1.0.alpha-1_amd64.deb` |
 | 免安装运行 | Windows 的 `-portable.zip` 或 Linux 的 `.tar.gz` 便携包，均附许可证。也可下载对应平台的单个可执行文件 |
 | 阅读、修改或直接编译框架和 CLI | `xiyiml-0.1.0-alpha-source.zip` |
-| 在现有 Rust 项目中使用库 | `xiyiml-0.1.0-alpha.crate` 或源码 ZIP |
+| 在现有 Rust 项目中使用库 | [crates.io 上的 xiyiml](https://crates.io/crates/xiyiml/0.1.0-alpha)、离线库包 `xiyiml-0.1.0-alpha.crate` 或源码 ZIP |
 
 CLI 自带完整的 Rust 库源码和一个可运行的训练示例。运行 CLI、查看权重和试跑示例只需要对应平台的二进制。编译自己的 Rust 模型才需要 Rust 工具链。同目录的 `SHA256SUMS` 给出了发布文件的 SHA-256 校验值。
 
@@ -117,7 +117,14 @@ cargo run --offline
 
 ## 4. 接入已有 Rust 应用
 
-将源码 ZIP 解压到应用的同级目录，也可用 `tar -xf xiyiml-0.1.0-alpha.crate` 解出同名库目录。在应用的 `Cargo.toml` 中将以下依赖项合入已有的 `[dependencies]` 节。目录位置不同时调整 `path`。
+在应用根目录运行以下命令，从 crates.io 添加此版本的库并下载依赖，随后即可离线运行示例。
+
+```sh
+cargo add xiyiml@=0.1.0-alpha
+cargo fetch --locked
+```
+
+离线接入时，将源码 ZIP 解压到应用的同级目录，也可用 `tar -xf xiyiml-0.1.0-alpha.crate` 解出同名库目录。在应用的 `Cargo.toml` 中将以下依赖项合入已有的 `[dependencies]` 节。目录位置不同时调整 `path`。
 
 ```toml
 [dependencies]
