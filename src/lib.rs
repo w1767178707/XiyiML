@@ -20,6 +20,7 @@ pub mod autograd;
 pub mod checkpoint;
 pub mod cpu;
 pub mod data;
+pub mod datasets;
 pub mod distributions;
 pub mod error;
 pub mod fft;

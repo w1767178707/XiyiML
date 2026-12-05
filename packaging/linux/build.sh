@@ -31,7 +31,7 @@ fi
 base=xiyiml-$version-linux-x86_64
 mkdir -p "$stage/portable/$base"
 install -m 0755 "$binary" "$stage/portable/$base/xiyiml"
-install -m 0644 LICENSE "$stage/portable/$base/LICENSE"
+"$binary" --license > "$stage/portable/$base/LICENSE"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
     -cf "$stage/portable.tar" -C "$stage/portable" "$base"
 gzip -n -c "$stage/portable.tar" > "$stage/$base.tar.gz"
@@ -41,7 +41,7 @@ deb=xiyiml_${deb_version}_amd64.deb
 pkg=$stage/debian
 mkdir -p "$pkg/DEBIAN" "$pkg/usr/bin" "$pkg/usr/share/doc/xiyiml"
 install -m 0755 "$binary" "$pkg/usr/bin/xiyiml"
-install -m 0644 LICENSE "$pkg/usr/share/doc/xiyiml/copyright"
+install -m 0644 "$stage/portable/$base/LICENSE" "$pkg/usr/share/doc/xiyiml/copyright"
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: xiyiml
 Version: $deb_version

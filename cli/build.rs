@@ -3,13 +3,13 @@ use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn collect_sources(root: &Path, dir: &Path, files: &mut Vec<String>) -> std::io::Result<()> {
+fn collect_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            collect_sources(root, &path, files)?;
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            collect_files(root, &path, files)?;
+        } else if entry.file_type()?.is_file() {
             let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
             files.push(relative.replace('\\', "/"));
         }
@@ -20,10 +20,26 @@ fn collect_sources(root: &Path, dir: &Path, files: &mut Vec<String>) -> std::io:
 fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for input in ["src", "Cargo.toml", "LICENSE", "rust-toolchain.toml"] {
+    for input in [
+        "src",
+        "datasets",
+        "Cargo.toml",
+        "LICENSE",
+        "rust-toolchain.toml",
+    ] {
         println!("cargo::rerun-if-changed=../{input}");
     }
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let toolchain = fs::read_to_string(root.join("rust-toolchain.toml")).unwrap();
+    let channel = toolchain
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "channel")
+        .expect("toolchain channel is required")
+        .1
+        .trim()
+        .trim_matches('"');
+    println!("cargo::rustc-env=XIYIML_RUST_CHANNEL={channel}");
     let package: Vec<_> = manifest
         .lines()
         .map(str::trim)
@@ -58,8 +74,22 @@ fn main() {
     fs::write(out.join("sdk.toml"), sdk_manifest).unwrap();
 
     let mut files = vec!["LICENSE".to_owned()];
-    collect_sources(root, &root.join("src"), &mut files).unwrap();
+    collect_files(root, &root.join("src"), &mut files).unwrap();
+    files.retain(|name| name == "LICENSE" || name.ends_with(".rs"));
+    collect_files(root, &root.join("datasets"), &mut files).unwrap();
     files.sort();
+    let mut notices = String::new();
+    for name in files.iter().filter(|name| name.starts_with("datasets/")) {
+        if name.ends_with(".md") || name.ends_with(".txt") || name.contains("/LICENSE") {
+            writeln!(
+                notices,
+                "\n{name}\n{}",
+                fs::read_to_string(root.join(name)).unwrap()
+            )
+            .unwrap();
+        }
+    }
+    fs::write(out.join("dataset-notices.txt"), notices).unwrap();
     let mut table = String::from("&[\n");
     for name in files {
         writeln!(

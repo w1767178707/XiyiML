@@ -1,0 +1,5 @@
+# Dataset credits
+
+**SEMEION Handwritten Digit.** Tactile Srl, Brescia, Italy created the data and donated it to the Semeion Research Center of Sciences of Communication, Rome, Italy. XiyiML redistributes all 1,593 records from the UCI Machine Learning Repository under CC BY 4.0. The conversion preserves sample order, maps binary pixel values to 0 and 255, and converts one-hot targets to digit indices. The source dataset provides a single collection. [UCI record](https://doi.org/10.24432/C5SC8V) · [License](semeion/LICENSE)
+
+**Fashion-MNIST.** Copyright © 2017 Zalando SE. Dataset by Han Xiao, Kashif Rasul and Roland Vollgraf. The bundled subset retains the first 100 examples of each class from the official training split and the first 20 of each class from the official test split, in original order. Pixel values and labels are preserved. The complete dataset has 60,000 training images and 10,000 test images. [Official repository](https://github.com/zalandoresearch/fashion-mnist) · [MIT license](fashion-mnist/LICENSE)

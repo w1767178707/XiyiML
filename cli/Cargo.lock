@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "xiyiml"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 
 [[package]]
 name = "xiyiml-cli"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 dependencies = [
  "xiyiml",
 ]

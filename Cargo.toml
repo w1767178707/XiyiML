@@ -1,15 +1,18 @@
 [package]
 name = "xiyiml"
-version = "0.1.0-alpha"
+version = "0.1.1-alpha"
 edition = "2024"
 rust-version = "1.100"
 description = "希夷（XiyiML）是一套使用安全 Rust 构建的人工智能研究框架。"
-license = "Apache-2.0"
+license = "Apache-2.0 AND MIT AND CC-BY-4.0"
+homepage = "https://w1767178707.github.io/XiyiML/"
+repository = "https://github.com/w1767178707/XiyiML"
 readme = "README.md"
 keywords = ["machine-learning", "autograd", "ai", "tensor", "cpu"]
 categories = ["science", "mathematics", "algorithms"]
 include = [
     "/src/**",
+    "/datasets/**",
     "/examples/deploy_weights.rs",
     "/examples/regression.rs",
     "/Cargo.toml",

@@ -162,7 +162,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="xiyiml-msi-") as tmp:
         stage = Path(tmp)
         shutil.copyfile(exe, stage / "xiyiml.exe")
-        shutil.copyfile(ROOT / "LICENSE", stage / "LICENSE")
+        (stage / "LICENSE").write_bytes(subprocess.check_output([str(exe), "--license"]))
         create_msi(stage, stage / f"{stem}.msi", version)
         with zipfile.ZipFile(stage / f"{stem}-portable.zip", "w", zipfile.ZIP_DEFLATED) as z:
             for name in ("xiyiml.exe", "LICENSE"):
