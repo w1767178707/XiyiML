@@ -22,7 +22,7 @@ pub enum Reduction {
     Mean,
     BatchMean,
 }
-fn reduce(value: Tensor, reduction: Reduction) -> Result<Tensor> {
+pub(crate) fn reduce(value: Tensor, reduction: Reduction) -> Result<Tensor> {
     match reduction {
         Reduction::None => Ok(value),
         Reduction::Sum => value.sum(),

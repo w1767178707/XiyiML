@@ -1,0 +1,2 @@
+gloo_dw 3
+gloo_weight 1.25

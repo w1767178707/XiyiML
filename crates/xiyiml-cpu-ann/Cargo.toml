@@ -1,0 +1,20 @@
+[package]
+name = "xiyiml-cpu-ann"
+version = "0.1.2-alpha"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "CPU tensors, neural networks and training"
+publish = false
+
+[lib]
+path = "../../src/cpu_ann.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+xiyiml-core = { path = "../xiyiml-core", version = "=0.1.2-alpha" }
+
+[dev-dependencies]
+xiyiml = { path = "../.." }

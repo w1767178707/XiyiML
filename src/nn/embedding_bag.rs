@@ -11,6 +11,61 @@ pub enum EmbeddingBagMode {
     Max,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmbeddingBagOptions {
+    pub mode: EmbeddingBagMode,
+    pub padding_idx: Option<isize>,
+    pub include_last_offset: bool,
+    pub scale_grad_by_freq: bool,
+}
+
+/// Reduce embeddings from an explicit table. A padding row is excluded without modifying the table.
+pub fn embedding_bag(
+    input: &Tensor,
+    weight: &Tensor,
+    offsets: Option<&Tensor>,
+    per_sample_weights: Option<&Tensor>,
+    options: EmbeddingBagOptions,
+) -> Result<Tensor> {
+    let shape = weight.shape();
+    let &[rows, width] = shape.as_slice() else {
+        return Err(Error::InvalidShape(
+            "embedding bag requires a matrix".into(),
+        ));
+    };
+    if rows == 0 || width == 0 || !weight.dtype().is_floating() {
+        return Err(Error::InvalidArgument(
+            "embedding bag requires a nonempty floating table".into(),
+        ));
+    }
+    let padding = options
+        .padding_idx
+        .map(|idx| {
+            let index = if idx < 0 {
+                rows as i128 + idx as i128
+            } else {
+                idx as i128
+            };
+            if !(0..rows as i128).contains(&index) {
+                return Err(Error::InvalidArgument("padding index outside table".into()));
+            }
+            Ok(index as usize)
+        })
+        .transpose()?;
+    let layer = EmbeddingBag {
+        weight: weight.clone(),
+        vocabulary_size: rows,
+        embedding_dim: width,
+        mode: options.mode,
+        padding,
+        include_last_offset: options.include_last_offset,
+        scale_grad_by_freq: false,
+        max_norm: None,
+    }
+    .scale_grad_by_freq(options.scale_grad_by_freq)?;
+    layer.forward_bags(input, offsets, per_sample_weights)
+}
+
 #[derive(Debug)]
 pub struct EmbeddingBag {
     pub weight: Tensor,

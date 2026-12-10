@@ -128,13 +128,13 @@ impl Tensor {
             let rule = Rc::new(rule);
             let numerical = rule.clone();
             let node = Rc::get_mut(&mut self.0).expect("new elementary output");
-            node.backward = Some(Box::new(move |g| {
+            node.backward = Some(Rc::new(move |g| {
                 no_grad(|| {
                     let seed = Tensor::new_with_dtype(g.to_vec(), shape.clone(), dtype)?;
                     Ok(numerical(&seed)?.into_iter().map(|x| x.data()).collect())
                 })
             }));
-            node.graph_backward = Some(Box::new(move |g| rule(g)));
+            node.graph_backward = Some(Rc::new(move |g| rule(g)));
         }
         self
     }

@@ -1,6 +1,10 @@
+[workspace]
+members = [".", "crates/xiyiml-core", "crates/xiyiml-cpu-ann", "crates/xiyiml-datasets", "cli", "tutorials/semeion", "tutorials/fashion-mnist"]
+resolver = "3"
+
 [package]
 name = "xiyiml"
-version = "0.1.1-alpha"
+version = "0.1.2-alpha"
 edition = "2024"
 rust-version = "1.100"
 description = "希夷（XiyiML）是一套使用安全 Rust 构建的人工智能研究框架。"
@@ -14,7 +18,19 @@ include = [
     "/src/**",
     "/datasets/**",
     "/examples/deploy_weights.rs",
+    "/examples/cpu_operators.rs",
     "/examples/regression.rs",
+    "/examples/text_classification.rs",
+    "/examples/yesno.rs",
+    "/docs/datasets.md",
+    "/docs/workspace.md",
+    "/docs/ann-operators.md",
+    "/docs/testing.md",
+    "/tests/**",
+    "/tools/generate_*.py",
+    "/tools/audit_ann_operators.py",
+    "/packaging/export_pytorch_dataset.py",
+    "/packaging/prepare_data.py",
     "/Cargo.toml",
     "/Cargo.lock",
     "/rust-toolchain.toml",
@@ -24,6 +40,8 @@ include = [
 ]
 
 [dependencies]
+xiyiml-cpu-ann = { path = "crates/xiyiml-cpu-ann", version = "=0.1.2-alpha" }
+xiyiml-datasets = { path = "crates/xiyiml-datasets", version = "=0.1.2-alpha" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -35,4 +53,7 @@ all = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.release.package.xiyiml-cli]
+strip = true
 

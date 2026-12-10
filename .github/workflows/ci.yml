@@ -1,0 +1,83 @@
+name: Rust
+on:
+  push:
+    branches: [main]
+  pull_request:
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: rustfmt --edition 2024 --check src/ann_modules.rs
+      - run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - run: cargo test --workspace --all-targets --locked --offline
+      - run: cargo test --workspace --release --all-targets --locked --offline
+      - run: cargo test --workspace --doc --locked --offline
+      - run: cargo doc --workspace --no-deps --locked --offline
+      - name: Check the public operator inventory
+        if: runner.os == 'Linux'
+        run: python3 tools/audit_ann_operators.py --check
+      - name: Verify the quickstart from the source ZIP
+        run: |
+          python packaging/source.py "${{ runner.temp }}/xiyiml-packages"
+          python tools/check_source_quickstart.py "${{ runner.temp }}/xiyiml-packages" --full-tests
+      - name: Train and run inference from the packaged crate on Linux
+        if: runner.os == 'Linux'
+        run: python3 tools/check_packaged_weights.py "${{ runner.temp }}/xiyiml-packages/"*.crate --tests
+      - name: Test static musl weight loading on Linux
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo test --locked --offline --target x86_64-unknown-linux-musl --test safetensors --test weight_workflow
+      - run: cargo run --release --example xor
+      - run: cargo run --release --locked --offline --example cpu_operators
+      - run: cargo run --release --example cnn
+      - run: cargo run --release --example regression
+      - run: cargo run --release --example research
+      - run: cargo run --release --example advanced_cpu
+      - run: cargo run --release --example recompute_training
+      - run: cargo run --release --example spectral_training
+      - run: cargo run --release --example quantized_training
+      - run: cargo run --release --example spatial_bags
+      - run: cargo run --release --example constrained_signal
+      - run: cargo run --release --example probabilistic_dynamics
+      - run: cargo run --release --example cpu_research_pipeline
+      - run: cargo run --release --example amp_sparse_flow
+      - run: cargo run --release --example cpu_tensor_workflow
+      - run: cargo run --release --example robust_calculus
+      - run: cargo run --release --example block_sparse_counts
+      - run: cargo run --release --example optimizer_geometry
+      - run: cargo run --release --example training_core
+      - run: cargo run --release --example data_and_weights
+      - run: cargo run --release --example lazy_meta_training
+      - run: cargo run --release --example functional_ensemble
+      - run: cargo run --release --example normalized_inference
+      - run: cargo run --release --example transfer_learning
+      - run: cargo run --release --example named_attention_training -- --float32-linear
+      - run: cargo run --release --example variable_length_attention
+      - run: cargo run --release --example profiled_training
+      - run: cargo run --release --example replayable_dropout
+      - run: cargo run --release --example input_sensitivity
+      - run: cargo run --release --example deploy_weights
+      - run: cargo run --release --example curvature
+      - run: cargo run --release --example ragged_sequences
+      - run: cargo run --release --example inspect_model
+      - run: cargo run --release --example fuse_sequential
+      - run: cargo run --release --example dynamic_quantization
+      - run: cargo run --release --example cpu_model_bench -- 1 1 1 1
+      - run: cargo run --release --example cpu_model_bench -- 1 1 1 1 --suite sequence
+      - run: cargo run --release --example cpu_model_bench -- 1 1 1 1 --suite attention

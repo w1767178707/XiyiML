@@ -1,4 +1,16 @@
-//! Offline grayscale image datasets and uncompressed MNIST-format IDX loading.
+//! Bundled datasets and readers for local, extracted vision, audio and text corpora.
+pub mod archive;
+pub mod audio;
+pub mod cnndm;
+pub mod glue;
+pub mod squad;
+pub mod text;
+pub mod vision;
+
+/// TSV inventory of TorchVision 0.29, TorchAudio 2.11 and TorchText 0.18 datasets.
+/// Columns give the domain, upstream name, availability and Rust reader.
+pub const PYTORCH_CATALOG_TSV: &str = include_str!("../datasets/pytorch-catalog.tsv");
+
 use crate::data::{Dataset, Sample};
 use crate::{DType, Error, Result, Tensor};
 use std::borrow::Cow;

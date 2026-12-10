@@ -119,6 +119,23 @@ impl RecurrentConfig {
         }
     }
 }
+
+/// Common interface for a stateful RNN, GRU, or LSTM. Passing `None` starts from zero.
+pub trait RnnBase: Module {
+    /// Hidden state for RNN/GRU, or (hidden, cell) for LSTM.
+    type State;
+    fn config(&self) -> &RecurrentConfig;
+    fn sequence(
+        &self,
+        input: &Tensor,
+        initial: Option<&Self::State>,
+    ) -> Result<(Tensor, Self::State)>;
+    fn packed_sequence(
+        &self,
+        input: &PackedSequence,
+        initial: Option<&Self::State>,
+    ) -> Result<(PackedSequence, Self::State)>;
+}
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Rnn(RnnOptions),
@@ -570,6 +587,29 @@ macro_rules! recurrent_wrapper {
                 ))
             }
         }
+        impl RnnBase for $name {
+            type State = Tensor;
+
+            fn config(&self) -> &RecurrentConfig {
+                &self.0.config
+            }
+
+            fn sequence(
+                &self,
+                input: &Tensor,
+                initial: Option<&Tensor>,
+            ) -> Result<(Tensor, Tensor)> {
+                self.forward_with_state(input, initial)
+            }
+
+            fn packed_sequence(
+                &self,
+                input: &PackedSequence,
+                initial: Option<&Tensor>,
+            ) -> Result<(PackedSequence, Tensor)> {
+                self.forward_packed(input, initial)
+            }
+        }
         impl Module for $name {
             fn forward(&self, input: &Tensor) -> Result<Tensor> {
                 Ok(self.0.run(input, None, None)?.0)
@@ -669,6 +709,30 @@ impl Lstm {
         ))
     }
 }
+impl RnnBase for Lstm {
+    type State = (Tensor, Tensor);
+
+    fn config(&self) -> &RecurrentConfig {
+        &self.0.config
+    }
+
+    fn sequence(
+        &self,
+        input: &Tensor,
+        initial: Option<&Self::State>,
+    ) -> Result<(Tensor, Self::State)> {
+        self.forward_with_state(input, initial.map(|(hidden, cell)| (hidden, cell)))
+    }
+
+    fn packed_sequence(
+        &self,
+        input: &PackedSequence,
+        initial: Option<&Self::State>,
+    ) -> Result<(PackedSequence, Self::State)> {
+        self.forward_packed(input, initial.map(|(hidden, cell)| (hidden, cell)))
+    }
+}
+
 impl Module for Lstm {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(self.0.run(x, None, None)?.0)

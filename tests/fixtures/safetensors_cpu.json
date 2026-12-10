@@ -1,0 +1,7 @@
+{
+  "torch": "2.14.0+cpu",
+  "safetensors": "0.8.0",
+  "device": "cpu",
+  "tensors": 11,
+  "notes": "Static binary fixture; all dtype storage bytes including signaling NaN and I64 extremes verified."
+}

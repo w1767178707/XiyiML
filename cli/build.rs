@@ -26,6 +26,7 @@ fn main() {
         "Cargo.toml",
         "LICENSE",
         "rust-toolchain.toml",
+        "packaging/standalone.rs",
     ] {
         println!("cargo::rerun-if-changed=../{input}");
     }
@@ -75,7 +76,10 @@ fn main() {
 
     let mut files = vec!["LICENSE".to_owned()];
     collect_files(root, &root.join("src"), &mut files).unwrap();
-    files.retain(|name| name == "LICENSE" || name.ends_with(".rs"));
+    files.retain(|name| {
+        (name == "LICENSE" || name.ends_with(".rs"))
+            && !matches!(name.as_str(), "src/cpu_ann.rs" | "src/dataset_api.rs")
+    });
     collect_files(root, &root.join("datasets"), &mut files).unwrap();
     files.sort();
     let mut notices = String::new();
@@ -92,9 +96,14 @@ fn main() {
     fs::write(out.join("dataset-notices.txt"), notices).unwrap();
     let mut table = String::from("&[\n");
     for name in files {
+        let source = if name == "src/lib.rs" {
+            "packaging/standalone.rs"
+        } else {
+            &name
+        };
         writeln!(
             table,
-            "({name:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../\", {name:?}))),"
+            "({name:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../\", {source:?}))),"
         )
         .unwrap();
     }

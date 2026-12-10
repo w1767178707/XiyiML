@@ -1,6 +1,9 @@
 use super::{Module, checked_elements};
+#[path = "sync_batch_norm.rs"]
+mod sync;
 use crate::func::FunctionalState;
 use crate::{DType, Error, Result, Tensor};
+pub use sync::SyncBatchNorm;
 
 fn validate(features: usize, eps: f64) -> Result<()> {
     if features == 0 || !eps.is_finite() || eps <= 0.0 {
@@ -15,6 +18,143 @@ fn channel_shape(rank: usize, channels: usize) -> Vec<usize> {
     let mut s = vec![1; rank];
     s[1] = channels;
     s
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChannelNormOptions {
+    pub use_input_stats: bool,
+    pub momentum: f64,
+    pub eps: f64,
+}
+impl Default for ChannelNormOptions {
+    fn default() -> Self {
+        Self {
+            use_input_stats: true,
+            momentum: 0.1,
+            eps: 1e-5,
+        }
+    }
+}
+
+/// Apply channel normalization with explicit affine tensors and optional mutable running statistics.
+pub fn batch_norm(
+    x: &Tensor,
+    running: Option<(&Tensor, &Tensor)>,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    options: ChannelNormOptions,
+) -> Result<Tensor> {
+    functional_channel_norm(x, running, weight, bias, options, false)
+}
+
+/// Normalize each batch element independently over its spatial dimensions.
+pub fn instance_norm(
+    x: &Tensor,
+    running: Option<(&Tensor, &Tensor)>,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    options: ChannelNormOptions,
+) -> Result<Tensor> {
+    functional_channel_norm(x, running, weight, bias, options, true)
+}
+
+fn functional_channel_norm(
+    x: &Tensor,
+    running: Option<(&Tensor, &Tensor)>,
+    weight: Option<&Tensor>,
+    bias: Option<&Tensor>,
+    options: ChannelNormOptions,
+    instance: bool,
+) -> Result<Tensor> {
+    let s = x.shape();
+    if s.len() < 2 || (instance && s.len() < 3) || !x.dtype().is_floating() {
+        return Err(Error::InvalidShape(
+            "channel normalization requires a floating batched input".into(),
+        ));
+    }
+    let channels = s[1];
+    validate(channels, options.eps)?;
+    validate_momentum(Some(options.momentum))?;
+    if !options.use_input_stats && running.is_none() {
+        return Err(Error::InvalidArgument(
+            "evaluation requires running_mean and running_var".into(),
+        ));
+    }
+    if let Some((mean, var)) = running {
+        if mean.requires_grad() || var.requires_grad() {
+            return Err(Error::InvalidArgument(
+                "running statistics must not require gradients".into(),
+            ));
+        }
+        if options.use_input_stats {
+            mean.validate_assignment(channels)?;
+            var.validate_assignment(channels)?;
+            if mean.storage_id() == var.storage_id()
+                || [Some(x), weight, bias].into_iter().flatten().any(|t| {
+                    t.storage_id() == mean.storage_id() || t.storage_id() == var.storage_id()
+                })
+            {
+                return Err(Error::InvalidArgument(
+                    "mutable running statistics must have independent storage".into(),
+                ));
+            }
+        }
+    }
+    let affine = weight.is_some() || bias.is_some();
+    let option_dtype = weight
+        .or(bias)
+        .or(running.map(|r| r.0))
+        .map_or(x.dtype(), Tensor::dtype);
+    let weight = match weight {
+        Some(w) => w.clone(),
+        None if affine => Tensor::full(&[channels], 1.0, option_dtype)?,
+        None => x.clone(),
+    };
+    let bias = match bias {
+        Some(b) => b.clone(),
+        None if affine => Tensor::full(&[channels], 0.0, option_dtype)?,
+        None => x.clone(),
+    };
+    let (mean, var) = running.unwrap_or((x, x));
+    let counter = Tensor::from_i64(vec![0], [])?;
+    let dimensions = s.len().saturating_sub(2).max(1);
+    if instance {
+        let layer = InstanceNorm {
+            weight,
+            bias,
+            running_mean: mean.clone(),
+            running_var: var.clone(),
+            num_batches_tracked: counter,
+            channels,
+            eps: options.eps,
+            momentum: options.momentum,
+            dimensions,
+            affine,
+            track_running: running.is_some(),
+            training: options.use_input_stats,
+        };
+        let mut state = layer.channel_state();
+        state.registered = false;
+        layer.compute(x, state)
+    } else {
+        let layer = BatchNorm1d {
+            weight,
+            bias,
+            running_mean: mean.clone(),
+            running_var: var.clone(),
+            num_batches_tracked: counter,
+            features: channels,
+            eps: options.eps,
+            momentum: Some(options.momentum),
+            dimensions,
+            affine,
+            track_running: running.is_some(),
+            training: options.use_input_stats,
+        };
+        let mut state = layer.channel_state();
+        state.registered = false;
+        layer.compute(x, state)
+    }
 }
 fn reduce_axes(input: &Tensor, axes: &[usize]) -> Result<Tensor> {
     axes.iter()

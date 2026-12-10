@@ -15,8 +15,10 @@ mod calculus;
 mod contractions;
 mod elementary;
 mod extensions;
-mod half;
+use crate::dtype::half;
+mod extrema;
 mod indexing;
+mod inplace;
 mod number_ops;
 mod numeric_utils;
 mod ops;
@@ -73,50 +75,7 @@ fn first_gradient(mut contribution: Vec<f64>) -> Vec<f64> {
     contribution
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DType {
-    F16,
-    BF16,
-    F32,
-    F64,
-    I64,
-    Bool,
-}
-
-impl DType {
-    pub fn is_floating(self) -> bool {
-        matches!(self, Self::F16 | Self::BF16 | Self::F32 | Self::F64)
-    }
-    pub fn element_size(self) -> usize {
-        match self {
-            Self::F16 | Self::BF16 => 2,
-            Self::F32 => 4,
-            Self::F64 | Self::I64 => 8,
-            Self::Bool => 1,
-        }
-    }
-    fn promote(self, other: Self) -> Self {
-        if self == Self::F64 || other == Self::F64 {
-            Self::F64
-        } else if self == Self::F32
-            || other == Self::F32
-            || matches!(
-                (self, other),
-                (Self::F16, Self::BF16) | (Self::BF16, Self::F16)
-            )
-        {
-            Self::F32
-        } else if self == Self::BF16 || other == Self::BF16 {
-            Self::BF16
-        } else if self == Self::F16 || other == Self::F16 {
-            Self::F16
-        } else if self == Self::I64 || other == Self::I64 {
-            Self::I64
-        } else {
-            Self::Bool
-        }
-    }
-}
+pub use crate::dtype::DType;
 
 #[derive(Clone, Debug)]
 enum Buffer {
@@ -191,10 +150,11 @@ struct Node {
     grad: RefCell<Option<Vec<f64>>>,
     requires_grad: Cell<bool>,
     parents: Vec<(Tensor, u64)>,
-    backward: Option<Box<Backward>>,
-    graph_backward: Option<Box<GraphBackward>>,
-    optional_backward: Option<Box<OptionalBackward>>,
-    optional_graph_backward: Option<Box<OptionalGraphBackward>>,
+    saved_output_version: Option<u64>,
+    backward: Option<Rc<Backward>>,
+    graph_backward: Option<Rc<GraphBackward>>,
+    optional_backward: Option<Rc<OptionalBackward>>,
+    optional_graph_backward: Option<Rc<OptionalGraphBackward>>,
     retain_gradient: Cell<bool>,
     post_hooks: RefCell<Vec<Option<PostHook>>>,
 }
@@ -533,6 +493,7 @@ impl Tensor {
             grad: RefCell::new(None),
             requires_grad: Cell::new(false),
             parents: vec![],
+            saved_output_version: None,
             backward: None,
             graph_backward: None,
             optional_backward: None,
@@ -709,7 +670,8 @@ impl Tensor {
             read(&self.collect_values(values, |x| x))
         }
     }
-    pub(crate) fn from_f32_values(data: Vec<f32>, shape: Vec<usize>) -> Result<Self> {
+    /// Construct a contiguous F32 tensor without converting through F64.
+    pub fn from_f32_values(data: Vec<f32>, shape: Vec<usize>) -> Result<Self> {
         if elements(&shape)? != data.len() {
             return Err(Error::InvalidShape("F32 shape mismatch".into()));
         }
@@ -778,6 +740,12 @@ impl Tensor {
         while let Some(node) = pending.pop() {
             if !seen.insert(node.id()) {
                 continue;
+            }
+            node.check_output_version()?;
+            if let Some(version) = node.0.saved_output_version {
+                storages
+                    .entry(node.storage_id())
+                    .or_insert_with(|| (node.clone(), version));
             }
             for (parent, version) in &node.0.parents {
                 if parent.version() != *version {
@@ -1048,6 +1016,7 @@ impl Tensor {
             grad: RefCell::new(None),
             requires_grad: Cell::new(false),
             parents: vec![],
+            saved_output_version: None,
             backward: None,
             graph_backward: None,
             optional_backward: None,
@@ -1128,7 +1097,7 @@ impl Tensor {
         if self.requires_grad() {
             Rc::get_mut(&mut self.0)
                 .expect("fresh operation node")
-                .graph_backward = Some(Box::new(backward));
+                .graph_backward = Some(Rc::new(backward));
         }
         self
     }
@@ -1258,7 +1227,7 @@ impl Tensor {
                     (p, v)
                 })
                 .collect();
-            node.backward = Some(Box::new(backward));
+            node.backward = Some(Rc::new(backward));
         }
         self
     }
@@ -1290,8 +1259,8 @@ impl Tensor {
         });
         if out.requires_grad() {
             let node = Rc::get_mut(&mut out.0).expect("new unshared tensor");
-            node.optional_backward = Some(Box::new(backward));
-            node.optional_graph_backward = Some(Box::new(graph_backward));
+            node.optional_backward = Some(Rc::new(backward));
+            node.optional_graph_backward = Some(Rc::new(graph_backward));
         }
         out
     }
@@ -1327,6 +1296,7 @@ impl Tensor {
             if !seen.insert(t.id()) {
                 continue;
             }
+            t.check_output_version()?;
             for (p, v) in &t.0.parents {
                 if p.0.storage.version.get() != *v {
                     return Err(Error::Autograd(
@@ -1800,13 +1770,14 @@ impl Tensor {
             offset,
             grad: RefCell::new(None),
             requires_grad: Cell::new(tracking),
+            saved_output_version: None,
             parents: if tracking {
                 vec![(self.clone(), self.0.storage.version.get())]
             } else {
                 vec![]
             },
             backward: if tracking {
-                Some(Box::new(backward))
+                Some(Rc::new(backward))
             } else {
                 None
             },

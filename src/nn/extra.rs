@@ -276,20 +276,10 @@ impl PRelu {
 }
 impl Module for PRelu {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let shape = x.shape();
-        let mut broadcast = vec![1; x.ndim()];
-        if self.channels != 1 {
-            if shape.len() < 2 || shape[1] != self.channels {
-                return Err(Error::InvalidShape("PReLU channel mismatch".into()));
-            }
-            broadcast[1] = self.channels;
+        if self.weight.shape() != [self.channels] {
+            return Err(Error::InvalidShape("PReLU parameter shape changed".into()));
         }
-        let slope = if broadcast.is_empty() {
-            self.weight.reshape(&[])?
-        } else {
-            self.weight.reshape(&broadcast)?
-        };
-        Tensor::where_cond(&x.gt(&Tensor::scalar(0.0))?, x, &x.mul(&slope)?)
+        prelu(x, &self.weight)
     }
     fn parameters(&self) -> Vec<Tensor> {
         vec![self.weight.clone()]
@@ -297,6 +287,36 @@ impl Module for PRelu {
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
         vec![("weight".into(), self.weight.clone())]
     }
+}
+/// Shared or per-channel slope with PyTorch's negative branch derivative at zero.
+pub fn prelu(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    if !x.dtype().is_floating()
+        || x.dtype() != weight.dtype()
+        || weight.ndim() > 1
+        || weight.numel() == 0
+    {
+        return Err(Error::InvalidArgument(
+            "PReLU requires a same-dtype floating scalar or vector slope".into(),
+        ));
+    }
+    let shape = x.shape();
+    let mut broadcast = vec![1; x.ndim()];
+    if weight.numel() != 1 {
+        if shape.len() < 2 || shape[1] != weight.numel() {
+            return Err(Error::InvalidShape("PReLU channel mismatch".into()));
+        }
+        broadcast[1] = weight.numel();
+    }
+    let slope = if broadcast.is_empty() {
+        weight.reshape(&[])?
+    } else {
+        weight.reshape(&broadcast)?
+    };
+    Tensor::where_cond(
+        &x.gt(&Tensor::full(&[], 0.0, x.dtype())?)?,
+        x,
+        &x.mul(&slope)?,
+    )
 }
 
 /// Drop full channels with a single Bernoulli mask per batch/channel.

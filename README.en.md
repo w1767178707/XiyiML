@@ -1,6 +1,6 @@
-# XiyiML (希夷) v0.1.1-alpha
+# XiyiML (希夷) v0.1.2-alpha
 
-[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Download v0.1.1-alpha](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.1-alpha)
+[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Download v0.1.2-alpha](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.2-alpha)
 
 XiyiML is a pure Rust AI research framework for CPU tensors, automatic differentiation, model training, and inference. The runtime has no third-party dependencies and forbids `unsafe` code. **SafeTensors** is the default weight format.
 
@@ -8,11 +8,11 @@ XiyiML is a pure Rust AI research framework for CPU tensors, automatic different
 
 | Goal | Release file |
 | --- | --- |
-| Install the CLI on Windows x86_64 | `xiyiml-0.1.1-alpha-windows-x86_64.msi` |
-| Install on Ubuntu or Debian x86_64 | `xiyiml_0.1.1.alpha-1_amd64.deb` |
+| Install the CLI on Windows x86_64 | `xiyiml-0.1.2-alpha-windows-x86_64.msi` |
+| Install on Ubuntu or Debian x86_64 | `xiyiml_0.1.2.alpha-1_amd64.deb` |
 | Run without installing | The Windows `-portable.zip` or Linux `.tar.gz` includes the executable and license. You can also download the standalone executable for your platform |
-| Build or modify the framework and CLI | `xiyiml-0.1.1-alpha-source.zip` |
-| Use the library in an existing Rust application | [xiyiml on crates.io](https://crates.io/crates/xiyiml/0.1.1-alpha), the offline `xiyiml-0.1.1-alpha.crate` package, or the source ZIP |
+| Build or modify the framework and CLI | `xiyiml-0.1.2-alpha-source.zip` |
+| Use the library in an existing Rust application | [xiyiml on crates.io](https://crates.io/crates/xiyiml/0.1.2-alpha), the offline `xiyiml-0.1.2-alpha.crate` package, or the source ZIP |
 
 The CLI embeds the complete Rust library source and a runnable training example. The platform binary is all you need to run the CLI, inspect weights, or try the example. Compiling your own Rust model requires a Rust toolchain. The accompanying `SHA256SUMS` lists the SHA-256 digest for each release file.
 
@@ -32,19 +32,19 @@ $xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
 For the portable ZIP, run these commands from the download directory.
 
 ```powershell
-Expand-Archive .\xiyiml-0.1.1-alpha-windows-x86_64-portable.zip -DestinationPath .\xiyiml-portable
+Expand-Archive .\xiyiml-0.1.2-alpha-windows-x86_64-portable.zip -DestinationPath .\xiyiml-portable
 $xiyi = (Resolve-Path .\xiyiml-portable\xiyiml.exe).Path
 & $xiyi --version
 ```
 
-For the standalone EXE, set `$xiyi` to `(Resolve-Path .\xiyiml-0.1.1-alpha-windows-x86_64.exe).Path`. To uninstall the MSI, open **Installed apps** in Windows.
+For the standalone EXE, set `$xiyi` to `(Resolve-Path .\xiyiml-0.1.2-alpha-windows-x86_64.exe).Path`. To uninstall the MSI, open **Installed apps** in Windows.
 
 ### Linux installer or portable binary
 
-On Ubuntu or Debian, install the local DEB from the download directory. You can then run `xiyiml` from any directory. The command uses the GitHub Releases filename. For a locally built DEB, replace `0.1.1.alpha` in the filename with `0.1.1~alpha`.
+On Ubuntu or Debian, install the local DEB from the download directory. You can then run `xiyiml` from any directory. The command uses the GitHub Releases filename. For a locally built DEB, replace `0.1.2.alpha` in the filename with `0.1.2~alpha`.
 
 ```sh
-sudo apt install ./xiyiml_0.1.1.alpha-1_amd64.deb
+sudo apt install ./xiyiml_0.1.2.alpha-1_amd64.deb
 xiyi=xiyiml
 "$xiyi" --version
 ```
@@ -52,16 +52,16 @@ xiyi=xiyiml
 The portable archive contains a static x86_64 Linux executable that also runs on Alpine.
 
 ```sh
-tar -xzf xiyiml-0.1.1-alpha-linux-x86_64.tar.gz
-xiyi="$PWD/xiyiml-0.1.1-alpha-linux-x86_64/xiyiml"
+tar -xzf xiyiml-0.1.2-alpha-linux-x86_64.tar.gz
+xiyi="$PWD/xiyiml-0.1.2-alpha-linux-x86_64/xiyiml"
 "$xiyi" --version
 ```
 
 For the standalone Linux binary, run these commands in its directory.
 
 ```sh
-chmod +x xiyiml-0.1.1-alpha-linux-x86_64
-xiyi="$PWD/xiyiml-0.1.1-alpha-linux-x86_64"
+chmod +x xiyiml-0.1.2-alpha-linux-x86_64
+xiyi="$PWD/xiyiml-0.1.2-alpha-linux-x86_64"
 "$xiyi" --version
 ```
 
@@ -69,7 +69,7 @@ Remove the DEB with `sudo apt remove xiyiml`. Your model projects and weight fil
 
 ### Build and run directly from source
 
-Extract the source ZIP and enter `xiyiml-0.1.1-alpha`. The project uses the Rust 2024 edition and pins Rust 1.100.1. Install rustup before your first build. Windows also needs the MSVC build tools and Windows SDK. On minimal Ubuntu installations, `sudo apt install gcc libc6-dev` supplies the system linker and development files. [Install rustup](https://rustup.rs/) · [Windows build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+Extract the source ZIP and enter `xiyiml-0.1.2-alpha`. The project uses the Rust 2024 edition and pins Rust 1.100.1. Install rustup before your first build. Windows also needs the MSVC build tools and Windows SDK. On minimal Ubuntu installations, `sudo apt install gcc libc6-dev` supplies the system linker and development files. [Install rustup](https://rustup.rs/) · [Windows build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
 
 ```sh
 rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
@@ -80,7 +80,7 @@ cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo tr
 cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo predict from-source.safetensors
 ```
 
-These commands build the library and CLI, print `XiyiML 0.1.1-alpha`, then train and run inference directly from source. The first run writes `from-source.safetensors` and predicts `5.0000`. With Cargo’s default output directory, set `$xiyi = (Resolve-Path .\cli\target\release\xiyiml.exe).Path` in Windows PowerShell, or `xiyi="$PWD/cli/target/release/xiyiml"` on Linux.
+These commands build the library and CLI, print `XiyiML 0.1.2-alpha`, then train and run inference directly from source. The first run writes `from-source.safetensors` and predicts `5.0000`. The current workspace builds into the root target directory. Set `$xiyi = (Resolve-Path .\target\release\xiyiml.exe).Path` in Windows PowerShell, or `xiyi="$PWD/target/release/xiyiml"` on Linux.
 
 ## 2. Train, inspect weights, and run inference
 
@@ -141,8 +141,8 @@ The CLI compiles the model offline and passes the action and weights path to its
 
 | Dataset | Included offline | Sample project |
 | --- | --- | --- |
-| SEMEION | All 1,593 binary 16 × 16 handwritten digits | [Handwritten digit classification](https://github.com/w1767178707/XiyiML/tree/v0.1.1-alpha/tutorials/semeion) |
-| Fashion-MNIST | 1,000 training and 200 test images, balanced across the ten original classes | [Fashion classification](https://github.com/w1767178707/XiyiML/tree/v0.1.1-alpha/tutorials/fashion-mnist) |
+| SEMEION | All 1,593 binary 16 × 16 handwritten digits | [Handwritten digit classification](https://github.com/w1767178707/XiyiML/tree/v0.1.2-alpha/tutorials/semeion) |
+| Fashion-MNIST | 1,000 training and 200 test images, balanced across the ten original classes | [Fashion classification](https://github.com/w1767178707/XiyiML/tree/v0.1.2-alpha/tutorials/fashion-mnist) |
 
 Generate an editable project with the installed or portable CLI. In PowerShell, replace `"$xiyi"` with `& $xiyi`.
 
@@ -155,22 +155,24 @@ cargo run --release --offline --manifest-path fashion/Cargo.toml -- train clothe
 cargo run --release --offline --manifest-path fashion/Cargo.toml -- predict clothes.safetensors
 ```
 
-For all 60,000 training and 10,000 test images, extract the full Fashion-MNIST ZIP and set `XIYIML_FASHION_MNIST_DIR` to the directory containing the four uncompressed IDX files before running the fashion project. The library also accepts individual uncompressed MNIST-format image and label paths via `datasets::load_mnist_idx`. [Full Fashion-MNIST ZIP](https://github.com/w1767178707/XiyiML/releases/download/v0.1.1-alpha/xiyiml-fashion-mnist-idx.zip) · [Torchvision datasets](https://docs.pytorch.org/vision/stable/datasets.html)
+For all 60,000 training and 10,000 test images, extract the full Fashion-MNIST ZIP and set `XIYIML_FASHION_MNIST_DIR` to the directory containing the four uncompressed IDX files before running the fashion project. The library also accepts individual uncompressed MNIST-format image and label paths via `datasets::load_mnist_idx`. [Full Fashion-MNIST ZIP](https://github.com/w1767178707/XiyiML/releases/download/v0.1.2-alpha/xiyiml-fashion-mnist-idx.zip) · [Torchvision datasets](https://docs.pytorch.org/vision/stable/datasets.html)
 
 ## 4. Use XiyiML in an existing Rust application
+
+In this source workspace, run `cargo run --locked --offline -p xiyiml-cli -- datasets` to find vision, text and audio readers. Generate editable training projects with `new <directory> --example ag-news` or `new <directory> --example yesno`. [Dataset guide](docs/datasets.md) · [CPU operator coverage](docs/ann-operators.md) · [Workspace layout](docs/workspace.md)
 
 Run these commands from your application root to add the exact library version from crates.io and fetch the dependencies for the offline example below.
 
 ```sh
-cargo add xiyiml@=0.1.1-alpha
+cargo add xiyiml@=0.1.2-alpha
 cargo fetch --locked
 ```
 
-For offline use, extract the source ZIP beside your application, or unpack the library with `tar -xf xiyiml-0.1.1-alpha.crate`. Both give you a directory named `xiyiml-0.1.1-alpha`. Add the dependency below to the existing `[dependencies]` section of your application’s `Cargo.toml`. Adjust `path` if you use a different layout.
+For offline use, extract the source ZIP beside your application, or unpack the library with `tar -xf xiyiml-0.1.2-alpha.crate`. Both give you a directory named `xiyiml-0.1.2-alpha`. Add the dependency below to the existing `[dependencies]` section of your application’s `Cargo.toml`. Adjust `path` if you use a different layout.
 
 ```toml
 [dependencies]
-xiyiml = { path = "../xiyiml-0.1.1-alpha", version = "=0.1.1-alpha" }
+xiyiml = { path = "../xiyiml-0.1.2-alpha", version = "=0.1.2-alpha" }
 ```
 
 To use the model trained in step 2 in your own application, place `demo.safetensors` at the application root and create `examples/predict.rs` with the following code.
@@ -212,6 +214,17 @@ cargo doc --locked --offline --no-deps --open
 | Inference and research | SafeTensors weight exchange, INT8 quantization, CPU profiling, sparse operations, linear algebra, FFTs, and probability distributions |
 
 For minibatch training and early stopping, see the regression example. For deployment in separate processes, see the weights example. [Regression](examples/regression.rs) · [Weight deployment](examples/deploy_weights.rs)
+
+Run `cargo run --locked --offline --example cpu_operators` inside the extracted source or crate to try in-place ReLU, a forward and backward pass on two CPU workers, GRU state and an FP8 dot product. The FP8 example prints `1.25`. [Example source](examples/cpu_operators.rs)
+
+## Verify the release
+
+The source ZIP ships workspace tests, examples and PyTorch reference data. Run these commands from the extracted directory to reproduce the checks offline. The crates.io package also includes the public library’s tests. [Testing guide](docs/testing.md)
+
+```sh
+cargo test --workspace --all-targets --locked --offline
+cargo test --workspace --doc --locked --offline
+```
 
 ## License
 

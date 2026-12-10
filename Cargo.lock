@@ -3,5 +3,49 @@
 version = 4
 
 [[package]]
+name = "fashion-mnist-classifier"
+version = "0.1.0"
+dependencies = [
+ "xiyiml",
+]
+
+[[package]]
+name = "semeion-digits"
+version = "0.1.0"
+dependencies = [
+ "xiyiml",
+]
+
+[[package]]
 name = "xiyiml"
-version = "0.1.1-alpha"
+version = "0.1.2-alpha"
+dependencies = [
+ "xiyiml-cpu-ann",
+ "xiyiml-datasets",
+]
+
+[[package]]
+name = "xiyiml-cli"
+version = "0.1.2-alpha"
+dependencies = [
+ "xiyiml",
+]
+
+[[package]]
+name = "xiyiml-core"
+version = "0.1.2-alpha"
+
+[[package]]
+name = "xiyiml-cpu-ann"
+version = "0.1.2-alpha"
+dependencies = [
+ "xiyiml",
+ "xiyiml-core",
+]
+
+[[package]]
+name = "xiyiml-datasets"
+version = "0.1.2-alpha"
+dependencies = [
+ "xiyiml-cpu-ann",
+]

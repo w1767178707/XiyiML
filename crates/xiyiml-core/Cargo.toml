@@ -1,0 +1,14 @@
+[package]
+name = "xiyiml-core"
+version = "0.1.2-alpha"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "Shared types and reproducible randomness"
+publish = false
+
+[lib]
+path = "../../src/foundation.rs"
+
+[lints.rust]
+unsafe_code = "forbid"

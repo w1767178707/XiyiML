@@ -115,6 +115,7 @@ impl Tensor {
             if !seen.insert(t.id()) {
                 continue;
             }
+            t.check_output_version()?;
             for (p, v) in &t.0.parents {
                 if p.0.storage.version.get() != *v {
                     return Err(Error::Autograd(

@@ -1,0 +1,17 @@
+[package]
+name = "xiyiml-datasets"
+version = "0.1.2-alpha"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0 AND MIT AND CC-BY-4.0"
+description = "Local dataset readers and adapters"
+publish = false
+
+[lib]
+path = "../../src/dataset_api.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+xiyiml-cpu-ann = { path = "../xiyiml-cpu-ann", version = "=0.1.2-alpha" }

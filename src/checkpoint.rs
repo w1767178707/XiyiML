@@ -454,7 +454,7 @@ pub(crate) fn restore_named_tensors_with_validation(
     apply_assignments(assignments)
 }
 
-fn validate_assignments(
+pub(crate) fn validate_assignments(
     targets: &[(String, Tensor)],
     saved: &[(String, Tensor)],
 ) -> Result<Vec<(Tensor, Tensor)>> {
@@ -560,7 +560,7 @@ fn validate_assignments(
     Ok(assignments.into_values().collect())
 }
 
-fn apply_assignments(assignments: Vec<(Tensor, Tensor)>) -> Result<()> {
+pub(crate) fn apply_assignments(assignments: Vec<(Tensor, Tensor)>) -> Result<()> {
     for (tensor, values) in assignments {
         tensor.assign_tensor(&values)?;
     }

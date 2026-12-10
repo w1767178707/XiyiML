@@ -6,6 +6,43 @@ use crate::{
 };
 use std::cell::RefCell;
 
+#[derive(Clone, Copy, Debug)]
+pub struct CosineSimilarity {
+    pub dim: isize,
+    pub eps: f64,
+}
+impl Default for CosineSimilarity {
+    fn default() -> Self {
+        Self { dim: 1, eps: 1e-8 }
+    }
+}
+impl CosineSimilarity {
+    pub fn forward_pair(&self, x: &Tensor, y: &Tensor) -> Result<Tensor> {
+        functional::cosine_similarity(x, y, self.dim, self.eps)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PairwiseDistance {
+    pub p: f64,
+    pub eps: f64,
+    pub keepdim: bool,
+}
+impl Default for PairwiseDistance {
+    fn default() -> Self {
+        Self {
+            p: 2.0,
+            eps: 1e-6,
+            keepdim: false,
+        }
+    }
+}
+impl PairwiseDistance {
+    pub fn forward_pair(&self, x: &Tensor, y: &Tensor) -> Result<Tensor> {
+        functional::pairwise_distance(x, y, self.p, self.eps, self.keepdim)
+    }
+}
+
 #[derive(Debug)]
 pub struct Bilinear {
     pub weight: Tensor,
@@ -15,6 +52,21 @@ pub struct Bilinear {
     out: usize,
 }
 impl Bilinear {
+    fn from_weight(weight: &Tensor, bias: Option<&Tensor>) -> Result<Self> {
+        let dims = weight.shape();
+        let &[out, in1, in2] = dims.as_slice() else {
+            return Err(Error::InvalidShape(
+                "bilinear requires [out, in1, in2] weight".into(),
+            ));
+        };
+        Ok(Self {
+            weight: weight.clone(),
+            bias: bias.cloned(),
+            in1,
+            in2,
+            out,
+        })
+    }
     pub fn new(in1: usize, in2: usize, out: usize, bias: bool, rng: &mut Rng) -> Result<Self> {
         if in1 == 0 || in2 == 0 || out == 0 {
             return Err(Error::InvalidArgument(
@@ -78,6 +130,10 @@ impl Bilinear {
             Ok(output)
         }
     }
+}
+/// Bilinear map using a caller-owned `[out,in1,in2]` table.
+pub fn bilinear(x: &Tensor, y: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+    Bilinear::from_weight(weight, bias)?.forward_pair(x, y)
 }
 impl Module for Bilinear {
     /// Self-bilinear composition; requires equal input feature dimensions.

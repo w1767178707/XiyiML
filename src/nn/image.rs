@@ -54,7 +54,7 @@ pub enum PaddingMode {
     Circular,
 }
 /// Padding follows PyTorch's reversed spatial order: `[left,right,top,bottom,...]`.
-/// Negative values crop the corresponding side before positive padding is applied.
+/// Negative values crop the corresponding side. Reflections use the original input edge.
 pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tensor> {
     let shape = input.shape();
     if !padding.len().is_multiple_of(2) || padding.len() / 2 > shape.len() {
@@ -62,19 +62,33 @@ pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tenso
             "padding must have pairs for trailing dimensions".into(),
         ));
     }
-    if matches!(mode,PaddingMode::Constant(v)if !v.is_finite()) {
+    if !input.dtype().is_floating() && matches!(mode,PaddingMode::Constant(v)if !v.is_finite()) {
         return Err(Error::InvalidArgument(
             "constant padding value must be finite".into(),
         ));
     }
     let mut starts = vec![0usize; shape.len()];
     let mut cropped = shape.clone();
-    let mut left = vec![0usize; shape.len()];
+    let mut left = vec![0isize; shape.len()];
     let mut output = shape.clone();
     for pair in 0..padding.len() / 2 {
         let a = shape.len() - 1 - pair;
         let lo = padding[2 * pair];
         let hi = padding[2 * pair + 1];
+        if matches!(mode, PaddingMode::Replicate | PaddingMode::Reflect) {
+            if shape[a] == 0
+                || (matches!(mode, PaddingMode::Reflect)
+                    && (lo as i128 >= shape[a] as i128 || hi as i128 >= shape[a] as i128))
+            {
+                return Err(Error::InvalidShape(
+                    "invalid source dimension or reflection extent".into(),
+                ));
+            }
+            output[a] = usize::try_from(shape[a] as i128 + lo as i128 + hi as i128)
+                .map_err(|_| Error::InvalidShape("invalid padding output size".into()))?;
+            left[a] = lo;
+            continue;
+        }
         let start = lo.unsigned_abs() * usize::from(lo < 0);
         let end = hi.unsigned_abs() * usize::from(hi < 0);
         let dim = shape[a]
@@ -88,15 +102,15 @@ pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tenso
         }
         starts[a] = start;
         cropped[a] = dim;
-        left[a] = if lo > 0 { lo as usize } else { 0 };
+        left[a] = lo.max(0);
         let right = if hi > 0 { hi as usize } else { 0 };
-        if matches!(mode, PaddingMode::Reflect) && (left[a] >= dim || right >= dim) {
+        if matches!(mode, PaddingMode::Circular) && (left[a] as usize > dim || right > dim) {
             return Err(Error::InvalidArgument(
-                "reflection padding must be smaller than input dimension".into(),
+                "circular padding cannot wrap more than once".into(),
             ));
         }
         output[a] = dim
-            .checked_add(left[a])
+            .checked_add(left[a] as usize)
             .and_then(|d| d.checked_add(right))
             .ok_or_else(|| Error::InvalidShape("padding output overflows".into()))?;
     }
@@ -157,8 +171,10 @@ pub enum InterpolationMode {
     Bicubic,
 }
 fn cubic(x: f64) -> f64 {
+    cubic_filter(x, -0.75)
+}
+fn cubic_filter(x: f64, a: f64) -> f64 {
     let x = x.abs();
-    let a = -0.75;
     if x <= 1.0 {
         (a + 2.0) * x * x * x - (a + 3.0) * x * x + 1.0
     } else if x < 2.0 {
@@ -166,6 +182,101 @@ fn cubic(x: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Antialiased bilinear or bicubic resampling of a floating NCHW image.
+/// Each separable filter is normalized over the available input pixels at the border.
+pub fn interpolate_antialias(
+    input: &Tensor,
+    size: [usize; 2],
+    mode: InterpolationMode,
+    align_corners: bool,
+) -> Result<Tensor> {
+    if input.ndim() != 4
+        || input.shape()[2..].contains(&0)
+        || size.contains(&0)
+        || !input.dtype().is_floating()
+    {
+        return Err(Error::InvalidShape(
+            "antialiased interpolation requires floating NCHW and positive spatial sizes".into(),
+        ));
+    }
+    let radius = match mode {
+        InterpolationMode::Bilinear => 1.0,
+        InterpolationMode::Bicubic => 2.0,
+        _ => {
+            return Err(Error::InvalidArgument(
+                "antialias requires bilinear or bicubic interpolation".into(),
+            ));
+        }
+    };
+    let dtype = input.dtype();
+    let mut result = if matches!(dtype, crate::DType::BF16 | crate::DType::F16) {
+        input.to_dtype(crate::DType::F32)?
+    } else {
+        input.clone()
+    };
+    for (axis, target) in [(3, size[1]), (2, size[0])] {
+        let mut shape = result.shape();
+        let source = shape[axis];
+        if source == target {
+            continue;
+        }
+        let stride: usize = shape[axis + 1..].iter().product();
+        shape[axis] = target;
+        let count = checked_elements(&shape)?;
+        if count == 0 {
+            result = result.reshape(&shape)?;
+            continue;
+        }
+        let scale = if !align_corners {
+            source as f64 / target as f64
+        } else if target > 1 {
+            (source - 1) as f64 / (target - 1) as f64
+        } else {
+            0.0
+        };
+        let stretch = scale.max(1.0);
+        let support = radius * stretch;
+        let mut filters = Vec::with_capacity(target);
+        for i in 0..target {
+            let center = (i as f64 + 0.5) * scale;
+            let start = ((center - support + 0.5) as usize).min(source);
+            let stop = ((center + support + 0.5) as usize).min(source);
+            let mut taps = Vec::with_capacity(stop - start);
+            let mut total = 0.0;
+            for j in start..stop {
+                let distance = (j as f64 + 0.5 - center) / stretch;
+                let w = if radius == 1.0 {
+                    (1.0 - distance.abs()).max(0.0)
+                } else {
+                    cubic_filter(distance, -0.5)
+                };
+                if w != 0.0 {
+                    taps.push((j, w));
+                    total += w;
+                }
+            }
+            for (_, w) in &mut taps {
+                *w /= total;
+            }
+            filters.push(taps);
+        }
+        let data = result.data();
+        let mut values = Vec::with_capacity(count);
+        let mut edges = Vec::with_capacity(count);
+        for idx in 0..count {
+            let base = idx / stride / target * source * stride + idx % stride;
+            let row: Vec<_> = filters[(idx / stride) % target]
+                .iter()
+                .map(|&(j, w)| (base + j * stride, w))
+                .collect();
+            values.push(row.iter().map(|&(j, w)| data[j] * w).sum());
+            edges.push(row);
+        }
+        result = super::higher::linear_operation(&result, values, shape, edges)?;
+    }
+    result.to_dtype(dtype)
 }
 /// Resample NC-spatial tensors to explicit output sizes. Linear variants use
 /// PyTorch's half-pixel convention unless align_corners is true. No antialiasing.
@@ -283,6 +394,37 @@ impl Module for Upsample {
         Vec::new()
     }
 }
+
+macro_rules! upsample2d {
+    ($name:ident, $mode:expr, $align:expr) => {
+        #[derive(Clone, Copy, Debug)]
+        pub struct $name {
+            pub output_size: [usize; 2],
+        }
+        impl $name {
+            pub fn new(output_size: [usize; 2]) -> Self {
+                Self { output_size }
+            }
+        }
+        impl Module for $name {
+            fn forward(&self, x: &Tensor) -> Result<Tensor> {
+                interpolate(x, &self.output_size, $mode, $align)
+            }
+            fn parameters(&self) -> Vec<Tensor> {
+                Vec::new()
+            }
+            fn forward_with_state(
+                &self,
+                x: &Tensor,
+                _: &crate::func::FunctionalState<'_>,
+            ) -> Result<Tensor> {
+                self.forward(x)
+            }
+        }
+    };
+}
+upsample2d!(UpsamplingNearest2d, InterpolationMode::Nearest, false);
+upsample2d!(UpsamplingBilinear2d, InterpolationMode::Bilinear, true);
 
 #[derive(Clone, Copy, Debug)]
 pub struct PixelShuffle {

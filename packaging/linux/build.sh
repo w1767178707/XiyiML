@@ -19,7 +19,7 @@ cd "$root"
 manifest=cli/Cargo.toml
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
 target=x86_64-unknown-linux-musl
-build_dir=${CARGO_TARGET_DIR:-"$root/cli/target"}
+build_dir=${CARGO_TARGET_DIR:-"$root/target"}
 cargo build --manifest-path "$manifest" --release --locked --offline --target "$target" --target-dir "$build_dir"
 binary=$build_dir/$target/release/xiyiml
 readelf -lWd "$binary" > "$stage/elf"

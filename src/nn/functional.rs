@@ -3,9 +3,37 @@ pub use super::activations::{celu, hardshrink, softshrink, threshold};
 pub use super::configured_conv::{conv1d_configured, conv2d_configured, conv3d_configured};
 pub use super::fractional::{channel_shuffle, fractional_max_pool2d, fractional_max_pool3d};
 pub use super::functional_layers::*;
-pub use crate::loss::{linear_cross_entropy, triplet_margin_with_distance_loss};
+pub use super::parallel::data_parallel;
+pub use crate::loss::{
+    binary_cross_entropy, binary_cross_entropy_with_logits, cosine_embedding_loss, cross_entropy,
+    ctc_loss, gaussian_nll_loss, hinge_embedding_loss, huber_loss, kl_div, linear_cross_entropy,
+    mae_with_reduction as l1_loss, margin_ranking_loss, mse_with_reduction as mse_loss,
+    multi_margin_loss, multilabel_margin_loss, multilabel_soft_margin_loss, nll_loss,
+    poisson_nll_loss, smooth_l1_loss, soft_margin_loss, triplet_margin_loss,
+    triplet_margin_with_distance_loss,
+};
 use crate::{Error, Result, Tensor, linalg, random::Rng};
+mod grouped;
+mod inplace;
+mod operators;
+mod rotary;
+mod scaled;
 mod stochastic;
+pub use super::embedding_bag::{EmbeddingBagOptions, embedding_bag};
+pub use super::extra::prelu;
+pub use super::norm::{ChannelNormOptions, batch_norm, instance_norm};
+pub use super::research_layers::bilinear;
+pub use super::{
+    affine_grid, grid_sample, interpolate, interpolate_antialias, pad, scaled_dot_product_attention,
+};
+pub use grouped::grouped_mm;
+pub use inplace::{elu_, hardtanh_, leaky_relu_, relu_, rrelu_, threshold_};
+pub use operators::*;
+pub use rotary::{RotaryLayout, rotary_embedding};
+pub use scaled::{
+    LowPrecisionFormat, Scale, ScaleValues, ScaledOperand, ScalingType, SwizzleType, scaled_addmm,
+    scaled_addmm_, scaled_grouped_mm, scaled_mm,
+};
 pub(super) use stochastic::with_layer_rng;
 pub use stochastic::{
     alpha_dropout, dropout, dropout1d, dropout2d, dropout3d, feature_alpha_dropout, rrelu,

@@ -1,6 +1,6 @@
 [package]
 name = "xiyiml-cli"
-version = "0.1.1-alpha"
+version = "0.1.2-alpha"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -9,12 +9,10 @@ publish = false
 [[bin]]
 name = "xiyiml"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
-xiyiml = { path = "..", version = "=0.1.1-alpha" }
+xiyiml = { path = "..", version = "=0.1.2-alpha" }
 
 [lints.rust]
 unsafe_code = "forbid"
-
-[profile.release]
-strip = true

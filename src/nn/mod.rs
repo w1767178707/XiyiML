@@ -9,6 +9,9 @@ mod configured_conv;
 mod containers;
 mod conv;
 mod criterion;
+mod distributed;
+pub use distributed::DistributedDataParallel;
+pub mod detection;
 pub(crate) mod dynamic_quantization;
 mod embedding_bag;
 mod extra;
@@ -24,10 +27,18 @@ mod layers;
 mod lazy;
 mod linear_cross_entropy;
 mod module_tools;
+mod roi_align;
 mod traversal;
 pub use traversal::{ModuleInfo, get_submodule, module_summary, named_modules};
 mod norm;
 mod packed;
+mod parallel;
+mod process_group;
+pub use norm::SyncBatchNorm;
+pub use parallel::DataParallel;
+pub use process_group::CpuProcessGroup;
+mod padding;
+pub use padding::*;
 mod parameters;
 pub mod parametrize;
 mod recurrent;
@@ -91,9 +102,12 @@ pub use packed::{
 pub use parameters::{ParameterDict, ParameterList};
 pub use recurrent::{LstmCell, RnnCell, RnnNonlinearity, RnnOptions};
 pub use regularization::{AlphaDropout, FeatureAlphaDropout};
-pub use research_layers::{Bilinear, LocalResponseNorm, RRelu, Softmin, Softsign, Tanhshrink};
+pub use research_layers::{
+    Bilinear, CosineSimilarity, LocalResponseNorm, PairwiseDistance, RRelu, Softmin, Softsign,
+    Tanhshrink,
+};
 pub use sampling::*;
-pub use sequence::{Gru, GruCell, Lstm, RecurrentConfig, Rnn};
+pub use sequence::{Gru, GruCell, Lstm, RecurrentConfig, Rnn, RnnBase};
 pub use sequence_fusion::{
     EvalFusionKind, FusedEvalPair, SequentialFusionConfig, SequentialFusionReport,
     fuse_sequential_eval, preview_sequential_fusion,

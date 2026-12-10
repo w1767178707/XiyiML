@@ -2,11 +2,11 @@
   "use strict";
   const root = document.documentElement;
   const repository = "https://github.com/w1767178707/XiyiML";
-  const version = "0.1.1-alpha";
+  const version = "0.1.2-alpha";
   const prefix = `xiyiml-${version}`;
   const win = `${prefix}-windows-x86_64`;
   const linux = `${prefix}-linux-x86_64`;
-  const deb = "xiyiml_0.1.1.alpha-1_amd64.deb";
+  const deb = "xiyiml_0.1.2.alpha-1_amd64.deb";
   const source = `${prefix}-source.zip`;
   const power = '& $xiyi ';
   const shell = '"$xiyi" ';

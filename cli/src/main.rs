@@ -12,9 +12,10 @@ XiyiML CPU AI research framework
 
 Usage:
   xiyiml --version
-  xiyiml --license                 Print the Apache License 2.0
+  xiyiml datasets [vision|audio|text]  List dataset availability and Rust readers
+  xiyiml --license                Print the framework and dataset licenses
   xiyiml new <directory>          Create an offline Rust project in a new directory
-  xiyiml new <directory> --example <semeion|fashion-mnist>
+  xiyiml new <directory> --example <semeion|fashion-mnist|ag-news|yesno>
   xiyiml init-model <model.rs>    Create a standalone Rust model at a path of your choice
   xiyiml train <model.rs> <weights> [--module]    Compile and run the train action
   xiyiml predict <model.rs> <weights> [--module]  Compile and run the predict action
@@ -64,6 +65,23 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
         [flag] if flag == "--version" || flag == "-V" => {
             println!("XiyiML {}", env!("CARGO_PKG_VERSION"))
         }
+        [cmd, args @ ..] if cmd == "datasets" => {
+            let domain = match args {
+                [] => None,
+                [domain] if domain == "vision" || domain == "audio" || domain == "text" => {
+                    domain.to_str()
+                }
+                _ => return Err("use xiyiml datasets [vision|audio|text]".into()),
+            };
+            for (index, row) in xiyiml::datasets::PYTORCH_CATALOG_TSV.lines().enumerate() {
+                if index == 0
+                    || domain.is_none()
+                    || row.split_once('\t').map(|(key, _)| key) == domain
+                {
+                    println!("{row}");
+                }
+            }
+        }
         [cmd, dir] if cmd == "new" => {
             let dir = Path::new(dir);
             project::create(dir, None)
@@ -74,16 +92,30 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             );
         }
         [cmd, dir, flag, name] if cmd == "new" && flag == "--example" => {
-            let template: &[u8] = match name.to_str() {
-                Some("semeion") => include_bytes!("../../tutorials/semeion/model.rs"),
-                Some("fashion-mnist") => include_bytes!("../../tutorials/fashion-mnist/model.rs"),
-                _ => return Err("use --example semeion or --example fashion-mnist".into()),
+            let (template, arguments): (&[u8], &str) = match name.to_str() {
+                Some("semeion") => (
+                    include_bytes!("../../tutorials/semeion/model.rs"),
+                    "<weights>",
+                ),
+                Some("fashion-mnist") => (
+                    include_bytes!("../../tutorials/fashion-mnist/model.rs"),
+                    "<weights>",
+                ),
+                Some("ag-news") => (
+                    include_bytes!("../../examples/text_classification.rs"),
+                    "<train.csv> <weights>",
+                ),
+                Some("yesno") => (
+                    include_bytes!("../../examples/yesno.rs"),
+                    "<waves_yesno_dir> <weights>",
+                ),
+                _ => return Err("choose --example semeion, fashion-mnist, ag-news or yesno".into()),
             };
             let dir = Path::new(dir);
             project::create(dir, Some(template))
                 .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
             println!(
-                "Created {}. Run cargo run --release --offline -- train <weights> from that directory.",
+                "Created {}. Run cargo run --release --offline -- train {arguments} from that directory.",
                 dir.display()
             );
         }

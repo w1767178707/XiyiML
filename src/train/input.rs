@@ -197,6 +197,32 @@ impl Collate for BorrowedCollate<'_> {
         self.0.collate(samples)
     }
 }
+// Checkpoints use the public paths from before the workspace split.
+fn collate_type<C>() -> String {
+    let mut name = String::new();
+    for part in std::any::type_name::<C>()
+        .split_inclusive(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+    {
+        let replacement = [
+            ("xiyiml_core::dtype::DType", "xiyiml::tensor::DType"),
+            ("xiyiml::foundation::dtype::DType", "xiyiml::tensor::DType"),
+            ("xiyiml::foundation::", "xiyiml::"),
+            ("xiyiml_cpu_ann::", "xiyiml::"),
+            ("xiyiml_datasets::datasets::", "xiyiml::datasets::"),
+            ("xiyiml_core::", "xiyiml::"),
+        ]
+        .into_iter()
+        .find_map(|(old, new)| part.strip_prefix(old).map(|tail| (new, tail)));
+        if let Some((prefix, tail)) = replacement {
+            name.push_str(prefix);
+            name.push_str(tail);
+        } else {
+            name.push_str(part);
+        }
+    }
+    name
+}
+
 fn schema(key: &str, kind: &str, detail: &str) -> Result<Vec<u8>> {
     if key.is_empty() || key.contains('\0') {
         return Err(invalid(
@@ -300,7 +326,7 @@ impl<D: Dataset + ?Sized, C: Collate> BatchSource for MapBatchSource<'_, D, C> {
             &format!(
                 "{}:{}:{:016x}",
                 self.dataset.len(),
-                std::any::type_name::<C>(),
+                collate_type::<C>(),
                 sampler_fingerprint(self.sampler)?
             ),
         )
@@ -365,7 +391,7 @@ impl<D: ThreadDataset + ?Sized, C: Collate> BatchSource for ParallelBatchSource<
             &format!(
                 "{}:{}:{:016x}",
                 self.dataset.len(),
-                std::any::type_name::<C>(),
+                collate_type::<C>(),
                 sampler_fingerprint(self.sampler)?
             ),
         )
@@ -425,7 +451,7 @@ impl<D: IterableDataset + ?Sized, C: Collate> BatchSource for ReplayableIterable
         schema(
             &self.key,
             "replayable_iterable",
-            &format!("{}:{}", self.max_batches, std::any::type_name::<C>()),
+            &format!("{}:{}", self.max_batches, collate_type::<C>()),
         )
     }
     fn epoch(&self, config: BatchConfig, saved: Option<&[usize]>) -> Result<BatchStream<'_>> {

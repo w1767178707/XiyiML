@@ -10,9 +10,11 @@ use crate::{
 };
 mod cache;
 mod dense_attention;
+mod encoder_decoder;
 mod scores;
 mod streaming;
 pub use cache::{KvCache, KvCacheState, TransformerCache};
+pub use encoder_decoder::Transformer;
 
 fn mask_values(mask: &Tensor, keep_true: bool, dtype: DType) -> Result<Tensor> {
     if mask.dtype() == DType::Bool {
@@ -1515,15 +1517,23 @@ impl TransformerDecoder {
         memory: &Tensor,
         causal: bool,
     ) -> Result<Tensor> {
+        self.forward_masked(
+            target,
+            memory,
+            DecoderMasks {
+                causal,
+                ..Default::default()
+            },
+        )
+    }
+    pub fn forward_masked(
+        &self,
+        target: &Tensor,
+        memory: &Tensor,
+        masks: DecoderMasks<'_>,
+    ) -> Result<Tensor> {
         let x = self.layers.iter().try_fold(target.clone(), |x, m| {
-            m.forward_with_memory(
-                &x,
-                memory,
-                DecoderMasks {
-                    causal,
-                    ..Default::default()
-                },
-            )
+            m.forward_with_memory(&x, memory, masks)
         })?;
         if let Some(n) = &self.norm {
             n.forward(&x)

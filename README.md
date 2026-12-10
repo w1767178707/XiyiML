@@ -1,6 +1,6 @@
-# 希夷（XiyiML）v0.1.1-alpha
+# 希夷（XiyiML）v0.1.2-alpha
 
-**简体中文** · [English](README.en.md) · [项目主页](https://w1767178707.github.io/XiyiML/) · [下载 v0.1.1-alpha](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.1-alpha)
+**简体中文** · [English](README.en.md) · [项目主页](https://w1767178707.github.io/XiyiML/) · [下载 v0.1.2-alpha](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.2-alpha)
 
 希夷是用纯 Rust 构建的人工智能研究框架，在 CPU 上提供张量、自动求导、模型训练和推理。运行库零第三方依赖，禁止使用 `unsafe`。默认权重格式为 **SafeTensors**。
 
@@ -8,11 +8,11 @@
 
 | 想做什么 | 下载什么 |
 | --- | --- |
-| 在 Windows x86_64 安装命令行工具 | `xiyiml-0.1.1-alpha-windows-x86_64.msi` |
-| 在 Ubuntu 或 Debian x86_64 安装 | `xiyiml_0.1.1.alpha-1_amd64.deb` |
+| 在 Windows x86_64 安装命令行工具 | `xiyiml-0.1.2-alpha-windows-x86_64.msi` |
+| 在 Ubuntu 或 Debian x86_64 安装 | `xiyiml_0.1.2.alpha-1_amd64.deb` |
 | 免安装运行 | Windows 的 `-portable.zip` 或 Linux 的 `.tar.gz` 便携包，均附许可证。也可下载对应平台的单个可执行文件 |
-| 阅读、修改或直接编译框架和 CLI | `xiyiml-0.1.1-alpha-source.zip` |
-| 在现有 Rust 项目中使用库 | [crates.io 上的 xiyiml](https://crates.io/crates/xiyiml/0.1.1-alpha)、离线库包 `xiyiml-0.1.1-alpha.crate` 或源码 ZIP |
+| 阅读、修改或直接编译框架和 CLI | `xiyiml-0.1.2-alpha-source.zip` |
+| 在现有 Rust 项目中使用库 | [crates.io 上的 xiyiml](https://crates.io/crates/xiyiml/0.1.2-alpha)、离线库包 `xiyiml-0.1.2-alpha.crate` 或源码 ZIP |
 
 CLI 自带完整的 Rust 库源码和一个可运行的训练示例。运行 CLI、查看权重和试跑示例只需要对应平台的二进制。编译自己的 Rust 模型才需要 Rust 工具链。同目录的 `SHA256SUMS` 给出了发布文件的 SHA-256 校验值。
 
@@ -32,19 +32,19 @@ $xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
 使用便携 ZIP 时，在下载目录运行。
 
 ```powershell
-Expand-Archive .\xiyiml-0.1.1-alpha-windows-x86_64-portable.zip -DestinationPath .\xiyiml-portable
+Expand-Archive .\xiyiml-0.1.2-alpha-windows-x86_64-portable.zip -DestinationPath .\xiyiml-portable
 $xiyi = (Resolve-Path .\xiyiml-portable\xiyiml.exe).Path
 & $xiyi --version
 ```
 
-下载单个 EXE 时，将 `$xiyi` 设为 `(Resolve-Path .\xiyiml-0.1.1-alpha-windows-x86_64.exe).Path`。MSI 可通过 Windows“已安装的应用”卸载。
+下载单个 EXE 时，将 `$xiyi` 设为 `(Resolve-Path .\xiyiml-0.1.2-alpha-windows-x86_64.exe).Path`。MSI 可通过 Windows“已安装的应用”卸载。
 
 ### Linux 安装包或免安装版
 
-在 Ubuntu 或 Debian 的下载目录安装本地 DEB，随后可以从任意目录使用 `xiyiml`。下方命令使用 GitHub Releases 的文件名。如果使用本地构建的 DEB，请将文件名中的 `0.1.1.alpha` 换为 `0.1.1~alpha`。
+在 Ubuntu 或 Debian 的下载目录安装本地 DEB，随后可以从任意目录使用 `xiyiml`。下方命令使用 GitHub Releases 的文件名。如果使用本地构建的 DEB，请将文件名中的 `0.1.2.alpha` 换为 `0.1.2~alpha`。
 
 ```sh
-sudo apt install ./xiyiml_0.1.1.alpha-1_amd64.deb
+sudo apt install ./xiyiml_0.1.2.alpha-1_amd64.deb
 xiyi=xiyiml
 "$xiyi" --version
 ```
@@ -52,16 +52,16 @@ xiyi=xiyiml
 便携版是静态 x86_64 Linux 程序，也可在 Alpine 上运行。
 
 ```sh
-tar -xzf xiyiml-0.1.1-alpha-linux-x86_64.tar.gz
-xiyi="$PWD/xiyiml-0.1.1-alpha-linux-x86_64/xiyiml"
+tar -xzf xiyiml-0.1.2-alpha-linux-x86_64.tar.gz
+xiyi="$PWD/xiyiml-0.1.2-alpha-linux-x86_64/xiyiml"
 "$xiyi" --version
 ```
 
 如果下载的是单文件，在该文件所在目录运行。
 
 ```sh
-chmod +x xiyiml-0.1.1-alpha-linux-x86_64
-xiyi="$PWD/xiyiml-0.1.1-alpha-linux-x86_64"
+chmod +x xiyiml-0.1.2-alpha-linux-x86_64
+xiyi="$PWD/xiyiml-0.1.2-alpha-linux-x86_64"
 "$xiyi" --version
 ```
 
@@ -69,7 +69,7 @@ xiyi="$PWD/xiyiml-0.1.1-alpha-linux-x86_64"
 
 ### 从源码直接构建并启动
 
-解压源码 ZIP，进入 `xiyiml-0.1.1-alpha` 目录。项目采用 Rust 2024 edition，固定工具链为 Rust 1.100.1。首次编译前安装 rustup。Windows 还需要 MSVC 构建工具及 Windows SDK，Ubuntu 最小安装可用 `sudo apt install gcc libc6-dev` 准备链接器和开发文件。[安装 rustup](https://rustup.rs/) · [Windows 构建工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+解压源码 ZIP，进入 `xiyiml-0.1.2-alpha` 目录。项目采用 Rust 2024 edition，固定工具链为 Rust 1.100.1。首次编译前安装 rustup。Windows 还需要 MSVC 构建工具及 Windows SDK，Ubuntu 最小安装可用 `sudo apt install gcc libc6-dev` 准备链接器和开发文件。[安装 rustup](https://rustup.rs/) · [Windows 构建工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
 
 ```sh
 rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
@@ -80,7 +80,7 @@ cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo tr
 cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo predict from-source.safetensors
 ```
 
-这些命令依次构建库和 CLI，显示版本 `XiyiML 0.1.1-alpha`，再从源码启动训练和推理。首次运行会生成 `from-source.safetensors`，预测输出为 `5.0000`。使用 Cargo 默认输出目录时，Windows PowerShell 中设置 `$xiyi = (Resolve-Path .\cli\target\release\xiyiml.exe).Path`，Linux 中设置 `xiyi="$PWD/cli/target/release/xiyiml"`。
+这些命令依次构建库和 CLI，显示版本 `XiyiML 0.1.2-alpha`，再从源码启动训练和推理。首次运行会生成 `from-source.safetensors`，预测输出为 `5.0000`。当前 workspace 的默认输出位于根目录。Windows PowerShell 中设置 `$xiyi = (Resolve-Path .\target\release\xiyiml.exe).Path`，Linux 中设置 `xiyi="$PWD/target/release/xiyiml"`。
 
 ## 2. 训练、查看权重、独立推理
 
@@ -141,8 +141,8 @@ CLI 离线编译模型，并向它的 `main` 传入操作名和权重路径。�
 
 | 数据集 | 离线可用的内容 | 训练样例工程 |
 | --- | --- | --- |
-| SEMEION | 全部 1,593 张 16 × 16 二值手写数字图像 | [手写数字分类](https://github.com/w1767178707/XiyiML/tree/v0.1.1-alpha/tutorials/semeion) |
-| Fashion-MNIST | 官方训练集抽取 1,000 张、测试集抽取 200 张，十类均衡 | [服饰分类](https://github.com/w1767178707/XiyiML/tree/v0.1.1-alpha/tutorials/fashion-mnist) |
+| SEMEION | 全部 1,593 张 16 × 16 二值手写数字图像 | [手写数字分类](https://github.com/w1767178707/XiyiML/tree/v0.1.2-alpha/tutorials/semeion) |
+| Fashion-MNIST | 官方训练集抽取 1,000 张、测试集抽取 200 张，十类均衡 | [服饰分类](https://github.com/w1767178707/XiyiML/tree/v0.1.2-alpha/tutorials/fashion-mnist) |
 
 安装版和便携版均可生成可编辑的训练工程。PowerShell 中将下列命令的 `"$xiyi"` 换成 `& $xiyi`。
 
@@ -155,22 +155,24 @@ cargo run --release --offline --manifest-path fashion/Cargo.toml -- train clothe
 cargo run --release --offline --manifest-path fashion/Cargo.toml -- predict clothes.safetensors
 ```
 
-使用完整的 60,000 张训练图和 10,000 张测试图时，解压全量 Fashion-MNIST 数据包，将环境变量 `XIYIML_FASHION_MNIST_DIR` 设为包含四个未压缩 IDX 文件的目录，再运行服饰分类工程。库函数 `datasets::load_mnist_idx` 也接受分别指定的、未压缩的 MNIST 格式图像和标签文件路径。[完整 Fashion-MNIST 数据包](https://github.com/w1767178707/XiyiML/releases/download/v0.1.1-alpha/xiyiml-fashion-mnist-idx.zip) · [Torchvision 数据集](https://docs.pytorch.org/vision/stable/datasets.html)
+使用完整的 60,000 张训练图和 10,000 张测试图时，解压全量 Fashion-MNIST 数据包，将环境变量 `XIYIML_FASHION_MNIST_DIR` 设为包含四个未压缩 IDX 文件的目录，再运行服饰分类工程。库函数 `datasets::load_mnist_idx` 也接受分别指定的、未压缩的 MNIST 格式图像和标签文件路径。[完整 Fashion-MNIST 数据包](https://github.com/w1767178707/XiyiML/releases/download/v0.1.2-alpha/xiyiml-fashion-mnist-idx.zip) · [Torchvision 数据集](https://docs.pytorch.org/vision/stable/datasets.html)
 
 ## 4. 接入已有 Rust 应用
+
+当前工作区源码可用 `cargo run --locked --offline -p xiyiml-cli -- datasets` 查看视觉、文本和音频数据集及相应的 Rust 入口。AG_NEWS 和 YESNO 的样例工程分别用 `new <目录> --example ag-news` 和 `new <目录> --example yesno` 创建。[数据集与训练](docs/datasets.md) · [CPU 算子对照](docs/ann-operators.md) · [工作区结构](docs/workspace.md)
 
 在应用根目录运行以下命令，从 crates.io 添加此版本的库并下载依赖，随后即可离线运行示例。
 
 ```sh
-cargo add xiyiml@=0.1.1-alpha
+cargo add xiyiml@=0.1.2-alpha
 cargo fetch --locked
 ```
 
-离线接入时，将源码 ZIP 解压到应用的同级目录，也可用 `tar -xf xiyiml-0.1.1-alpha.crate` 解出同名库目录。在应用的 `Cargo.toml` 中将以下依赖项合入已有的 `[dependencies]` 节。目录位置不同时调整 `path`。
+离线接入时，将源码 ZIP 解压到应用的同级目录，也可用 `tar -xf xiyiml-0.1.2-alpha.crate` 解出同名库目录。在应用的 `Cargo.toml` 中将以下依赖项合入已有的 `[dependencies]` 节。目录位置不同时调整 `path`。
 
 ```toml
 [dependencies]
-xiyiml = { path = "../xiyiml-0.1.1-alpha", version = "=0.1.1-alpha" }
+xiyiml = { path = "../xiyiml-0.1.2-alpha", version = "=0.1.2-alpha" }
 ```
 
 要在自己的应用中使用第 2 步的训练结果，将 `demo.safetensors` 放到应用根目录，创建 `examples/predict.rs`，写入以下代码。
@@ -212,6 +214,17 @@ cargo doc --locked --offline --no-deps --open
 | 推理与研究工具 | SafeTensors 权重互换、INT8 量化、CPU 性能分析、稀疏运算、线性代数、FFT 与概率分布 |
 
 批训练和早停可参考回归示例，跨进程部署可参考权重示例。[回归训练](examples/regression.rs) · [权重部署](examples/deploy_weights.rs)
+
+在源码或库包目录执行 `cargo run --locked --offline --example cpu_operators`，可试用原地 ReLU、双线程前向与反向传播、GRU 状态和 FP8 点积。示例中 FP8 点积的结果为 `1.25`。[示例源码](examples/cpu_operators.rs)
+
+## 验证发行版
+
+源码 ZIP 包含 workspace 测试、示例和 PyTorch 数值对照数据。在解压目录执行以下命令可离线复验。crates.io 库包也附带公共库的测试。[测试说明](docs/testing.md)
+
+```sh
+cargo test --workspace --all-targets --locked --offline
+cargo test --workspace --doc --locked --offline
+```
 
 ## 许可证
 
