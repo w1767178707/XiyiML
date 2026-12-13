@@ -12,8 +12,8 @@ license = "Apache-2.0 AND MIT AND CC-BY-4.0"
 homepage = "https://w1767178707.github.io/XiyiML/"
 repository = "https://github.com/w1767178707/XiyiML"
 readme = "README.md"
-keywords = ["machine-learning", "autograd", "ai", "tensor", "cpu"]
-categories = ["science", "mathematics", "algorithms"]
+keywords = ["ai", "machine-learning", "deep-learning", "neuromorphic", "snn"]
+categories = ["artificial-intelligence", "science", "mathematics", "algorithms"]
 include = [
     "/src/**",
     "/datasets/**",
