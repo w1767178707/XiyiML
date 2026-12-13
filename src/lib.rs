@@ -16,4 +16,5 @@
 #![forbid(unsafe_code)]
 
 pub use xiyiml_cpu_ann::*;
+pub use xiyiml_cpu_snn as snn;
 pub use xiyiml_datasets as datasets;

@@ -272,9 +272,13 @@ impl Distribution for Normal {
 }
 impl KlDivergence for Normal {
     fn kl_divergence(&self, q: &Self) -> Result<Tensor> {
-        let v = self.scale.div(&q.scale)?.square()?;
+        let log_variance_ratio = self.scale.log()?.sub(&q.scale.log()?)?.scale(2.)?;
         let d = self.loc.sub(&q.loc)?.div(&q.scale)?.square()?;
-        add(&v.add(&d)?.sub(&v.log()?)?, -1.)?.scale(0.5)
+        log_variance_ratio
+            .expm1()?
+            .sub(&log_variance_ratio)?
+            .add(&d)?
+            .scale(0.5)
     }
 }
 

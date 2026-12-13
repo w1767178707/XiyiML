@@ -279,21 +279,26 @@ impl Blocks {
                 }
             }
         }
-        let (row_indices, col_indices) = self.coordinates()?;
-        let graph_rows = row_indices.clone();
-        let graph_cols = col_indices.clone();
+        let dtype = self.values.dtype();
+        if !crate::tensor::is_grad_enabled()
+            || !(self.values.requires_grad() || dense.requires_grad())
+        {
+            return Tensor::new_with_dtype(result, [rows, width], dtype);
+        }
+        let coordinates = std::rc::Rc::new(self.coordinates()?);
+        let graph_coordinates = coordinates.clone();
         let input_values = self.values.clone();
         let input_dense = dense.clone();
         let numeric_values = input_values.clone();
         let numeric_dense = input_dense.clone();
         let value_shape = self.values.shape();
-        let dtype = self.values.dtype();
         let half = matches!(dtype, DType::F16 | DType::BF16);
         Tensor::operation_with_graph(
             result,
             vec![rows, width],
             vec![self.values.clone(), dense.clone()],
             move |g| {
+                let (row_indices, col_indices) = coordinates.as_ref();
                 if half {
                     return crate::no_grad(|| {
                         let seed = Tensor::new_with_dtype(g.to_vec(), vec![rows, width], dtype)?;
@@ -301,8 +306,8 @@ impl Blocks {
                             &numeric_values,
                             &numeric_dense,
                             &seed,
-                            &row_indices,
-                            &col_indices,
+                            row_indices,
+                            col_indices,
                             [rows, cols],
                         )?
                         .iter()
@@ -312,7 +317,7 @@ impl Blocks {
                 }
                 let mut dv = vec![0.; values.len()];
                 let mut db = vec![0.; checked_size(&[cols, width])?];
-                for (entry, (&row, &col)) in row_indices.iter().zip(&col_indices).enumerate() {
+                for (entry, (&row, &col)) in row_indices.iter().zip(col_indices).enumerate() {
                     for k in 0..width {
                         dv[entry] += g[row * width + k] * b[col * width + k];
                         db[col * width + k] += g[row * width + k] * values[entry];
@@ -321,19 +326,20 @@ impl Blocks {
                 Ok(vec![dv, db])
             },
             move |g| {
+                let (graph_rows, graph_cols) = graph_coordinates.as_ref();
                 if half {
                     return half_vjp(
                         &input_values,
                         &input_dense,
                         g,
-                        &graph_rows,
-                        &graph_cols,
+                        graph_rows,
+                        graph_cols,
                         [rows, cols],
                     );
                 }
                 let dv = g
-                    .gather_rows(&graph_rows)?
-                    .mul(&input_dense.gather_rows(&graph_cols)?)?
+                    .gather_rows(graph_rows)?
+                    .mul(&input_dense.gather_rows(graph_cols)?)?
                     .sum_axis(1, false)?
                     .reshape(&value_shape)?;
                 let transpose = CooTensor::new(
@@ -399,6 +405,10 @@ macro_rules! block_api {
                 self.0.canonical()
             }
             pub fn coalesce(&self) -> Result<Self> {
+                if self.is_canonical() {
+                    self.0.validate()?;
+                    return Ok(self.clone());
+                }
                 Self::from_coo(&self.0.raw_coo()?, self.0.block)
             }
             /// Coalesced scalar COO, retaining explicit zeros inside stored blocks.

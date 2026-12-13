@@ -1,6 +1,8 @@
 //! Research conveniences for checking new differentiable kernels.
 use crate::{Error, Result, Tensor};
+mod activation_storage;
 mod recompute;
+pub use activation_storage::{CompressedActivation, Compression};
 pub use recompute::{
     CheckpointModule, CheckpointOptions, checkpoint, checkpoint_module, checkpoint_with_options,
 };

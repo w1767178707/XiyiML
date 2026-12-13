@@ -185,6 +185,9 @@ impl Tensor {
                 raw.into_iter()
                     .zip(&t.0.parents)
                     .map(|(values, (p, _))| {
+                        if !p.requires_grad() || !needed.contains(&p.id()) {
+                            return Ok(None);
+                        }
                         values
                             .map(|v| Self::new_with_dtype(v, p.shape(), p.dtype()))
                             .transpose()
@@ -522,13 +525,15 @@ impl Tensor {
                 self.0.strides[j]
             };
         }
-        let map = broadcast_map(shape, &self.shape());
+        let expanded = shape.to_vec();
+        let input = self.shape();
         let size = self.numel();
         let old = self.shape();
         self.alias_operation(shape.to_vec(), layout, self.0.offset, move |g| {
             let mut dx = vec![0.0; size];
-            for (&i, &v) in map.iter().zip(g) {
-                dx[i] += v;
+            let indices = BinaryIndices::new(&expanded, &input, g.len());
+            for (i, &v) in g.iter().enumerate() {
+                dx[indices.at(i)] += v;
             }
             Ok(vec![dx])
         })
@@ -602,58 +607,58 @@ impl Tensor {
         self.take_map(map, shape)
     }
     pub(crate) fn take_map(&self, map: Vec<usize>, shape: Vec<usize>) -> Result<Self> {
-        fn read<T: Copy, U>(
+        self.take_map_with_f32(map, shape, std::convert::identity)
+    }
+    pub(crate) fn take_map_with_f32(
+        &self,
+        map: Vec<usize>,
+        shape: Vec<usize>,
+        f32_value: impl Fn(f32) -> f32,
+    ) -> Result<Self> {
+        fn read<T: Copy>(
             input: &Tensor,
             source: &[T],
             map: &[usize],
-            convert: impl Fn(T) -> U,
-        ) -> Vec<U> {
+            value: impl Fn(T) -> T,
+        ) -> Vec<T> {
             if map.is_empty() {
                 return Vec::new();
             }
             if input.is_contiguous() {
                 let values = &source[input.0.offset..];
-                return map.iter().map(|&i| convert(values[i])).collect();
+                return map.iter().map(|&i| value(values[i])).collect();
             }
             map.iter()
-                .map(|&i| convert(source[input.physical_index(i)]))
+                .map(|&i| value(source[input.physical_index(i)]))
                 .collect()
         }
         let size = self.numel();
         let storage = self.0.storage.data.borrow();
-        let (values, raw) = match &*storage {
-            Buffer::I64(v) => return Self::from_i64(read(self, v, &map, |x| x), shape),
-            Buffer::Bool(v) => return Self::from_bool(read(self, v, &map, |x| x), shape),
-            Buffer::F64(v) => (read(self, v, &map, |x| x), None),
-            Buffer::F32(v) => (read(self, v, &map, f64::from), None),
-            Buffer::F16(v) | Buffer::BF16(v) => {
-                let bits = read(self, v, &map, |x| x);
-                let bf16 = matches!(*storage, Buffer::BF16(_));
-                let values = bits.iter().map(|&b| half::decode(b, bf16)).collect();
-                (values, Some(bits))
-            }
+        let buffer = match &*storage {
+            Buffer::I64(v) => Buffer::I64(read(self, v, &map, std::convert::identity)),
+            Buffer::Bool(v) => Buffer::Bool(read(self, v, &map, std::convert::identity)),
+            Buffer::F64(v) => Buffer::F64(read(self, v, &map, std::convert::identity)),
+            Buffer::F32(v) => Buffer::F32(read(self, v, &map, f32_value)),
+            Buffer::F16(v) => Buffer::F16(read(self, v, &map, std::convert::identity)),
+            Buffer::BF16(v) => Buffer::BF16(read(self, v, &map, std::convert::identity)),
         };
         drop(storage);
+        let out = Self::from_buffer(buffer, shape)?;
         if !is_grad_enabled() || !self.requires_grad() {
-            return Self::new_with_dtype(values, shape, self.dtype())
-                .map(|out| out.with_preserved_half_storage(raw));
+            return Ok(out);
         }
         let map = Rc::new(map);
         let graph_map = Rc::clone(&map);
         let original = self.shape();
-        Self::operation(values, shape, vec![self.clone()], move |g| {
-            let mut dx = vec![0.0; size];
-            for (&i, &v) in map.iter().zip(g) {
-                dx[i] += v;
-            }
-            Ok(vec![dx])
-        })
-        .map(|out| {
-            out.with_graph_backward(move |g| {
-                Ok(vec![Self::scatter_flat(g, &graph_map, &original)?])
+        Ok(out
+            .with_backward(vec![self.clone()], move |g| {
+                let mut dx = vec![0.0; size];
+                for (&i, &v) in map.iter().zip(g) {
+                    dx[i] += v;
+                }
+                Ok(vec![dx])
             })
-            .with_preserved_half_storage(raw)
-        })
+            .with_graph_backward(move |g| Ok(vec![Self::scatter_flat(g, &graph_map, &original)?])))
     }
     pub(super) fn scatter_flat(source: &Self, map: &[usize], shape: &[usize]) -> Result<Self> {
         let n = elements(shape)?;
@@ -767,14 +772,13 @@ impl Tensor {
             shape[a + 1..].iter().product()
         };
         let old = self.0.shape[a];
-        let map: Vec<usize> = (0..outer)
-            .flat_map(|o| {
+        let offsets = move || {
+            (0..outer).flat_map(move |o| {
                 (0..len).flat_map(move |i| {
                     (0..inner).map(move |j| (o * old + start + i * step) * inner + j)
                 })
             })
-            .collect();
-        let back_map = map.clone();
+        };
         let original = self.shape();
         let size = self.numel();
         let offset = if empty {
@@ -787,13 +791,16 @@ impl Tensor {
         };
         self.alias_operation(shape, layout, offset, move |g| {
             let mut dx = vec![0.0; size];
-            for (&i, &v) in back_map.iter().zip(g) {
+            for (i, &v) in offsets().zip(g) {
                 dx[i] += v;
             }
             Ok(vec![dx])
         })
         .map(|out| {
-            out.with_graph_backward(move |g| Ok(vec![Self::scatter_flat(g, &map, &original)?]))
+            out.with_graph_backward(move |g| {
+                let map: Vec<_> = offsets().collect();
+                Ok(vec![Self::scatter_flat(g, &map, &original)?])
+            })
         })
     }
     pub fn gather(&self, dim: isize, indices: &Tensor) -> Result<Self> {
@@ -1367,7 +1374,6 @@ impl Tensor {
         }
         let s = self.shape();
         let d = s[a];
-        let outer: usize = s[..a].iter().product();
         let inner: usize = s[a + 1..].iter().product();
         if !self.dtype().is_floating() {
             let mut out = if self.dtype() == DType::I64 {
@@ -1375,33 +1381,49 @@ impl Tensor {
             } else {
                 self.data_bool()?.into_iter().map(i64::from).collect()
             };
-            for o in 0..outer {
-                for j in 0..inner {
-                    for k in 1..d {
-                        let i = (o * d + k) * inner + j;
-                        out[i] = out[i].wrapping_add(out[i - inner]);
-                    }
-                }
+            for block in out.chunks_exact_mut(d * inner) {
+                accumulate_rows(block, inner, i64::wrapping_add);
             }
             return Self::from_i64(out, s);
         }
         let mut out = self.data();
-        for o in 0..outer {
-            for j in 0..inner {
-                for k in 1..d {
-                    let i = (o * d + k) * inner + j;
-                    out[i] += out[i - inner];
+        fn accumulate_rows<T: Copy>(block: &mut [T], inner: usize, add: impl Fn(T, T) -> T) {
+            if inner == 1 {
+                for i in 1..block.len() {
+                    block[i] = add(block[i], block[i - 1]);
                 }
+                return;
             }
+            let mut rows = block.chunks_exact_mut(inner);
+            let Some(mut previous) = rows.next() else {
+                return;
+            };
+            for row in rows {
+                for (x, &p) in row.iter_mut().zip(previous.iter()) {
+                    *x = add(*x, p);
+                }
+                previous = row;
+            }
+        }
+        for block in out.chunks_exact_mut(d * inner) {
+            accumulate_rows(block, inner, |a, b| a + b);
         }
         let n = self.numel();
         Self::operation(out, s, vec![self.clone()], move |g| {
             let mut dx = g.to_vec();
-            for o in 0..outer {
-                for j in 0..inner {
-                    for k in (0..d.saturating_sub(1)).rev() {
-                        let i = (o * d + k) * inner + j;
-                        dx[i] += dx[i + inner];
+            for block in dx.chunks_exact_mut(d * inner) {
+                if inner == 1 {
+                    for i in (0..d - 1).rev() {
+                        block[i] += block[i + 1];
+                    }
+                } else {
+                    let mut rows = block.rchunks_exact_mut(inner);
+                    let mut next = rows.next().expect("nonempty scan");
+                    for row in rows {
+                        for (x, &p) in row.iter_mut().zip(next.iter()) {
+                            *x += p;
+                        }
+                        next = row;
                     }
                 }
             }

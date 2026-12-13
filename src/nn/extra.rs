@@ -393,6 +393,22 @@ pub struct Residual<M: Module> {
     pub branch: M,
 }
 impl<M: Module> Module for Residual<M> {
+    fn visit_step_children(&mut self, visit: &mut dyn FnMut(&mut dyn Module)) {
+        visit(&mut self.branch)
+    }
+    fn temporal_memory(&self) -> Option<&dyn crate::nn::TemporalMemory> {
+        self.branch.temporal_memory()
+    }
+    fn named_children(&self) -> Vec<(String, &dyn Module)> {
+        self.branch.named_children()
+    }
+    fn forward_frames_with_state(
+        &self,
+        x: &Tensor,
+        s: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        x.add(&self.branch.forward_frames_with_state(x, s)?)
+    }
     fn forward_with_state(
         &self,
         x: &Tensor,

@@ -77,3 +77,46 @@ fn idx_reads_arbitrary_file_names_and_rejects_malformed_files() -> Result<()> {
     fs::remove_dir(dir)?;
     Ok(())
 }
+
+#[test]
+fn image_batches_and_parallel_workers_preserve_pixel_bits_and_sample_order() -> Result<()> {
+    use std::sync::Arc;
+    use xiyiml::data::{BatchConfig, DataLoader, ParallelDataLoader, ParallelLoaderConfig};
+    let images = Arc::new(fashion_mnist_sample(Split::Test)?);
+    let bytes = include_bytes!("../datasets/fashion-mnist/test-images.idx3");
+    let config = BatchConfig {
+        batch_size: 17,
+        shuffle: true,
+        seed: 37,
+        drop_last: false,
+    };
+    let mut local = DataLoader::new(&*images, config)?;
+    let threaded = ParallelDataLoader::new(
+        Arc::clone(&images),
+        config,
+        ParallelLoaderConfig {
+            workers: 3,
+            prefetch_factor: 2,
+        },
+    )?;
+    for batch in threaded {
+        let parallel = batch?;
+        let serial = local.next().unwrap()?;
+        assert_eq!(parallel.indices, serial.indices);
+        assert_eq!(parallel.targets.data_i64()?, serial.targets.data_i64()?);
+        let expected: Vec<_> = serial
+            .indices
+            .iter()
+            .flat_map(|&i| {
+                bytes[16 + i * 784..16 + (i + 1) * 784]
+                    .iter()
+                    .map(|&v| ((f64::from(v) / 255.) as f32).to_bits())
+            })
+            .collect();
+        assert_eq!(serial.inputs.data_f32_bits()?, expected);
+        assert_eq!(parallel.inputs.data_f32_bits()?, expected);
+    }
+    assert!(local.next().is_none());
+    assert!(images.stacked_batch(&[]).unwrap().is_err());
+    Ok(())
+}

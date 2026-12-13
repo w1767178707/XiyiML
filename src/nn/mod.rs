@@ -26,6 +26,8 @@ pub mod init;
 mod layers;
 mod lazy;
 mod linear_cross_entropy;
+pub mod mamba3;
+pub use mamba3::{Mamba3, Mamba3Config, Mamba3State};
 mod module_tools;
 mod roi_align;
 mod traversal;
@@ -37,6 +39,7 @@ mod process_group;
 pub use norm::SyncBatchNorm;
 pub use parallel::DataParallel;
 pub use process_group::CpuProcessGroup;
+pub(crate) use process_group::{CollectiveRun, agree, agree_with_flag};
 mod padding;
 pub use padding::*;
 mod parameters;
@@ -129,6 +132,31 @@ fn checked_elements(shape: &[usize]) -> Result<usize> {
     })
 }
 
+mod temporal_memory;
+pub use temporal_memory::{MemorySlot, MemoryValue, TemporalMemory};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepMode {
+    Single,
+    TimeMajor,
+    BatchFirst,
+    TimeLast,
+}
+
+/// Register child fields for both named traversal and time layout changes.
+/// Invoke inside a Module implementation. Omit children with fixed layouts.
+#[macro_export]
+macro_rules! register_step_children {
+    ($($field:ident),+ $(,)?) => {
+        fn named_children(&self) -> ::std::vec::Vec<(::std::string::String, &dyn $crate::nn::Module)> {
+            ::std::vec![$((::std::string::String::from(::std::stringify!($field)), &self.$field as &dyn $crate::nn::Module)),+]
+        }
+        fn visit_step_children(&mut self, visit: &mut dyn FnMut(&mut dyn $crate::nn::Module)) {
+            $(visit(&mut self.$field);)+
+        }
+    };
+}
+
 /// Implement this trait to define a layer or an arbitrary model graph.
 ///
 /// `forward` borrows a model so recurrent calls share the same parameters. Stateful
@@ -137,6 +165,35 @@ fn checked_elements(shape: &[usize]) -> Result<usize> {
 /// gradients: use [`crate::no_grad`] for inference.
 pub trait Module: Debug {
     fn forward(&self, input: &Tensor) -> Result<Tensor>;
+    fn temporal_memory(&self) -> Option<&dyn TemporalMemory> {
+        None
+    }
+    fn step_mode(&self) -> Option<StepMode> {
+        None
+    }
+    /// A custom composite can expose the children whose layouts follow its own.
+    /// Ordered frame containers keep their inner module in single-step mode.
+    fn visit_step_children(&mut self, _visit: &mut dyn FnMut(&mut dyn Module)) {}
+    fn supports_step_mode(&self, _mode: StepMode) -> bool {
+        true
+    }
+    fn set_step_mode(&mut self, mode: StepMode) {
+        self.visit_step_children(&mut |child| child.set_step_mode(mode))
+    }
+    /// Allow DataParallel to reuse replicas during no-grad evaluation. Opt in
+    /// only when forward is side-effect free and all mutable configuration is
+    /// represented by registered tensors and training modes.
+    fn reusable_inference_replica(&self) -> bool {
+        false
+    }
+    /// Process group for a model wrapped as a whole in DistributedDataParallel.
+    fn training_process_group(&self) -> Option<&CpuProcessGroup> {
+        None
+    }
+    /// Complete distributed reduction once per optimizer update in the built-in trainers.
+    fn synchronize_training_gradients(&self) -> Result<()> {
+        Ok(())
+    }
     /// Immediate child registrations in model order. Composite user modules
     /// can expose the same children and paths used by their state dictionary.
     fn named_children(&self) -> Vec<(String, &dyn Module)> {
@@ -161,6 +218,20 @@ pub trait Module: Debug {
             "{} has no functional forward",
             self.module_type_name()
         )))
+    }
+    /// Evaluate ordered time-major frames from a fresh state. Stateful layers
+    /// override this method to carry local state without touching a live stream.
+    fn forward_frames_with_state(
+        &self,
+        x: &Tensor,
+        state: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        let frames = x
+            .unbind(0)?
+            .into_iter()
+            .map(|frame| self.forward_with_state(&frame, state))
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::stack(&frames, 0)
     }
     fn parameters(&self) -> Vec<Tensor>;
     /// Reject incomplete lazy state before optimizer binding, training or model
@@ -404,6 +475,18 @@ impl Sequential {
             .get(index)
             .map(|(_, layer)| layer.as_ref() as &dyn Module)
     }
+    /// Borrow a child only when its concrete type matches.
+    pub fn get_as<T: Module + 'static>(&self, index: usize) -> Option<&T> {
+        self.get_any(index)?.downcast_ref()
+    }
+    /// Type-erased child for registering type-specific hooks without changing the layer.
+    pub fn get_any(&self, index: usize) -> Option<&dyn std::any::Any> {
+        Some(self.layers.get(index)?.1.as_ref())
+    }
+    /// Mutably borrow a child only when its concrete type matches.
+    pub fn get_as_mut<T: Module + 'static>(&mut self, index: usize) -> Option<&mut T> {
+        (self.layers.get_mut(index)?.1.as_mut() as &mut dyn std::any::Any).downcast_mut()
+    }
     pub fn get_named(&self, name: &str) -> Option<&dyn Module> {
         self.layers
             .iter()
@@ -480,6 +563,20 @@ impl Sequential {
 }
 
 impl Module for Sequential {
+    fn forward_frames_with_state(
+        &self,
+        x: &Tensor,
+        state: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.layers.iter().try_fold(x.clone(), |v, (name, layer)| {
+            layer.forward_frames_with_state(&v, &state.child(name))
+        })
+    }
+    fn visit_step_children(&mut self, visit: &mut dyn FnMut(&mut dyn Module)) {
+        for (_, child) in &mut self.layers {
+            visit(child.as_mut());
+        }
+    }
     fn named_children(&self) -> Vec<(String, &dyn Module)> {
         self.iter_named()
             .map(|(name, layer)| (name.to_owned(), layer))
@@ -512,9 +609,37 @@ impl Module for Sequential {
         Ok(())
     }
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        self.layers
-            .iter()
-            .try_fold(input.clone(), |x, (_, layer)| layer.forward(&x))
+        use std::any::Any;
+        if crate::is_grad_enabled() {
+            return self
+                .layers
+                .iter()
+                .try_fold(input.clone(), |x, (_, layer)| layer.forward(&x));
+        }
+        let mut output = input.clone();
+        let mut remaining = self.layers.as_slice();
+        while let [(_, layer), rest @ ..] = remaining {
+            let first = layer.as_ref() as &dyn Any;
+            if let [(_, activation), tail @ ..] = rest
+                && (activation.as_ref() as &dyn Any).is::<Relu>()
+                && (first.is::<Linear>() || first.is::<Conv2d>())
+            {
+                if let [(_, projection), after @ ..] = tail
+                    && let Some(result) =
+                        Linear::try_feed_forward(&output, first, projection.as_ref())
+                {
+                    output = result?;
+                    remaining = after;
+                    continue;
+                }
+                output = layer.forward(&output)?.relu_linear_output()?;
+                remaining = tail;
+            } else {
+                output = layer.forward(&output)?;
+                remaining = rest;
+            }
+        }
+        Ok(output)
     }
 
     fn parameters(&self) -> Vec<Tensor> {

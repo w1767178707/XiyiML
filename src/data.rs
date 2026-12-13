@@ -23,6 +23,10 @@ pub struct Sample {
 pub trait Dataset: Debug {
     fn len(&self) -> usize;
     fn get(&self, index: usize) -> Result<Sample>;
+    /// Optional bulk equivalent of stacking `get` results in the supplied order.
+    fn stacked_batch(&self, _indices: &[usize]) -> Option<Result<(Tensor, Tensor)>> {
+        None
+    }
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -35,6 +39,10 @@ pub trait IterableDataset: Debug {
 
 pub trait Collate: Debug {
     fn collate(&self, samples: &[Sample]) -> Result<(Tensor, Tensor)>;
+    /// Opt into a dataset's bulk implementation of standard axis-zero stacking.
+    fn is_standard_stack(&self) -> bool {
+        false
+    }
 }
 
 /// Default collation requires uniform sample shapes and stacks along axis zero.
@@ -42,6 +50,9 @@ pub trait Collate: Debug {
 pub struct StackCollate;
 
 impl Collate for StackCollate {
+    fn is_standard_stack(&self) -> bool {
+        true
+    }
     fn collate(&self, samples: &[Sample]) -> Result<(Tensor, Tensor)> {
         if samples.is_empty() {
             return Err(Error::InvalidArgument(
@@ -251,20 +262,31 @@ impl TensorDataset {
         let mut indices: Vec<_> = (0..self.len).collect();
         Rng::new(seed).shuffle(&mut indices);
         let (validation, training) = indices.split_at(count);
-        Ok((
-            Self::new(
-                self.inputs.gather_rows(training)?,
-                self.targets.gather_rows(training)?,
-            )?,
-            Self::new(
-                self.inputs.gather_rows(validation)?,
-                self.targets.gather_rows(validation)?,
-            )?,
-        ))
+        let partition = |indices: &[usize]| -> Result<Self> {
+            Ok(Self {
+                inputs: self.inputs.gather_rows(indices)?,
+                targets: self.targets.gather_rows(indices)?,
+                len: indices.len(),
+            })
+        };
+        crate::no_grad(|| Ok((partition(training)?, partition(validation)?)))
     }
 }
 
 impl Dataset for TensorDataset {
+    fn stacked_batch(&self, indices: &[usize]) -> Option<Result<(Tensor, Tensor)>> {
+        Some((|| {
+            if indices.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "cannot collate an empty batch".into(),
+                ));
+            }
+            Ok((
+                self.inputs.gather_rows(indices)?,
+                self.targets.gather_rows(indices)?,
+            ))
+        })())
+    }
     fn len(&self) -> usize {
         self.len
     }
@@ -378,11 +400,21 @@ impl<D: Dataset + ?Sized, C: Collate> Iterator for DataLoader<'_, D, C> {
         let indices = self.state.indices[self.state.position..end].to_vec();
         self.state.position = end;
         Some((|| {
-            let samples = indices
-                .iter()
-                .map(|&i| self.dataset.get(i))
-                .collect::<Result<Vec<_>>>()?;
-            let (inputs, targets) = self.collate.collate(&samples)?;
+            let (inputs, targets) = match self
+                .collate
+                .is_standard_stack()
+                .then(|| self.dataset.stacked_batch(&indices))
+                .flatten()
+            {
+                Some(batch) => batch?,
+                None => {
+                    let samples = indices
+                        .iter()
+                        .map(|&i| self.dataset.get(i))
+                        .collect::<Result<Vec<_>>>()?;
+                    self.collate.collate(&samples)?
+                }
+            };
             Ok(Batch {
                 inputs,
                 targets,

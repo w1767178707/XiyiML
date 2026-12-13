@@ -68,20 +68,7 @@ impl Module for SyncBatchNorm {
             });
         }
         validate_channel_state(x, c, &registered, true)?;
-        if !m.training {
-            return batch_norm(
-                x,
-                m.track_running.then_some((&m.running_mean, &m.running_var)),
-                m.affine.then_some(&m.weight),
-                m.affine.then_some(&m.bias),
-                ChannelNormOptions {
-                    use_input_stats: !m.track_running,
-                    eps: m.eps,
-                    momentum: 0.0,
-                },
-            );
-        }
-        let next_count = if m.track_running {
+        let next_count = if m.training && m.track_running {
             Some(
                 batch_counter(&m.num_batches_tracked)?
                     .checked_add(1)
@@ -90,6 +77,26 @@ impl Module for SyncBatchNorm {
         } else {
             None
         };
+        if !m.training || self.group.world_size() == 1 {
+            let output = batch_norm(
+                x,
+                m.track_running.then_some((&m.running_mean, &m.running_var)),
+                m.affine.then_some(&m.weight),
+                m.affine.then_some(&m.bias),
+                ChannelNormOptions {
+                    use_input_stats: m.training || !m.track_running,
+                    eps: m.eps,
+                    momentum: m
+                        .momentum
+                        .unwrap_or_else(|| next_count.map_or(0.0, |n| 1.0 / n as f64)),
+                },
+            )?;
+            if let Some(n) = next_count {
+                m.num_batches_tracked
+                    .assign_tensor(&Tensor::from_i64(vec![n], [])?)?;
+            }
+            return Ok(output);
+        }
         let values = x.data();
         let stride = if values.is_empty() {
             1

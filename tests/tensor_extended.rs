@@ -1,5 +1,45 @@
 use xiyiml::{DType, Result, Tensor, no_grad};
 
+#[test]
+fn strided_reshape_matches_pytorch_view_chunks_and_gradients() -> Result<()> {
+    let x = Tensor::parameter((0..12).map(f64::from).collect(), [3, 4])?;
+    let stepped = x.slice(1, Some(1), None, 2)?;
+    for y in [stepped.view(&[6])?, stepped.reshape(&[6])?] {
+        assert_eq!((y.storage_id(), y.storage_offset()), (x.storage_id(), 1));
+        assert_eq!(y.strides(), [2]);
+        assert_eq!(y.data(), [1., 3., 5., 7., 9., 11.]);
+        let loss = y.square()?.sum()?;
+        for graph in [false, true] {
+            let dx = loss.gradients(std::slice::from_ref(&x), None, graph)?;
+            assert_eq!(
+                dx[0].data(),
+                [0., 2., 0., 6., 0., 10., 0., 14., 0., 18., 0., 22.]
+            );
+        }
+    }
+    let t = x.transpose(0, 1)?;
+    assert_eq!(t.view(&[4, 3, 1])?.strides(), [1, 4, 4]);
+    assert!(t.view(&[12]).is_err());
+    assert_ne!(t.reshape(&[12])?.storage_id(), t.storage_id());
+    let scalar = Tensor::scalar(2.).expand(&[3, 4])?.view(&[12])?;
+    assert_eq!(scalar.strides(), [0]);
+    Ok(())
+}
+
+#[test]
+fn zero_length_reductions_validate_the_output_before_multiplication() -> Result<()> {
+    for dtype in [DType::I64, DType::F64] {
+        let x = Tensor::full(&[0, 2, usize::MAX, 3], 0., dtype)?;
+        assert_eq!(x.sum_axis(1, false)?.shape(), [0, usize::MAX, 3]);
+        assert!(x.sum_axis(0, false).is_err());
+        if dtype.is_floating() {
+            assert_eq!(x.mean_axis(1, true)?.shape(), [0, 1, usize::MAX, 3]);
+        }
+    }
+    assert!(Tensor::ones(&[1; 32])?.unsqueeze(0).is_err());
+    Ok(())
+}
+
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());
     for (i, (&a, &b)) in a.iter().zip(b).enumerate() {

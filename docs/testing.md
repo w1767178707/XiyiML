@@ -18,6 +18,16 @@ cargo test --all-targets --locked --offline
 cargo test --doc --locked --offline
 ```
 
+## 核验公开接口 · Verify the public API contracts
+
+以下命令从源码目录或解压的 `.crate` 运行。脚本核对原审计中 1,666 个入口的路径和历史源码位置，运行清单指定的集成测试，并逐条检查 1,017 个标准 trait 方法的运行时调用记录。如需与原始报告逐项复核，可传入 `--baseline <public-api.tsv>`。
+
+From the source tree or unpacked crate, run the verifier to check all 1,666 entries against the original audit fingerprint, execute their integration tests and validate the runtime trace for 1,017 standard trait methods. Use `--baseline <public-api.tsv>` to compare paths and historical source locations with a copy of the original audit.
+
+```sh
+python tools/verify_api_contracts.py --output api-contract-report.json
+```
+
 ## 复查 PyTorch 对照 · Reproducing the comparisons
 
 数值对照测试从 `tests/fixtures/` 读取固定输入、输出和梯度。需要重新生成数据时，使用对应的 Python 脚本并安装脚本导入的参考库。循环层用例覆盖 RNN、GRU、LSTM，比较输出、最终状态、一阶梯度与 Hessian 向量积。固定输入的测试覆盖 F32 与 F64，并使用各自的误差容限。
@@ -35,10 +45,15 @@ To run the new operator tests separately, use the commands below. The parallel s
 
 ```sh
 cargo test --locked --offline --test inplace_activations --test scaled_operators --test parallel_operators
+cargo test --locked --offline --test distributed_training --test bulk_batches
 python tools/generate_inplace_reference.py
 python tests/fixtures/scaled_operators_generator.py
 python tools/generate_parallel_cpu.py --gloo
 ```
+
+双 rank 的 Trainer 回归使用不同大小的数据分片，检查训练、验证、梯度累积和回调停止。批数据回归检查重复索引的梯度、整数边界、负零和浮点 NaN 的原始位。两个测试均从公共 Rust 接口运行。
+
+The distributed trainer test uses unequal local sample counts and checks the pooled update, validation metrics, accumulation and coordinated stopping. The batching tests exercise repeated indices, gradients and exact storage bits through the public API.
 
 入口覆盖清单使用 PyTorch 2.15.0 文档。它和数值对照是两项独立检查。下载目录需要联网，也可将上游的两个 Markdown 文件放入同一目录，再传入 `--sources <directory>`。[算子清单与 CPU 语义](ann-operators.md)
 
@@ -46,4 +61,16 @@ The inventory checks the public Rust API against the PyTorch 2.15.0 documentatio
 
 ```sh
 python tools/audit_ann_operators.py
+```
+
+## CPU 模型计时 · CPU model benchmarks
+
+在源码 workspace 中，从相同初始权重运行 MLP、CNN、GRU 和注意力模型。训练计时包含清零梯度、前向、反向和参数更新。比较脚本使用本机 Python 环境中的 CPU PyTorch 和 safetensors。
+
+From the source workspace, run paired eager inference and training benchmarks with identical initial weights. The comparison also checks outputs, gradients and updated parameters. Use the same thread count on both sides.
+
+```sh
+cargo build --release --locked --offline --example cpu_model_bench
+python tools/compare_cpu_models.py --suite all --threads 1 --output cpu-models-1t.json
+python tools/compare_cpu_models.py --suite all --threads 4 --output cpu-models-4t.json
 ```

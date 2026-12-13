@@ -49,16 +49,7 @@ pub struct OwnedTensor {
 }
 impl OwnedTensor {
     pub fn new(data: OwnedTensorData, shape: Vec<usize>) -> Result<Self> {
-        if shape.len() > 32 {
-            return Err(Error::InvalidShape(
-                "owned tensor rank must be <= 32".into(),
-            ));
-        }
-        let count = shape.iter().try_fold(1usize, |n, &d| {
-            n.checked_mul(d)
-                .filter(|&v| v <= isize::MAX as usize / size_of::<f64>())
-                .ok_or_else(|| Error::InvalidShape("owned tensor size overflow".into()))
-        })?;
+        let count = crate::tensor::elements(&shape)?;
         if count != data.len() {
             return Err(Error::InvalidShape(
                 "owned tensor data length differs from shape".into(),
@@ -70,9 +61,7 @@ impl OwnedTensor {
         let data = match tensor.dtype() {
             DType::F16 => OwnedTensorData::F16(tensor.data_f16_bits()?),
             DType::BF16 => OwnedTensorData::BF16(tensor.data_bf16_bits()?),
-            DType::F32 => {
-                OwnedTensorData::F32(tensor.data().into_iter().map(|v| v as f32).collect())
-            }
+            DType::F32 => OwnedTensorData::F32(tensor.with_f32_data(<[f32]>::to_vec)),
             DType::F64 => OwnedTensorData::F64(tensor.data()),
             DType::I64 => OwnedTensorData::I64(tensor.data_i64()?),
             DType::Bool => OwnedTensorData::Bool(tensor.data_bool()?),
@@ -83,18 +72,55 @@ impl OwnedTensor {
         match self.data {
             OwnedTensorData::F16(v) => Tensor::from_f16_bits(v, self.shape),
             OwnedTensorData::BF16(v) => Tensor::from_bf16_bits(v, self.shape),
-            OwnedTensorData::F32(v) => Tensor::new_with_dtype(
-                v.into_iter().map(f64::from).collect(),
-                self.shape,
-                DType::F32,
-            ),
+            OwnedTensorData::F32(v) => Tensor::from_f32_values(v, self.shape),
             OwnedTensorData::F64(v) => Tensor::new_with_dtype(v, self.shape, DType::F64),
             OwnedTensorData::I64(v) => Tensor::from_i64(v, self.shape),
             OwnedTensorData::Bool(v) => Tensor::from_bool(v, self.shape),
         }
     }
+
+    /// Concatenate worker outputs on axis zero, stacking scalars into a vector.
+    pub(crate) fn gather_batch(parts: Vec<Self>) -> Result<Tensor> {
+        let mut parts = parts.into_iter();
+        let mut combined = parts
+            .next()
+            .ok_or_else(|| Error::InvalidShape("empty gather".into()))?;
+        let scalar = combined.shape.is_empty();
+        if scalar {
+            combined.shape.push(1);
+        }
+        for part in parts {
+            if part.shape.is_empty() != scalar
+                || (!scalar && part.shape[1..] != combined.shape[1..])
+            {
+                return Err(Error::InvalidShape(
+                    "replica output ranks or trailing dimensions differ".into(),
+                ));
+            }
+            combined.shape[0] = combined.shape[0]
+                .checked_add(part.shape.first().copied().unwrap_or(1))
+                .ok_or_else(|| Error::InvalidShape("gathered dimension overflow".into()))?;
+            match (&mut combined.data, part.data) {
+                (OwnedTensorData::F16(a), OwnedTensorData::F16(b))
+                | (OwnedTensorData::BF16(a), OwnedTensorData::BF16(b)) => a.extend(b),
+                (OwnedTensorData::F32(a), OwnedTensorData::F32(b)) => a.extend(b),
+                (OwnedTensorData::F64(a), OwnedTensorData::F64(b)) => a.extend(b),
+                (OwnedTensorData::I64(a), OwnedTensorData::I64(b)) => a.extend(b),
+                (OwnedTensorData::Bool(a), OwnedTensorData::Bool(b)) => a.extend(b),
+                _ => {
+                    return Err(Error::InvalidArgument(
+                        "replica output dtypes differ".into(),
+                    ));
+                }
+            }
+        }
+        combined.into_tensor()
+    }
     pub fn shape(&self) -> &[usize] {
         &self.shape
+    }
+    pub(crate) fn numel(&self) -> usize {
+        self.data.len()
     }
     pub fn data(&self) -> &OwnedTensorData {
         &self.data

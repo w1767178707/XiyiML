@@ -1,6 +1,7 @@
 //! Differentiable image resampling, padding, and patch transforms.
 use super::{Module, checked_elements};
 use crate::{Error, Result, Tensor};
+mod constant;
 
 fn coords(mut index: usize, shape: &[usize]) -> Vec<usize> {
     let mut c = vec![0; shape.len()];
@@ -114,12 +115,14 @@ pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tenso
             .and_then(|d| d.checked_add(right))
             .ok_or_else(|| Error::InvalidShape("padding output overflows".into()))?;
     }
+    if let PaddingMode::Constant(fill) = mode {
+        return constant::pad(input, output, &starts, &left, &cropped, fill, padding);
+    }
     let count = checked_elements(&output)?;
     let mut map = Vec::with_capacity(count);
     for i in 0..count {
         let point = coords(i, &output);
         let mut source = vec![0; shape.len()];
-        let mut valid = true;
         for a in 0..shape.len() {
             let p = point[a] as i128 - left[a] as i128;
             let n = cropped[a] as i128;
@@ -127,10 +130,7 @@ pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tenso
                 p
             } else {
                 match mode {
-                    PaddingMode::Constant(_) => {
-                        valid = false;
-                        break;
-                    }
+                    PaddingMode::Constant(_) => unreachable!(),
                     PaddingMode::Replicate => p.clamp(0, n - 1),
                     PaddingMode::Circular => p.rem_euclid(n),
                     PaddingMode::Reflect => {
@@ -142,22 +142,9 @@ pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tenso
             };
             source[a] = mapped as usize + starts[a];
         }
-        map.push(if valid {
-            Some(flat(&source, &shape))
-        } else {
-            None
-        });
+        map.push(Some(flat(&source, &shape)));
     }
-    indexed_transform(
-        input,
-        output,
-        map,
-        if let PaddingMode::Constant(value) = mode {
-            value
-        } else {
-            0.0
-        },
-    )
+    indexed_transform(input, output, map, 0.0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -316,6 +303,9 @@ pub fn interpolate(
     let mut output_shape = s[..2].to_vec();
     output_shape.extend(output_size);
     let count = checked_elements(&output_shape)?;
+    if count == 0 {
+        return input.take_map(Vec::new(), output_shape);
+    }
     let ni: usize = s[2..].iter().product();
     let no: usize = output_size.iter().product();
     let x = input.data();

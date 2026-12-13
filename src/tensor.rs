@@ -11,8 +11,10 @@ use std::{
     rc::{Rc, Weak},
 };
 mod activation;
+pub(crate) use activation::{positive_part, positive_part_f32};
 mod calculus;
 mod contractions;
+mod dense_binary;
 mod elementary;
 mod extensions;
 use crate::dtype::half;
@@ -87,6 +89,15 @@ enum Buffer {
     Bool(Vec<bool>),
 }
 impl Buffer {
+    fn destination(dtype: DType, count: usize) -> (Option<Self>, bool) {
+        if !matches!(dtype, DType::F32 | DType::F64)
+            || !REUSE_BYTES.contains(&count.saturating_mul(dtype.element_size()))
+        {
+            return (None, false);
+        }
+        let buffer = CPU_DESTINATION.try_with(Cell::take).ok().flatten();
+        (buffer, true)
+    }
     fn byte_len(&self) -> usize {
         let n = match self {
             Self::F16(v) | Self::BF16(v) => v.len(),
@@ -141,8 +152,77 @@ struct Storage {
     data: RefCell<Buffer>,
     version: Cell<u64>,
     profiler_memory: RefCell<crate::profiler::StorageTracker>,
+    recycle: bool,
+}
+
+// Reuse one large destination per thread, only after the last view has gone.
+thread_local! {
+    static CPU_DESTINATION: Cell<Option<Buffer>> = const { Cell::new(None) };
+    static JOIN_GRADS: RefCell<JoinGradients> = const { RefCell::new(JoinGradients {
+        width: 0, limit: 0, buffers: Vec::new(),
+    }) };
+}
+const REUSE_BYTES: std::ops::RangeInclusive<usize> = (256 << 10)..=(8 << 20);
+
+// Keep up to 4 MiB of equal-size gradient buffers between backward passes.
+struct JoinGradients {
+    width: usize,
+    limit: usize,
+    buffers: Vec<Vec<f64>>,
+}
+impl JoinGradients {
+    const MIN: usize = 2048;
+    const MAX: usize = (4 << 20) / size_of::<f64>();
+
+    fn acquire(width: usize, count: usize) -> Vec<Vec<f64>> {
+        let mut rows = JOIN_GRADS
+            .try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.width != width {
+                    pool.buffers.clear();
+                    pool.width = width;
+                }
+                pool.limit = count.min(64).min(Self::MAX / width);
+                std::mem::take(&mut pool.buffers)
+            })
+            .unwrap_or_default();
+        rows.resize_with(count, || Vec::with_capacity(width));
+        rows
+    }
+    fn release(mut values: Vec<f64>) {
+        if !(Self::MIN..=Self::MAX).contains(&values.capacity()) {
+            return;
+        }
+        let _ = JOIN_GRADS.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.width == values.capacity() && pool.buffers.len() < pool.limit {
+                values.clear();
+                pool.buffers.push(values);
+            }
+        });
+    }
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if !self.recycle {
+            return;
+        }
+        let data = self.data.get_mut();
+        let capacity = match data {
+            Buffer::F64(v) => v.capacity() * 8,
+            Buffer::F32(v) => v.capacity() * 4,
+            _ => return,
+        };
+        if REUSE_BYTES.contains(&capacity) {
+            let _ = CPU_DESTINATION.try_with(|slot| {
+                slot.set(Some(std::mem::replace(data, Buffer::F64(Vec::new()))));
+            });
+        }
+    }
 }
 struct Node {
+    cache_identity: Cell<u64>,
     storage: Rc<Storage>,
     shape: Vec<usize>,
     strides: Vec<usize>,
@@ -218,9 +298,12 @@ impl fmt::Debug for Tensor {
     }
 }
 
-fn elements(shape: &[usize]) -> Result<usize> {
+pub(crate) fn elements(shape: &[usize]) -> Result<usize> {
     if shape.len() > 32 {
         return Err(Error::InvalidShape("rank must be <= 32".into()));
+    }
+    if shape.contains(&0) {
+        return Ok(0);
     }
     shape.iter().try_fold(1usize, |n, &d| {
         n.checked_mul(d)
@@ -306,6 +389,29 @@ fn collect_values<T: Copy, U>(
         1
     };
     let mut values = Vec::with_capacity(count);
+    // Time/batch swaps and attention views usually retain contiguous features.
+    // Walk the two inner strided axes without decoding an index per row.
+    if step == 1 && split >= 2 {
+        let outer = split - 2;
+        let (rows, cols) = (shape[outer], shape[outer + 1]);
+        let (dr, dc) = (layout[outer], layout[outer + 1]);
+        for block in 0..count / (width * rows * cols) {
+            let base = physical_index(start, &shape[..outer], &layout[..outer], block);
+            for i in 0..rows {
+                let row = base + i * dr;
+                for j in 0..cols {
+                    let offset = row + j * dc;
+                    values.extend(
+                        storage[offset..offset + width]
+                            .iter()
+                            .copied()
+                            .map(&convert),
+                    );
+                }
+            }
+        }
+        return values;
+    }
     for row in 0..count / width {
         let base = physical_index(start, &shape[..split], &layout[..split], row);
         if step == 1 {
@@ -407,6 +513,7 @@ enum BinaryIndices {
     Linear,
     Scalar,
     Tile(usize),
+    RepeatRows { span: usize, width: usize },
     General(Vec<usize>),
 }
 impl BinaryIndices {
@@ -425,6 +532,16 @@ impl BinaryIndices {
                 Self::Tile(width)
             }
         } else {
+            if out.len() == input.len() {
+                let start = out.iter().zip(input).position(|(a, b)| a != b).unwrap();
+                let end = out.iter().zip(input).rposition(|(a, b)| a != b).unwrap() + 1;
+                if input[start..end].iter().all(|d| *d == 1) {
+                    return Self::RepeatRows {
+                        span: logical_len(&out[start..]),
+                        width: logical_len(&out[end..]),
+                    };
+                }
+            }
             Self::General(broadcast_map(out, input))
         }
     }
@@ -434,6 +551,7 @@ impl BinaryIndices {
             Self::Linear => i,
             Self::Scalar => 0,
             Self::Tile(width) => i % width,
+            Self::RepeatRows { span, width } => i / span * width + i % width,
             Self::General(indices) => indices[i],
         }
     }
@@ -443,7 +561,7 @@ fn broadcast_map(out: &[usize], input: &[usize]) -> Vec<usize> {
     let os = strides(out);
     let ins = strides(input);
     let shift = out.len() - input.len();
-    (0..out.iter().product())
+    (0..logical_len(out))
         .map(|i| {
             input
                 .iter()
@@ -479,13 +597,18 @@ impl Tensor {
         Self::from_buffer(Buffer::from_values(data, dtype)?, shape)
     }
     fn from_buffer(data: Buffer, shape: Vec<usize>) -> Result<Self> {
+        Self::from_owned_buffer(data, shape, false)
+    }
+    fn from_owned_buffer(data: Buffer, shape: Vec<usize>, recycle: bool) -> Result<Self> {
         let layout = strides(&shape);
         let memory = crate::profiler::track_storage(data.byte_len());
         Ok(Self(Rc::new(Node {
+            cache_identity: Cell::new(0),
             storage: Rc::new(Storage {
                 data: RefCell::new(data),
                 version: Cell::new(0),
                 profiler_memory: RefCell::new(memory),
+                recycle,
             }),
             shape,
             strides: layout,
@@ -613,6 +736,9 @@ impl Tensor {
     pub fn shape(&self) -> Vec<usize> {
         self.0.shape.clone()
     }
+    pub(crate) fn shape_ref(&self) -> &[usize] {
+        &self.0.shape
+    }
     pub fn ndim(&self) -> usize {
         self.0.shape.len()
     }
@@ -669,6 +795,48 @@ impl Tensor {
         } else {
             read(&self.collect_values(values, |x| x))
         }
+    }
+    /// Run a CPU inference kernel on a private, detached copy in logical order.
+    #[doc(hidden)]
+    pub fn cpu_map_detached(
+        &self,
+        f32_kernel: impl FnOnce(&mut [f32]) -> Result<()>,
+        f64_kernel: impl FnOnce(&mut [f64]) -> Result<()>,
+    ) -> Result<Self> {
+        let (cached, recycle) = Buffer::destination(self.dtype(), self.numel());
+        macro_rules! run {
+            ($kind:ident, $kernel:ident) => {{
+                let mut values = {
+                    let buffer = self.0.storage.data.borrow();
+                    let Buffer::$kind(v) = &*buffer else {
+                        unreachable!()
+                    };
+                    if let Some(range) = self.contiguous_range() {
+                        let mut out = match cached {
+                            Some(Buffer::$kind(out)) if out.capacity() == range.len() => out,
+                            _ => Vec::new(),
+                        };
+                        out.clear();
+                        out.extend_from_slice(&v[range]);
+                        out
+                    } else {
+                        self.collect_values(v, |x| x)
+                    }
+                };
+                $kernel(&mut values)?;
+                Buffer::$kind(values)
+            }};
+        }
+        let output = match self.dtype() {
+            DType::F32 => run!(F32, f32_kernel),
+            DType::F64 => run!(F64, f64_kernel),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "CPU kernel requires F32 or F64".into(),
+                ));
+            }
+        };
+        Self::from_owned_buffer(output, self.shape(), recycle)
     }
     /// Construct a contiguous F32 tensor without converting through F64.
     pub fn from_f32_values(data: Vec<f32>, shape: Vec<usize>) -> Result<Self> {
@@ -922,6 +1090,18 @@ impl Tensor {
     pub fn id(&self) -> usize {
         Rc::as_ptr(&self.0) as usize
     }
+    /// A cache key that survives allocator address reuse without keeping the tensor alive.
+    pub(crate) fn cache_identity(&self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = self.0.cache_identity.get();
+        if id != 0 {
+            return id;
+        }
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.0.cache_identity.set(id);
+        id
+    }
     pub fn is_leaf(&self) -> bool {
         self.0.backward.is_none()
     }
@@ -988,7 +1168,9 @@ impl Tensor {
         Ok(())
     }
     pub fn zero_grad(&self) {
-        self.0.grad.replace(None);
+        if let Some(gradient) = self.0.grad.replace(None) {
+            JoinGradients::release(gradient);
+        }
     }
     pub fn detach(&self) -> Self {
         self.detached_on(self.0.storage.clone())
@@ -1001,6 +1183,7 @@ impl Tensor {
             data: RefCell::new(data),
             version: Cell::new(0),
             profiler_memory: RefCell::new(memory),
+            recycle: false,
         });
         views
             .iter()
@@ -1009,6 +1192,7 @@ impl Tensor {
     }
     fn detached_on(&self, storage: Rc<Storage>) -> Self {
         Self(Rc::new(Node {
+            cache_identity: Cell::new(0),
             storage,
             shape: self.shape(),
             strides: self.strides(),
@@ -1026,38 +1210,22 @@ impl Tensor {
         }))
     }
     pub fn copy(&self) -> Self {
-        if self.dtype().is_floating() {
-            let result = Self::operation_with_dtype(
-                self.data(),
-                self.shape(),
-                self.dtype(),
-                vec![self.clone()],
-                |g| Ok(vec![g.to_vec()]),
-            )
-            .expect("existing shape")
-            .with_graph_backward(|g| Ok(vec![g.clone()]));
-            match self.dtype() {
-                DType::F16 => {
-                    result
-                        .0
-                        .storage
-                        .data
-                        .replace(Buffer::F16(self.data_f16_bits().expect("dtype")));
-                }
-                DType::BF16 => {
-                    result
-                        .0
-                        .storage
-                        .data
-                        .replace(Buffer::BF16(self.data_bf16_bits().expect("dtype")));
-                }
-                _ => {}
-            }
+        let data = self.0.storage.data.borrow();
+        let copy = match &*data {
+            Buffer::F64(v) => Buffer::F64(self.collect_values(v, |x| x)),
+            Buffer::F32(v) => Buffer::F32(self.collect_values(v, |x| x)),
+            Buffer::F16(v) => Buffer::F16(self.collect_values(v, |x| x)),
+            Buffer::BF16(v) => Buffer::BF16(self.collect_values(v, |x| x)),
+            Buffer::I64(v) => Buffer::I64(self.collect_values(v, |x| x)),
+            Buffer::Bool(v) => Buffer::Bool(self.collect_values(v, |x| x)),
+        };
+        let result = Self::from_buffer(copy, self.shape()).expect("existing shape");
+        if self.requires_grad() && is_grad_enabled() {
             result
-        } else if self.dtype() == DType::I64 {
-            Self::from_i64(self.data_i64().expect("dtype"), self.shape()).expect("shape")
+                .with_backward(vec![self.clone()], |g| Ok(vec![g.to_vec()]))
+                .with_graph_backward(|g| Ok(vec![g.clone()]))
         } else {
-            Self::from_bool(self.data_bool().expect("dtype"), self.shape()).expect("shape")
+            result
         }
     }
     pub fn contiguous(&self) -> Self {
@@ -1285,17 +1453,21 @@ impl Tensor {
         if seed.len() != self.numel() {
             return Err(Error::InvalidShape("backward seed length mismatch".into()));
         }
-        let mut seen = HashSet::new();
-        let mut stack = vec![(self.clone(), false)];
-        let mut topo = vec![];
+        let initial = self.0.parents.len() + 1;
+        let mut slots = HashMap::with_capacity(initial);
+        let mut stack = Vec::with_capacity(initial);
+        let mut topo = Vec::with_capacity(initial);
+        stack.push((self, None));
         while let Some((t, expanded)) = stack.pop() {
-            if expanded {
-                topo.push(t);
+            if let Some(slot) = expanded {
+                topo.push((t, slot));
                 continue;
             }
-            if !seen.insert(t.id()) {
+            let slot = slots.len();
+            let std::collections::hash_map::Entry::Vacant(entry) = slots.entry(t.id()) else {
                 continue;
-            }
+            };
+            entry.insert(slot);
             t.check_output_version()?;
             for (p, v) in &t.0.parents {
                 if p.0.storage.version.get() != *v {
@@ -1304,26 +1476,32 @@ impl Tensor {
                     ));
                 }
             }
-            stack.push((t.clone(), true));
+            stack.push((t, Some(slot)));
             for (p, _) in t.0.parents.iter().rev() {
                 if p.requires_grad() {
-                    stack.push((p.clone(), false));
+                    stack.push((p, None));
                 }
             }
         }
-        // Stage gradients locally. A malformed custom kernel cannot partly mutate gradients.
-        let mut grads: HashMap<usize, Vec<f64>> = HashMap::new();
-        grads.insert(self.id(), seed.to_vec());
-        for t in topo.iter().rev() {
-            let Some(g) = grads.get(&t.id()) else {
-                continue;
-            };
+        // Borrow the seed and keep only pending or retained gradients until all VJPs succeed.
+        let mut grads: Vec<Option<Vec<f64>>> = vec![None; topo.len()];
+        for &(t, slot) in topo.iter().rev() {
             if let Some(back) = &t.0.backward {
+                let g = if slot == 0 {
+                    seed
+                } else if let Some(g) = grads[slot].as_deref() {
+                    g
+                } else {
+                    continue;
+                };
                 let contributions = if let Some(rule) = &t.0.optional_backward {
                     rule(g)?
                 } else {
                     back(g)?.into_iter().map(Some).collect()
                 };
+                if !t.0.retain_gradient.get() {
+                    grads[slot] = None;
+                }
                 if contributions.len() != t.0.parents.len() {
                     return Err(Error::Autograd(
                         "custom kernel returned wrong gradient count".into(),
@@ -1337,23 +1515,26 @@ impl Tensor {
                         ));
                     }
                     if p.requires_grad() {
-                        match grads.entry(p.id()) {
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                entry.insert(first_gradient(pg));
+                        let &index = slots.get(&p.id()).ok_or_else(|| {
+                            Error::Autograd("gradient tracking changed during backward".into())
+                        })?;
+                        if let Some(acc) = &mut grads[index] {
+                            for (a, b) in acc.iter_mut().zip(pg) {
+                                *a += b;
                             }
-                            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                                for (acc, value) in entry.get_mut().iter_mut().zip(pg) {
-                                    *acc += value;
-                                }
-                            }
+                        } else {
+                            grads[index] = Some(first_gradient(pg));
                         }
                     }
                 }
             }
         }
         let mut hooks = Vec::<PostHook>::new();
-        for t in topo {
-            if let Some(g) = grads.remove(&t.id()) {
+        if self.is_leaf() || self.0.retain_gradient.get() {
+            grads[0] = Some(seed.to_vec());
+        }
+        for (t, slot) in topo {
+            if let Some(g) = grads[slot].take() {
                 let mut target = t.0.grad.borrow_mut();
                 if t.is_leaf() {
                     if let Some(acc) = target.as_mut() {
@@ -1363,11 +1544,7 @@ impl Tensor {
                     } else {
                         // Parent contributions have already accumulated from
                         // +0. A seed on a leaf is the only direct insertion.
-                        *target = Some(if t.id() == self.id() {
-                            first_gradient(g)
-                        } else {
-                            g
-                        });
+                        *target = Some(if slot == 0 { first_gradient(g) } else { g });
                     }
                     hooks.extend(t.0.post_hooks.borrow().iter().flatten().cloned());
                 } else if t.0.retain_gradient.get() {
@@ -1423,53 +1600,64 @@ impl Tensor {
                 "boolean subtraction is unsupported".into(),
             ));
         }
-        let a = self.data();
-        let b = other.data();
-        let apply = |x, y| match kind {
-            0 => x + y,
-            1 => x - y,
-            2 => x * y,
-            _ => x / y,
-        };
-        let data = if matches!((&am, &bm), (BinaryIndices::Linear, BinaryIndices::Linear)) {
-            a.iter()
-                .zip(&b)
-                .take(count)
-                .map(|(&x, &y)| apply(x, y))
-                .collect()
+        let result = if count >= 32
+            && self.dtype() == other.dtype()
+            && matches!(dtype, DType::F32 | DType::F64)
+            && matches!(am, BinaryIndices::Linear)
+            && matches!(
+                bm,
+                BinaryIndices::Linear | BinaryIndices::Tile(_) | BinaryIndices::Scalar
+            ) {
+            self.dense_binary(other, shape, kind)
         } else {
-            (0..count)
-                .map(|p| apply(a[am.at(p)], b[bm.at(p)]))
-                .collect()
+            let a = self.data();
+            let b = other.data();
+            let apply = |x, y| match kind {
+                0 => x + y,
+                1 => x - y,
+                2 => x * y,
+                _ => x / y,
+            };
+            let data = if matches!((&am, &bm), (BinaryIndices::Linear, BinaryIndices::Linear)) {
+                a.iter()
+                    .zip(&b)
+                    .take(count)
+                    .map(|(&x, &y)| apply(x, y))
+                    .collect()
+            } else {
+                (0..count)
+                    .map(|p| apply(a[am.at(p)], b[bm.at(p)]))
+                    .collect()
+            };
+            let output_dtype = if kind == 3 && !dtype.is_floating() {
+                DType::F64
+            } else {
+                dtype
+            };
+            Self::operation_with_dtype(
+                data,
+                shape,
+                output_dtype,
+                vec![self.clone(), other.clone()],
+                move |g| {
+                    let mut ga = vec![0.0; a.len()];
+                    let mut gb = vec![0.0; b.len()];
+                    for (p, &v) in g.iter().enumerate() {
+                        let (i, j) = (am.at(p), bm.at(p));
+                        let (da, db) = match kind {
+                            0 => (1.0, 1.0),
+                            1 => (1.0, -1.0),
+                            2 => (b[j], a[i]),
+                            _ => (1.0 / b[j], -a[i] / (b[j] * b[j])),
+                        };
+                        ga[i] += v * da;
+                        gb[j] += v * db;
+                    }
+                    Ok(vec![ga, gb])
+                },
+            )
         };
-        let output_dtype = if kind == 3 && !dtype.is_floating() {
-            DType::F64
-        } else {
-            dtype
-        };
-        Self::operation_with_dtype(
-            data,
-            shape,
-            output_dtype,
-            vec![self.clone(), other.clone()],
-            move |g| {
-                let mut ga = vec![0.0; a.len()];
-                let mut gb = vec![0.0; b.len()];
-                for (p, &v) in g.iter().enumerate() {
-                    let (i, j) = (am.at(p), bm.at(p));
-                    let (da, db) = match kind {
-                        0 => (1.0, 1.0),
-                        1 => (1.0, -1.0),
-                        2 => (b[j], a[i]),
-                        _ => (1.0 / b[j], -a[i] / (b[j] * b[j])),
-                    };
-                    ga[i] += v * da;
-                    gb[j] += v * db;
-                }
-                Ok(vec![ga, gb])
-            },
-        )
-        .map(|out| {
+        result.map(|out| {
             out.with_graph_backward(move |g| {
                 let (da, db) = match kind {
                     0 => (g.clone(), g.clone()),
@@ -1730,27 +1918,65 @@ impl Tensor {
         })
     }
 
+    fn reshape_layout(&self, shape: &[usize]) -> Option<Vec<usize>> {
+        if shape == self.0.shape {
+            return Some(self.strides());
+        }
+        if self.is_contiguous() {
+            return Some(strides(shape));
+        }
+        // Each contiguous run in the source must occupy whole output axes.
+        let old = &self.0.shape;
+        let stride = &self.0.strides;
+        let mut layout = vec![0; shape.len()];
+        let mut next = shape.len();
+        let mut base = *stride.last()?;
+        let mut run = 1;
+        for dim in (0..old.len()).rev() {
+            run *= old[dim];
+            if dim != 0 && (old[dim - 1] == 1 || base.checked_mul(run) == Some(stride[dim - 1])) {
+                continue;
+            }
+            let mut matched = 1usize;
+            while next > 0 && (matched < run || shape[next - 1] == 1) {
+                next -= 1;
+                layout[next] = matched.checked_mul(base)?;
+                matched *= shape[next];
+            }
+            if matched != run {
+                return None;
+            }
+            if dim != 0 {
+                base = stride[dim - 1];
+                run = 1;
+            }
+        }
+        (next == 0).then_some(layout)
+    }
     pub fn reshape(&self, shape: &[usize]) -> Result<Self> {
         if elements(shape)? != self.numel() {
             return Err(Error::InvalidShape("reshape changes element count".into()));
         }
-        if self.is_contiguous() {
-            self.view(shape)
+        if let Some(layout) = self.reshape_layout(shape) {
+            self.reshape_alias(shape, layout)
         } else {
             self.copy().view(shape)
         }
     }
     pub fn view(&self, shape: &[usize]) -> Result<Self> {
-        if !self.is_contiguous() {
-            return Err(Error::InvalidShape(
-                "view requires contiguous storage; use reshape or contiguous".into(),
-            ));
-        }
         if elements(shape)? != self.numel() {
             return Err(Error::InvalidShape("view changes element count".into()));
         }
+        let layout = self.reshape_layout(shape).ok_or_else(|| {
+            Error::InvalidShape(
+                "view crosses incompatible strides; use reshape or contiguous".into(),
+            )
+        })?;
+        self.reshape_alias(shape, layout)
+    }
+    fn reshape_alias(&self, shape: &[usize], layout: Vec<usize>) -> Result<Self> {
         let old = self.shape();
-        self.alias_operation(shape.to_vec(), strides(shape), self.0.offset, |g| {
+        self.alias_operation(shape.to_vec(), layout, self.0.offset, |g| {
             Ok(vec![g.to_vec()])
         })
         .map(|out| out.with_graph_backward(move |g| Ok(vec![g.reshape(&old)?])))
@@ -1762,8 +1988,12 @@ impl Tensor {
         offset: usize,
         backward: impl Fn(&[f64]) -> Result<Vec<Vec<f64>>> + 'static,
     ) -> Result<Self> {
+        if shape.len() > 32 {
+            return Err(Error::InvalidShape("rank must be <= 32".into()));
+        }
         let tracking = TRACK_GRAD.get() && self.requires_grad();
         Ok(Self(Rc::new(Node {
+            cache_identity: Cell::new(0),
             storage: self.0.storage.clone(),
             shape,
             strides: layout,
@@ -1843,12 +2073,14 @@ impl Tensor {
         }
         let n = self.numel();
         let shape = self.shape();
-        Self::operation(
-            vec![self.data().iter().sum()],
-            vec![],
-            vec![self.clone()],
-            move |g| Ok(vec![vec![g[0]; n]]),
-        )
+        let value = if self.dtype() == DType::F32 {
+            self.with_f32_data(|data| data.iter().copied().map(f64::from).sum())
+        } else {
+            self.with_f64_data(|data| data.iter().sum())
+        };
+        Self::operation(vec![value], vec![], vec![self.clone()], move |g| {
+            Ok(vec![vec![g[0]; n]])
+        })
         .map(|out| out.with_graph_backward(move |g| Ok(vec![g.expand(&shape)?])))
     }
     pub fn mean(&self) -> Result<Self> {
@@ -1860,7 +2092,11 @@ impl Tensor {
         }
         let n = self.numel();
         let scale = 1.0 / n as f64;
-        let value = mean_values(self.data().into_iter(), n);
+        let value = if self.dtype() == DType::F32 {
+            self.with_f32_data(|data| mean_values(data.iter().copied().map(f64::from), n))
+        } else {
+            self.with_f64_data(|data| mean_values(data.iter().copied(), n))
+        };
         let shape = self.shape();
         Self::operation(vec![value], vec![], vec![self.clone()], move |g| {
             Ok(vec![vec![g[0] * scale; n]])
@@ -1886,8 +2122,17 @@ impl Tensor {
         } else {
             shape.remove(axis);
         }
-        let outer: usize = input[..axis].iter().product();
-        let inner: usize = input[axis + 1..].iter().product();
+        let out_len = elements(&shape)?;
+        let outer = if out_len == 0 {
+            0
+        } else {
+            logical_len(&input[..axis])
+        };
+        let inner = if out_len == 0 {
+            0
+        } else {
+            logical_len(&input[axis + 1..])
+        };
         let dim = input[axis];
         let original = input.clone();
         let scale = if mean { 1.0 / dim as f64 } else { 1.0 };
@@ -1908,30 +2153,73 @@ impl Tensor {
             }
             return Self::from_i64(output, shape);
         }
-        let data = self.data();
-        let mut out = vec![0.0; outer * inner];
-        if mean {
-            for o in 0..outer {
-                for j in 0..inner {
-                    out[o * inner + j] =
-                        mean_values((0..dim).map(|d| data[(o * dim + d) * inner + j]), dim);
+        let mut out = vec![if mean { -0.0 } else { 0.0 }; out_len];
+        if dim == 0 && mean {
+            out.fill(f64::NAN);
+        } else if out_len != 0 && dim != 0 {
+            fn accumulate<T: Copy + Into<f64>>(
+                data: &[T],
+                out: &mut [f64],
+                dim: usize,
+                inner: usize,
+                mean: bool,
+            ) {
+                let blocks = data.chunks_exact(dim * inner);
+                if inner == 1 {
+                    for (block, result) in blocks.zip(out) {
+                        let values = block.iter().copied().map(Into::into);
+                        *result = if mean {
+                            mean_values(values, dim)
+                        } else {
+                            values.fold(0.0, |sum, x| sum + x)
+                        };
+                    }
+                    return;
                 }
-            }
-        } else {
-            for o in 0..outer {
-                for d in 0..dim {
-                    for j in 0..inner {
-                        out[o * inner + j] += data[(o * dim + d) * inner + j];
+                for (block, result) in blocks.zip(out.chunks_exact_mut(inner)) {
+                    for row in block.chunks_exact(inner) {
+                        for (sum, &x) in result.iter_mut().zip(row) {
+                            *sum += x.into();
+                        }
+                    }
+                    if mean {
+                        for (j, sum) in result.iter_mut().enumerate() {
+                            *sum = if sum.is_finite() {
+                                *sum / dim as f64
+                            } else {
+                                block[j..]
+                                    .iter()
+                                    .step_by(inner)
+                                    .map(|&x| x.into() / dim as f64)
+                                    .sum()
+                            };
+                        }
                     }
                 }
             }
+            if self.dtype() == DType::F32 {
+                self.with_f32_data(|data| accumulate(data, &mut out, dim, inner, mean));
+            } else {
+                self.with_f64_data(|data| accumulate(data, &mut out, dim, inner, mean));
+            }
         }
         Self::operation(out, shape, vec![self.clone()], move |g| {
+            if g.is_empty() || dim == 0 {
+                return Ok(vec![vec![]]);
+            }
             let mut dx = vec![0.0; outer * dim * inner];
-            for o in 0..outer {
-                for d in 0..dim {
-                    for j in 0..inner {
-                        dx[(o * dim + d) * inner + j] = g[o * inner + j] * scale;
+            if inner == 1 {
+                for (row, &seed) in dx.chunks_exact_mut(dim).zip(g) {
+                    row.fill(seed * scale);
+                }
+            } else {
+                for (block, seed) in dx.chunks_exact_mut(dim * inner).zip(g.chunks_exact(inner)) {
+                    let (first, rest) = block.split_at_mut(inner);
+                    for (x, &seed) in first.iter_mut().zip(seed) {
+                        *x = seed * scale;
+                    }
+                    for row in rest.chunks_exact_mut(inner) {
+                        row.copy_from_slice(first);
                     }
                 }
             }
@@ -1956,8 +2244,6 @@ impl Tensor {
         if let Some(dtype) = crate::amp::lower_precision(&[self, other]) {
             return crate::amp::disabled(|| self.to_dtype(dtype)?.matmul(&other.to_dtype(dtype)?));
         }
-        let ga_input = self.clone();
-        let gb_input = other.clone();
         let a_shape = self.shape();
         let b_shape = other.shape();
         if self.dtype() != other.dtype() {
@@ -2028,17 +2314,22 @@ impl Tensor {
         }
         let mut out = vec![0.0; count];
         let kernel = crate::cpu::Matmul {
-            a: self.data(),
-            b: other.data(),
             batches_a: am,
             batches_b: bm,
             m,
             k,
             n,
         };
-        kernel.run(&mut out);
+        if !is_grad_enabled() || !(self.requires_grad() || other.requires_grad()) {
+            self.with_f64_data(|a| other.with_f64_data(|b| kernel.run(a, b, &mut out)));
+            return Self::new_with_dtype(out, shape, self.dtype());
+        }
+        let (a, b) = (self.data(), other.data());
+        kernel.run(&a, &b, &mut out);
+        let ga_input = self.clone();
+        let gb_input = other.clone();
         Self::operation(out, shape, vec![self.clone(), other.clone()], move |g| {
-            Ok(kernel.backward(g))
+            Ok(kernel.backward(&a, &b, g))
         })
         .map(|out| {
             out.with_graph_backward(move |g| {
@@ -2123,6 +2414,33 @@ impl Tensor {
         } else {
             shape[1..].iter().product()
         };
+        if (!is_grad_enabled() || !self.requires_grad())
+            && let Some(range) = self.contiguous_range()
+        {
+            fn rows<T: Copy>(values: &[T], indices: &[usize], width: usize) -> Vec<T> {
+                if let Some(&first) = indices.first()
+                    && indices.windows(2).all(|pair| pair[1] == pair[0] + 1)
+                {
+                    let start = first * width;
+                    return values[start..start + indices.len() * width].to_vec();
+                }
+                let mut result = Vec::with_capacity(indices.len() * width);
+                for &row in indices {
+                    result.extend_from_slice(&values[row * width..row * width + width]);
+                }
+                result
+            }
+            let data = self.0.storage.data.borrow();
+            let result = match &*data {
+                Buffer::F64(v) => Buffer::F64(rows(&v[range], indices, width)),
+                Buffer::F32(v) => Buffer::F32(rows(&v[range], indices, width)),
+                Buffer::F16(v) => Buffer::F16(rows(&v[range], indices, width)),
+                Buffer::BF16(v) => Buffer::BF16(rows(&v[range], indices, width)),
+                Buffer::I64(v) => Buffer::I64(rows(&v[range], indices, width)),
+                Buffer::Bool(v) => Buffer::Bool(rows(&v[range], indices, width)),
+            };
+            return Self::from_buffer(result, shape);
+        }
         let map = indices
             .iter()
             .flat_map(|&i| (0..width).map(move |j| i * width + j))
@@ -2130,138 +2448,221 @@ impl Tensor {
         self.take_map(map, shape)
     }
     pub fn concat(tensors: &[Tensor], axis: usize) -> Result<Self> {
+        Self::join(tensors, axis, false)
+    }
+    pub fn stack(tensors: &[Tensor], axis: usize) -> Result<Self> {
+        Self::join(tensors, axis, true)
+    }
+    fn join(tensors: &[Tensor], axis: usize, stack: bool) -> Result<Self> {
         let Some(first) = tensors.first() else {
-            return Err(Error::InvalidArgument("concat needs tensors".into()));
+            return Err(Error::InvalidArgument(
+                if stack {
+                    "stack needs tensors"
+                } else {
+                    "concat needs tensors"
+                }
+                .into(),
+            ));
         };
         let mut shape = first.shape();
-        if axis >= shape.len() {
-            return Err(Error::InvalidShape("concat axis out of range".into()));
-        }
-        let mut total = 0usize;
-        for t in tensors {
-            let s = t.shape();
-            if s.len() != shape.len()
-                || s.iter()
-                    .zip(&shape)
-                    .enumerate()
-                    .any(|(i, (a, b))| i != axis && a != b)
-            {
-                return Err(Error::InvalidShape("concat shape mismatch".into()));
+        if stack {
+            if axis > shape.len() || tensors.iter().any(|t| t.0.shape != shape) {
+                return Err(Error::InvalidShape("stack shape or axis mismatch".into()));
             }
-            total = total
-                .checked_add(s[axis])
-                .ok_or_else(|| Error::InvalidShape("concat size overflow".into()))?;
+            shape.insert(axis, tensors.len());
+        } else {
+            if axis >= shape.len() {
+                return Err(Error::InvalidShape("concat axis out of range".into()));
+            }
+            let mut total = 0usize;
+            for t in tensors {
+                let s = &t.0.shape;
+                if s.len() != shape.len()
+                    || s[..axis] != shape[..axis]
+                    || s[axis + 1..] != shape[axis + 1..]
+                {
+                    return Err(Error::InvalidShape("concat shape mismatch".into()));
+                }
+                total = total
+                    .checked_add(s[axis])
+                    .ok_or_else(|| Error::InvalidShape("concat size overflow".into()))?;
+            }
+            shape[axis] = total;
         }
-        shape[axis] = total;
-        let empty = elements(&shape)? == 0;
-        let inner: usize = if empty {
-            0
+        let count = elements(&shape)?;
+        let (inner, outer) = if count == 0 {
+            (0, 0)
         } else {
-            shape[axis + 1..].iter().product()
+            (
+                shape[axis + 1..].iter().product::<usize>(),
+                shape[..axis].iter().product::<usize>(),
+            )
         };
-        let outer: usize = if empty {
-            0
-        } else {
-            shape[..axis].iter().product()
-        };
-        let widths: Vec<_> = tensors.iter().map(|t| t.0.shape[axis] * inner).collect();
+        let length = |t: &Tensor| if stack { 1 } else { t.0.shape[axis] };
+        let widths: Vec<_> = tensors.iter().map(|t| length(t) * inner).collect();
         let dtype = tensors
             .iter()
             .map(Self::dtype)
             .reduce(DType::promote)
             .expect("nonempty");
-        if !dtype.is_floating() {
-            let inputs = tensors
-                .iter()
-                .map(|t| {
-                    if t.dtype() == DType::I64 {
-                        t.data_i64()
-                    } else {
-                        Ok(t.data_bool()?.into_iter().map(i64::from).collect())
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut out = Vec::with_capacity(outer * total * inner);
-            for o in 0..outer {
-                for (x, &w) in inputs.iter().zip(&widths) {
-                    out.extend_from_slice(&x[o * w..(o + 1) * w]);
-                }
+
+        fn gather<T: Copy + Default>(
+            tensors: &[Tensor],
+            widths: &[usize],
+            dtype: DType,
+            count: usize,
+            outer: usize,
+            mut out: Vec<T>,
+            storage: impl Fn(&Buffer) -> &[T],
+        ) -> Result<Vec<T>> {
+            if count == 0 {
+                return Ok(Vec::new());
             }
-            return if dtype == DType::I64 {
-                Self::from_i64(out, shape)
-            } else {
-                Self::from_bool(out.iter().map(|&x| x != 0).collect(), shape)
+            out.clear();
+            out.reserve_exact(count);
+            let stride = count / outer;
+            // Copy whole runs in destination order when rows span multiple cache lines.
+            if outer > 1
+                && count >= 8192
+                && widths.iter().all(|&w| w >= 8)
+                && tensors
+                    .iter()
+                    .all(|t| t.dtype() == dtype && t.is_contiguous())
+            {
+                let mut rows = Vec::with_capacity(tensors.len());
+                for (t, &width) in tensors.iter().zip(widths) {
+                    let range = t.0.offset..t.0.offset + outer * width;
+                    let values =
+                        std::cell::Ref::map(t.0.storage.data.borrow(), |b| &storage(b)[range]);
+                    rows.push((values, width));
+                }
+                for i in 0..outer {
+                    for (values, width) in &rows {
+                        out.extend_from_slice(&values[i * width..(i + 1) * width]);
+                    }
+                }
+                return Ok(out);
+            }
+            if outer != 1 {
+                out.resize(count, T::default());
+            }
+            let mut offset = 0;
+            for (t, &width) in tensors.iter().zip(widths) {
+                if width == 0 {
+                    continue;
+                }
+                let promoted;
+                let t = if t.dtype() == dtype {
+                    t
+                } else {
+                    promoted = no_grad(|| t.to_dtype(dtype))?;
+                    &promoted
+                };
+                let buffer = t.0.storage.data.borrow();
+                let src = storage(&buffer);
+                let packed;
+                let values = if t.is_contiguous() {
+                    &src[t.0.offset..t.0.offset + outer * width]
+                } else {
+                    packed = t.collect_values(src, |x| x);
+                    &packed
+                };
+                if outer == 1 {
+                    out.extend_from_slice(values);
+                } else if width == 1 {
+                    for (dst, &value) in out[offset..].iter_mut().step_by(stride).zip(values) {
+                        *dst = value;
+                    }
+                } else {
+                    for (row, dst) in values.chunks_exact(width).zip(out.chunks_exact_mut(stride)) {
+                        dst[offset..offset + width].copy_from_slice(row);
+                    }
+                }
+                offset += width;
+            }
+            Ok(out)
+        }
+        let (cached, recycle) = Buffer::destination(dtype, count);
+        macro_rules! copy_native {
+            ($kind:ident) => {
+                Buffer::$kind(gather(
+                    tensors,
+                    &widths,
+                    dtype,
+                    count,
+                    outer,
+                    match cached {
+                        Some(Buffer::$kind(v)) if v.capacity() == count => v,
+                        _ => Vec::new(),
+                    },
+                    |buffer| match buffer {
+                        Buffer::$kind(v) => v,
+                        _ => unreachable!("join dtype was promoted before copying"),
+                    },
+                )?)
             };
         }
-        let inputs: Vec<_> = tensors.iter().map(Self::data).collect();
-        let raw = if matches!(dtype, DType::F16 | DType::BF16) {
-            let inputs = tensors
-                .iter()
-                .map(|t| t.to_dtype(dtype)?.half_bits(dtype))
-                .collect::<Result<Vec<_>>>()?;
-            let mut raw = Vec::with_capacity(outer * total * inner);
-            for o in 0..outer {
-                for (x, &w) in inputs.iter().zip(&widths) {
-                    raw.extend_from_slice(&x[o * w..(o + 1) * w]);
-                }
-            }
-            Some(raw)
-        } else {
-            None
+        let data = match dtype {
+            DType::F16 => copy_native!(F16),
+            DType::BF16 => copy_native!(BF16),
+            DType::F32 => copy_native!(F32),
+            DType::F64 => copy_native!(F64),
+            DType::I64 => copy_native!(I64),
+            DType::Bool => copy_native!(Bool),
         };
-        let sections: Vec<_> = tensors
-            .iter()
-            .map(|t| (t.0.shape[axis], t.dtype()))
-            .collect();
-        let mut out = Vec::with_capacity(outer * total * inner);
-        for o in 0..outer {
-            for (x, &w) in inputs.iter().zip(&widths) {
-                out.extend_from_slice(&x[o * w..(o + 1) * w]);
-            }
+        let out = Self::from_owned_buffer(data, shape, recycle)?;
+        if !TRACK_GRAD.get() || !tensors.iter().any(Self::requires_grad) {
+            return Ok(out);
         }
-        Self::operation(out, shape, tensors.to_vec(), move |g| {
-            let mut result: Vec<Vec<f64>> = inputs.iter().map(|x| vec![0.0; x.len()]).collect();
-            let mut offset = 0;
-            for o in 0..outer {
-                for (dx, &w) in result.iter_mut().zip(&widths) {
-                    dx[o * w..(o + 1) * w].copy_from_slice(&g[offset..offset + w]);
-                    offset += w;
+        let sections: Vec<_> = tensors.iter().map(length).collect();
+        let block = widths[0] * outer;
+        let reuse = (JoinGradients::MIN..=JoinGradients::MAX).contains(&block)
+            && widths.iter().all(|&width| width == widths[0]);
+        Ok(out
+            .with_backward(tensors.to_vec(), move |g| {
+                if outer == 1 && !reuse {
+                    let mut remaining = g;
+                    return Ok(widths
+                        .iter()
+                        .map(|&w| {
+                            let (part, tail) = remaining.split_at(w);
+                            remaining = tail;
+                            part.to_vec()
+                        })
+                        .collect());
                 }
-            }
-            Ok(result)
-        })
-        .map(|out| {
-            out.with_graph_backward(move |g| {
+                let mut result: Vec<Vec<f64>> = if reuse {
+                    JoinGradients::acquire(block, widths.len())
+                } else {
+                    widths
+                        .iter()
+                        .map(|w| Vec::with_capacity(outer * w))
+                        .collect()
+                };
+                let mut offset = 0;
+                for _ in 0..outer {
+                    for (dx, &w) in result.iter_mut().zip(&widths) {
+                        dx.extend_from_slice(&g[offset..offset + w]);
+                        offset += w;
+                    }
+                }
+                Ok(result)
+            })
+            .with_graph_backward(move |g| {
                 let mut offset = 0;
                 sections
                     .iter()
-                    .map(|&(length, dtype)| {
-                        let result = g
-                            .narrow(axis, offset, length)
-                            .and_then(|v| v.to_dtype(dtype));
+                    .map(|&length| {
+                        let part = g.narrow(axis, offset, length)?;
                         offset += length;
-                        result
+                        if stack {
+                            part.squeeze(Some(axis as isize))
+                        } else {
+                            Ok(part)
+                        }
                     })
                     .collect()
-            })
-            .with_preserved_half_storage(raw)
-        })
-    }
-    pub fn stack(tensors: &[Tensor], axis: usize) -> Result<Self> {
-        let Some(first) = tensors.first() else {
-            return Err(Error::InvalidArgument("stack needs tensors".into()));
-        };
-        let shape = first.shape();
-        if axis > shape.len() || tensors.iter().any(|t| t.shape() != shape) {
-            return Err(Error::InvalidShape("stack shape or axis mismatch".into()));
-        }
-        let mut expanded = shape;
-        expanded.insert(axis, 1);
-        let inputs = tensors
-            .iter()
-            .map(|t| t.reshape(&expanded))
-            .collect::<Result<Vec<_>>>()?;
-        Self::concat(&inputs, axis)
+            }))
     }
     fn softmax_impl(&self, axis: usize, log: bool) -> Result<Self> {
         if !self.dtype().is_floating() {

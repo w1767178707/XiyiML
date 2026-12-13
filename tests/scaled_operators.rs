@@ -21,6 +21,24 @@ fn repeated(pattern: &[u8], len: usize) -> Vec<u8> {
     pattern.iter().copied().cycle().take(len).collect()
 }
 
+#[test]
+fn parallel_scaled_mm_matches_one_thread_for_rectangular_transposed_weights() -> Result<()> {
+    let previous = xiyiml::cpu::num_threads();
+    let (m, n, k) = (131, 127, 191);
+    let bytes_a = repeated(&[56, 64, 48, 184, 192, 168], m * k);
+    let bytes_b = repeated(&[60, 192, 64, 56, 188], n * k);
+    let scales = [Scale::tensor(0.3)];
+    let a = ScaledOperand::new(&bytes_a, &[m, k], E4M3Fn, &scales)?;
+    let b = ScaledOperand::new(&bytes_b, &[n, k], E5M2, &scales)?.transpose();
+    xiyiml::cpu::set_num_threads(1)?;
+    let serial = scaled_mm(&a, &b, None, DType::F32)?.data_f32_bits()?;
+    xiyiml::cpu::set_num_threads(4)?;
+    let parallel = scaled_mm(&a, &b, None, DType::F32)?.data_f32_bits()?;
+    xiyiml::cpu::set_num_threads(previous)?;
+    assert_eq!(serial, parallel);
+    Ok(())
+}
+
 fn matrices() -> (Vec<u8>, Vec<u8>) {
     (
         repeated(&[56, 64, 48, 184, 192, 168], 512),

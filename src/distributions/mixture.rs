@@ -81,6 +81,15 @@ impl<D: ExpandableDistribution> Distribution for MixtureSameFamily<D> {
             .add(self.mixture.logits())?
             .logsumexp(-1, false)
     }
+    fn cdf(&self, x: &Tensor) -> Result<Tensor> {
+        if x.ndim() < self.event.len() || x.shape()[x.ndim() - self.event.len()..] != self.event {
+            return Err(invalid("mixture value event shape mismatch"));
+        }
+        self.components
+            .cdf(&x.unsqueeze(self.axis())?)?
+            .mul(self.mixture.probs())?
+            .sum_dim(-1, false)
+    }
     fn sample(&self, s: &[usize], rng: &mut Rng) -> Result<Tensor> {
         // Both shape checks happen before RNG consumption.
         let expected = extended(s, &self.batch, &self.event)?;

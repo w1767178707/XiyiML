@@ -1,4 +1,4 @@
-use super::{CpuProcessGroup, Module};
+use super::{CollectiveRun, CpuProcessGroup, Module, agree};
 use crate::{
     Result, Tensor,
     random::RngState,
@@ -16,6 +16,30 @@ pub(super) fn schema(named: &[(String, Tensor)]) -> String {
     format!("{entries:?}")
 }
 
+/// Reduction order must follow registered names; custom modules may enumerate
+/// optimizer parameters in a different order on different replicas.
+pub(super) fn named_trainable(
+    module: &impl Module,
+    named: &[(String, Tensor)],
+) -> Result<Vec<(String, Tensor)>> {
+    let mut remaining = module
+        .trainable_parameters()?
+        .into_iter()
+        .map(|p| p.id())
+        .collect::<std::collections::HashSet<_>>();
+    let ordered = named
+        .iter()
+        .filter(|(_, p)| remaining.remove(&p.id()))
+        .cloned()
+        .collect();
+    if !remaining.is_empty() {
+        return Err(crate::Error::InvalidArgument(
+            "parallel training requires a name for each trainable parameter".into(),
+        ));
+    }
+    Ok(ordered)
+}
+
 fn synchronize(
     group: &CpuProcessGroup,
     tag: &str,
@@ -23,8 +47,23 @@ fn synchronize(
     module: &impl Module,
 ) -> Result<()> {
     let label = format!("{tag}/{}", schema(&named));
-    let archive = SafeTensors::new(named.iter().cloned(), BTreeMap::new())?;
-    let received = group.broadcast(&label, safetensors::encode(&archive)?)?;
+    let payload = if group.rank() == 0 {
+        SafeTensors::new(named.iter().cloned(), BTreeMap::new())
+            .and_then(|archive| safetensors::encode(&archive))
+    } else {
+        Ok(Vec::new())
+    };
+    // A zero-length broadcast propagates a root-side encoding failure to all ranks.
+    let (payload, error) = match payload {
+        Ok(bytes) => (bytes, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let received = group.broadcast(&label, payload)?;
+    if received.is_empty() {
+        return Err(error.unwrap_or_else(|| {
+            crate::Error::InvalidArgument("rank zero could not encode model state".into())
+        }));
+    }
     let pending = (|| {
         let decoded = safetensors::decode(&received)?.tensors;
         let mut candidate = module.state_dict();
@@ -40,7 +79,7 @@ fn synchronize(
         ));
     }
     if group.rank() != 0 {
-        crate::checkpoint::apply_assignments(updates)?;
+        CollectiveRun::new(Some(group)).finish(crate::checkpoint::apply_assignments(updates))?;
     }
     Ok(())
 }
@@ -75,7 +114,11 @@ pub struct DistributedDataParallel<M> {
 
 impl<M: Module> DistributedDataParallel<M> {
     pub fn new(module: M, group: CpuProcessGroup) -> Result<Self> {
-        module.validate_initialized()?;
+        agree(
+            Some(&group),
+            "ddp/validate-initialized",
+            module.validate_initialized(),
+        )?;
         synchronize(
             &group,
             "ddp/init",
@@ -94,21 +137,28 @@ impl<M: Module> DistributedDataParallel<M> {
     /// Average leaf gradients across ranks. A parameter unused everywhere keeps
     /// its absent gradient. Ranks missing an otherwise used gradient contribute zero.
     pub fn sync_gradients(&self) -> Result<()> {
-        let params = self.module.trainable_parameters()?;
-        let mut flat = Vec::new();
-        for p in &params {
-            if let Some(g) = p.grad() {
+        CollectiveRun::new(Some(&self.group)).finish(self.reduce_gradients())
+    }
+
+    fn reduce_gradients(&self) -> Result<()> {
+        let params = named_trainable(&self.module, &self.module.named_parameters())?;
+        if self.group.world_size() == 1 {
+            return Ok(());
+        }
+        let mut flat = Vec::with_capacity(params.iter().map(|(_, p)| 1 + p.numel()).sum());
+        for (_, p) in &params {
+            if let Some(g) = p.grad_slice() {
                 flat.push(1.0);
-                flat.extend(g);
+                flat.extend_from_slice(&g);
             } else {
                 flat.push(0.0);
                 flat.resize(flat.len() + p.numel(), 0.0);
             }
         }
-        let label = format!("ddp/grads/{}", schema(&self.module.named_parameters()));
+        let label = format!("ddp/grads/{}", schema(&params));
         let summed = self.group.sum(&label, &flat)?;
         let mut cursor = 0;
-        for p in params {
+        for (_, p) in params {
             let end = cursor + 1 + p.numel();
             if summed[cursor] > 0.0 {
                 let g = summed[cursor + 1..end]
@@ -124,15 +174,38 @@ impl<M: Module> DistributedDataParallel<M> {
 }
 
 impl<M: Module> Module for DistributedDataParallel<M> {
+    fn visit_step_children(&mut self, visit: &mut dyn FnMut(&mut dyn Module)) {
+        visit(&mut self.module);
+    }
+    fn step_mode(&self) -> Option<super::StepMode> {
+        self.module.step_mode()
+    }
+    fn temporal_memory(&self) -> Option<&dyn super::TemporalMemory> {
+        self.module.temporal_memory()
+    }
+    fn training_process_group(&self) -> Option<&CpuProcessGroup> {
+        Some(&self.group)
+    }
+    fn synchronize_training_gradients(&self) -> Result<()> {
+        self.sync_gradients()
+    }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let buffers = self.module.named_buffers();
-        if !buffers.is_empty() {
-            synchronize(&self.group, "ddp/buffers", buffers, &self.module)?;
+        if self.group.world_size() > 1 {
+            let buffers = self.module.named_buffers();
+            if !buffers.is_empty() {
+                synchronize(&self.group, "ddp/buffers", buffers, &self.module)?;
+            }
         }
-        self.module.forward(x)
+        CollectiveRun::new(Some(&self.group)).finish(self.module.forward(x))
     }
     fn parameters(&self) -> Vec<Tensor> {
         self.module.parameters()
+    }
+    fn named_children(&self) -> Vec<(String, &dyn Module)> {
+        self.module.named_children()
+    }
+    fn apply_dtype_preference(&self, dtype: crate::DType) -> Result<()> {
+        self.module.apply_dtype_preference(dtype)
     }
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
         self.module.named_parameters()

@@ -73,15 +73,6 @@ pub fn unfold(input: &Tensor, options: nn::Unfold) -> Result<Tensor> {
     options.forward(input)
 }
 
-fn batched(x: &Tensor, dim: usize, f: impl FnOnce(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
-    match x.ndim() {
-        n if n == dim + 2 => f(x),
-        n if n == dim + 1 => f(&x.unsqueeze(0)?)?.squeeze(Some(0)),
-        _ => Err(Error::InvalidShape(
-            "pooling expects channel-first input with optional batch".into(),
-        )),
-    }
-}
 fn validate_pool_dim(config: &PoolConfig, d: usize) -> Result<()> {
     if config.kernel_size.len() == d {
         Ok(())
@@ -93,11 +84,11 @@ macro_rules! pool {
     ($d:literal,$avg:ident,$max:ident,$unpool:ident,$lp:ident,$avg_adapt:ident,$max_adapt:ident) => {
         pub fn $avg(input: &Tensor, config: PoolConfig) -> Result<Tensor> {
             validate_pool_dim(&config, $d)?;
-            batched(input, $d, |x| nn::PoolNd::avg(config)?.forward(x))
+            nn::PoolNd::avg(config)?.forward(input)
         }
         pub fn $max(input: &Tensor, config: PoolConfig) -> Result<Tensor> {
             validate_pool_dim(&config, $d)?;
-            batched(input, $d, |x| nn::PoolNd::max(config)?.forward(x))
+            nn::PoolNd::max(config)?.forward(input)
         }
         pub fn $unpool(
             input: &Tensor,
@@ -110,17 +101,13 @@ macro_rules! pool {
         }
         pub fn $lp(input: &Tensor, p: f64, config: PoolConfig) -> Result<Tensor> {
             validate_pool_dim(&config, $d)?;
-            batched(input, $d, |x| nn::LpPoolNd::new(p, config)?.forward(x))
+            nn::LpPoolNd::new(p, config)?.forward(input)
         }
         pub fn $avg_adapt(input: &Tensor, size: [usize; $d]) -> Result<Tensor> {
-            batched(input, $d, |x| {
-                nn::AdaptivePoolNd::new(size, false)?.forward(x)
-            })
+            nn::AdaptivePoolNd::new(size, false)?.forward(input)
         }
         pub fn $max_adapt(input: &Tensor, size: [usize; $d]) -> Result<Tensor> {
-            batched(input, $d, |x| {
-                nn::AdaptivePoolNd::new(size, true)?.forward(x)
-            })
+            nn::AdaptivePoolNd::new(size, true)?.forward(input)
         }
     };
 }

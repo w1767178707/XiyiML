@@ -2,11 +2,11 @@
   "use strict";
   const root = document.documentElement;
   const repository = "https://github.com/w1767178707/XiyiML";
-  const version = "0.1.2-alpha";
+  const version = "0.1.3-alpha";
   const prefix = `xiyiml-${version}`;
   const win = `${prefix}-windows-x86_64`;
   const linux = `${prefix}-linux-x86_64`;
-  const deb = "xiyiml_0.1.2.alpha-1_amd64.deb";
+  const deb = "xiyiml_0.1.3.alpha-1_amd64.deb";
   const source = `${prefix}-source.zip`;
   const power = '& $xiyi ';
   const shell = '"$xiyi" ';
@@ -76,23 +76,63 @@
   for (const button of osButtons) button.addEventListener("click", () => { os = button.dataset.os; showRecipe(); });
   const language = select("#language");
   language.addEventListener("click", () => { language.hash = location.hash; });
-  select("#copy").addEventListener("click", async () => {
-    let copied = false;
-    try {
-      await navigator.clipboard.writeText(select("#commands").textContent);
-      copied = true;
-    } catch {
-      const selection = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(select("#commands"));
-      selection.removeAllRanges();
-      selection.addRange(range);
-      try { copied = document.execCommand("copy"); } catch { /* Selection remains available for manual copy. */ }
-    }
-    const message = copied ? pick(["已复制", "Copied"]) : pick(["已选中命令，请手动复制", "Commands selected. Copy manually."]);
-    select("#copy-status").textContent = message;
-    select("#copy span").textContent = message;
+  const menu = select("#menu");
+  const nav = select("#navigation");
+  menu.hidden = false;
+  const setOpen = open => {
+    menu.setAttribute("aria-expanded", String(open));
+    nav.classList.toggle("is-open", open);
+  };
+  menu.addEventListener("click", () => {
+    const open = !nav.classList.contains("is-open");
+    setOpen(open);
+    if (open) nav.querySelector("a").focus({ preventScroll: true });
   });
-  select("#copy").hidden = false;
+  document.addEventListener("focusin", event => {
+    if (!nav.contains(event.target) && event.target !== menu) setOpen(false);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && nav.classList.contains("is-open")) {
+      setOpen(false);
+      menu.focus();
+    }
+  });
+  document.addEventListener("click", event => {
+    if (!menu.contains(event.target)) setOpen(false);
+  });
+  const reveal = () => {
+    const target = document.getElementById(location.hash.slice(1));
+    if (target?.classList.contains("experiment")) target.open = true;
+  };
+  window.addEventListener("hashchange", reveal);
+  select("#denoise-link").addEventListener("click", () => { select("#run-denoise").open = true; });
+  reveal();
+  for (const button of document.querySelectorAll(".copy")) {
+    const block = button.closest(".command-pane, .recipe");
+    const code = block.querySelector("code");
+    const caption = button.querySelector("span");
+    const prompt = caption.textContent;
+    let timer;
+    button.hidden = false;
+    button.addEventListener("click", async () => {
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        copied = true;
+      } catch {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        try { copied = document.execCommand("copy"); } catch {}
+      }
+      const message = copied ? pick(["已复制", "Copied"]) : pick(["请手动复制", "Copy manually"]);
+      select("#copy-status").textContent = message;
+      caption.textContent = message;
+      clearTimeout(timer);
+      timer = setTimeout(() => { caption.textContent = prompt; }, 2600);
+    });
+  }
   showRecipe();
 })();

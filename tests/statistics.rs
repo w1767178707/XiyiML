@@ -1,5 +1,61 @@
 use std::collections::HashMap;
 use xiyiml::{DType, Result, Tensor, tensor::QuantileInterpolation as Q};
+
+#[test]
+fn global_f32_reductions_accumulate_in_f64_in_logical_order() -> Result<()> {
+    let x = Tensor::from_f32_values(
+        vec![
+            2.0_f32.powi(27),
+            1.,
+            -2.0_f32.powi(27),
+            0.,
+            -0.,
+            f32::from_bits(1),
+        ],
+        vec![2, 3],
+    )?;
+    x.set_requires_grad(true)?;
+    for view in [
+        x.clone(),
+        x.transpose(0, 1)?,
+        x.narrow(1, 1, 2)?,
+        x.narrow(0, 0, 1)?.expand(&[4, 3])?,
+    ] {
+        let sum: f64 = view.data().iter().sum();
+        let count = view.numel() as f64;
+        assert_eq!(
+            view.sum()?.item()?.to_bits(),
+            f64::from(sum as f32).to_bits()
+        );
+        assert_eq!(
+            view.mean()?.item()?.to_bits(),
+            f64::from((sum / count) as f32).to_bits()
+        );
+    }
+    x.mean()?.backward()?;
+    for g in x.grad().unwrap() {
+        assert_eq!(g, 1. / 6.);
+    }
+    Ok(())
+}
+
+#[test]
+fn time_axis_mean_preserves_overflow_fallback_signed_zero_and_view_gradients() -> Result<()> {
+    let tiny = f64::from_bits(1);
+    let x = Tensor::parameter(vec![f64::MAX, -0., tiny, f64::MAX, -0., tiny], [2, 3])?;
+    let mean = x.mean_dim(0, false)?;
+    assert_eq!(
+        mean.data().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        [f64::MAX.to_bits(), (-0.0_f64).to_bits(), tiny.to_bits()]
+    );
+    assert_eq!(mean.data(), x.transpose(0, 1)?.mean_dim(1, false)?.data());
+    mean.sum()?.backward()?;
+    assert_eq!(x.grad().unwrap(), [0.5; 6]);
+    let empty = Tensor::zeros(&[0, 3])?;
+    assert!(empty.mean_dim(0, false)?.data().iter().all(|x| x.is_nan()));
+    assert_eq!(empty.sum_dim(0, false)?.data(), [0.; 3]);
+    Ok(())
+}
 fn fixtures() -> HashMap<&'static str, Vec<f64>> {
     include_str!("fixtures/statistics_cpu.txt")
         .lines()

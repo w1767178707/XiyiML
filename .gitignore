@@ -1,4 +1,7 @@
 /target/
 /artifacts/
+/data/
+/runs/
+__pycache__/
 *.tmp
 

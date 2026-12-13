@@ -29,6 +29,60 @@ impl Linear {
         self.forward(input)?.relu_linear_output()
     }
 
+    fn compatible_parameters(&self, dtype: crate::DType) -> bool {
+        self.weight.dtype() == dtype
+            && self.weight.shape_ref() == [self.out_features, self.in_features]
+            && self
+                .bias
+                .as_ref()
+                .is_none_or(|b| b.dtype() == dtype && b.shape_ref() == [self.out_features])
+    }
+
+    fn inference_affine(
+        &self,
+        dtype: crate::DType,
+    ) -> Option<crate::cpu::linear::InferenceAffine<'_>> {
+        (self.weight.is_leaf() && self.compatible_parameters(dtype)).then_some(
+            crate::cpu::linear::InferenceAffine {
+                weight: &self.weight,
+                bias: self.bias.as_ref(),
+                cache: &self.packed,
+            },
+        )
+    }
+
+    pub(super) fn recurrent_affine(
+        &self,
+        dtype: crate::DType,
+    ) -> Option<impl Fn(&[f64], &mut [f64]) + use<>> {
+        (self.weight.is_leaf()
+            && self.compatible_parameters(dtype)
+            && !crate::profiler::is_enabled()
+            && (dtype == crate::DType::F64
+                || (dtype == crate::DType::F32
+                    && crate::cpu::linear_precision() == crate::cpu::LinearPrecision::Float64)))
+            .then(|| self.packed.inference(&self.weight, self.bias.as_ref()))
+    }
+
+    pub(super) fn try_feed_forward(
+        input: &Tensor,
+        first: &dyn std::any::Any,
+        second: &dyn std::any::Any,
+    ) -> Option<Result<Tensor>> {
+        let dtype = input.dtype();
+        if !matches!(dtype, crate::DType::F32 | crate::DType::F64)
+            || crate::amp::is_autocast_enabled()
+            || crate::profiler::is_enabled()
+            || crate::cpu::linear_precision() != crate::cpu::LinearPrecision::Float64
+            || crate::cpu::num_threads() == 1
+        {
+            return None;
+        }
+        let first = first.downcast_ref::<Self>()?.inference_affine(dtype)?;
+        let second = second.downcast_ref::<Self>()?.inference_affine(dtype)?;
+        crate::cpu::linear::parallel_feed_forward(input, first, second)
+    }
+
     /// Install independently materialized affine parameters for an eval fusion.
     pub(super) fn with_fused_parameters(&self, weight: Tensor, bias: Tensor) -> Self {
         Self {
@@ -75,6 +129,9 @@ impl Linear {
 }
 
 impl Module for Linear {
+    fn reusable_inference_replica(&self) -> bool {
+        true
+    }
     fn forward_with_state(
         &self,
         input: &Tensor,
@@ -94,9 +151,11 @@ impl Module for Linear {
         .forward(input)
     }
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let mut operands = vec![input, &self.weight];
-        operands.extend(self.bias.as_ref());
-        if let Some(dtype) = crate::amp::lower_precision(&operands) {
+        let cast_dtype = match &self.bias {
+            Some(bias) => crate::amp::lower_precision(&[input, &self.weight, bias]),
+            None => crate::amp::lower_precision(&[input, &self.weight]),
+        };
+        if let Some(dtype) = cast_dtype {
             let cast = Self {
                 weight: self.weight.to_dtype(dtype)?,
                 bias: self.bias.as_ref().map(|b| b.to_dtype(dtype)).transpose()?,
@@ -107,7 +166,7 @@ impl Module for Linear {
             return crate::amp::disabled(|| cast.forward(&input.to_dtype(dtype)?));
         }
         let _profile = crate::profiler::record_operation("nn::linear", &[input, &self.weight]);
-        let mut shape = input.shape();
+        let shape = input.shape_ref();
         if shape.last() != Some(&self.in_features) {
             return Err(Error::InvalidShape(format!(
                 "linear expects final dimension {}, got {shape:?}",
@@ -115,12 +174,7 @@ impl Module for Linear {
             )));
         }
         if matches!(input.dtype(), crate::DType::F32 | crate::DType::F64)
-            && self.weight.dtype() == input.dtype()
-            && self.weight.shape() == [self.out_features, self.in_features]
-            && self
-                .bias
-                .as_ref()
-                .is_none_or(|b| b.dtype() == input.dtype() && b.shape() == [self.out_features])
+            && self.compatible_parameters(input.dtype())
         {
             return crate::cpu::linear::affine(
                 input,
@@ -135,6 +189,7 @@ impl Module for Linear {
         if let Some(bias) = &self.bias {
             output = output.add(bias)?;
         }
+        let mut shape = shape.to_vec();
         *shape.last_mut().expect("validated nonempty shape") = self.out_features;
         output.reshape(&shape)
     }
@@ -173,6 +228,9 @@ impl From<Linear> for LinearRelu {
 }
 
 impl Module for LinearRelu {
+    fn reusable_inference_replica(&self) -> bool {
+        true
+    }
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         self.linear.forward_relu(input)
     }
@@ -270,6 +328,10 @@ impl Default for Flatten {
     }
 }
 impl Flatten {
+    pub fn start_dim(&self) -> usize {
+        self.start_dim
+    }
+
     pub fn new(start_dim: usize) -> Self {
         Self { start_dim }
     }
@@ -290,7 +352,15 @@ impl Module for Flatten {
             ));
         }
         let mut output = shape[..self.start_dim].to_vec();
-        output.push(shape[self.start_dim..].iter().product());
+        let dims = &shape[self.start_dim..];
+        let flattened = if dims.contains(&0) {
+            0
+        } else {
+            dims.iter()
+                .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+                .ok_or_else(|| Error::InvalidShape("flattened dimension exceeds usize".into()))?
+        };
+        output.push(flattened);
         input.reshape(&output)
     }
     fn parameters(&self) -> Vec<Tensor> {

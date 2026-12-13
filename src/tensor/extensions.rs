@@ -211,27 +211,15 @@ impl Tensor {
             .collect::<Vec<_>>();
         let mut shape = others.iter().map(|&d| s[d]).collect::<Vec<_>>();
         shape.push(n);
+        let count = elements(&shape)?;
         let os = strides(&shape);
-        let map: Vec<usize> = (0..elements(&shape)?)
-            .map(|i| {
-                let j = i % n;
-                (row + j) * st[a]
-                    + (col + j) * st[b]
-                    + others
-                        .iter()
-                        .enumerate()
-                        .map(|(k, &d)| (i / os[k] % s[d]) * st[d])
-                        .sum::<usize>()
-            })
-            .collect();
         let size = self.numel();
         let original = self.shape();
-        let graph_map = map.clone();
         let mut layout = others
             .iter()
             .map(|&d| self.0.strides[d])
             .collect::<Vec<_>>();
-        let empty = map.is_empty();
+        let empty = count == 0;
         layout.push(if empty {
             self.0.strides[a].saturating_add(self.0.strides[b])
         } else {
@@ -250,16 +238,28 @@ impl Tensor {
                 .and_then(|d| self.0.offset.checked_add(d))
                 .ok_or_else(|| Error::InvalidShape("diagonal offset overflow".into()))?
         };
+        let position = move |i: usize| {
+            let j = i % n;
+            (row + j) * st[a]
+                + (col + j) * st[b]
+                + others
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &d)| (i / os[k] % s[d]) * st[d])
+                    .sum::<usize>()
+        };
+        let graph_position = position.clone();
         self.alias_operation(shape, layout, offset, move |g| {
             let mut dx = vec![0.; size];
-            for (&i, &v) in map.iter().zip(g) {
-                dx[i] += v;
+            for (i, &v) in g.iter().enumerate() {
+                dx[position(i)] += v;
             }
             Ok(vec![dx])
         })
         .map(|out| {
             out.with_graph_backward(move |g| {
-                Ok(vec![Self::scatter_flat(g, &graph_map, &original)?])
+                let map: Vec<_> = (0..count).map(&graph_position).collect();
+                Ok(vec![Self::scatter_flat(g, &map, &original)?])
             })
         })
     }

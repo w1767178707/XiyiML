@@ -1,10 +1,10 @@
 use super::{Buffer, Result, Tensor, half, is_grad_enabled};
 
-fn positive_part(x: f64) -> f64 {
+pub(crate) fn positive_part(x: f64) -> f64 {
     if x.is_nan() { x } else { x.max(0.0) }
 }
 
-fn positive_part_f32(x: f32) -> f32 {
+pub(crate) fn positive_part_f32(x: f32) -> f32 {
     if x.is_nan() {
         // Match the signaling-NaN quieting and payload of the F64 reference.
         f32::from_bits(x.to_bits() | 0x0040_0000)

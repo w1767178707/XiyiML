@@ -22,9 +22,9 @@ BASE = f'xiyiml-{VERSION}'
 WINDOWS = f'{BASE}-windows-x86_64'
 LINUX = f'{BASE}-linux-x86_64'
 DEB_VERSION = VERSION.replace('-', '~', 1) + '-1'
-DEB = f'xiyiml_{DEB_VERSION}_amd64.deb'
+DEB = f'xiyiml_{DEB_VERSION.replace("~", ".")}_amd64.deb'
 FULL_FASHION = 'xiyiml-fashion-mnist-idx.zip'
-FILES = {'LICENSE', f'{BASE}-source.zip', f'{BASE}.crate', f'{WINDOWS}.exe',
+FILES = {'LICENSE', f'{BASE}-source.zip', f'{BASE}-examples.zip', f'{BASE}.crate', f'{WINDOWS}.exe',
          f'{WINDOWS}.msi', f'{WINDOWS}-portable.zip', LINUX, f'{LINUX}.tar.gz', DEB, FULL_FASHION}
 
 
@@ -187,6 +187,8 @@ def check_windows(directory, license_text):
 
 
 def check_source(directory):
+    compare_files(zip_files(directory / f'{BASE}-examples.zip'),
+                  {f'{BASE}-examples/{n}': b for n, b in PACKAGING['example_files']().items()}, 'examples ZIP')
     expected = {f'{BASE}/{name}': (ROOT / name).read_bytes() for name in PACKAGING['source_files']()}
     compare_files(zip_files(directory / f'{BASE}-source.zip'), expected, 'source ZIP')
     PACKAGING['verify_crate'](directory / f'{BASE}.crate')

@@ -319,7 +319,6 @@ impl Sequence {
                 } else {
                     None
                 };
-                let mut outputs = Vec::with_capacity(time);
                 // In inference every input step is known up front. One time-major
                 // projection makes its step slices contiguous and reuses packed weights.
                 let projected = match cell {
@@ -336,6 +335,20 @@ impl Sequence {
                     }
                     _ => None,
                 };
+                if let Some((gru, projection)) = &projected
+                    && batch > 0
+                    && batch.saturating_mul(hidden).saturating_mul(3 * hidden) < 262_144
+                    && state.dtype() == projection.dtype()
+                    && projection.shape_ref() == [time, batch, hidden * 3]
+                    && let Some(project) = gru.hidden.recurrent_affine(state.dtype())
+                {
+                    let (output, last) =
+                        super::gru_gates::scan(projection, &state, direction == 1, project)?;
+                    direction_outputs.push(output);
+                    final_hidden.push(last);
+                    continue;
+                }
+                let mut outputs = Vec::with_capacity(time);
                 for step in 0..time {
                     let t = if direction == 0 {
                         step

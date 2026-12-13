@@ -3,6 +3,9 @@ pub use super::activations::{celu, hardshrink, softshrink, threshold};
 pub use super::configured_conv::{conv1d_configured, conv2d_configured, conv3d_configured};
 pub use super::fractional::{channel_shuffle, fractional_max_pool2d, fractional_max_pool3d};
 pub use super::functional_layers::*;
+pub use super::mamba3::{
+    heavy_tail_activation, mamba3_angles, mamba3_coefficients, mamba3_rotary, mamba3_scan,
+};
 pub use super::parallel::data_parallel;
 pub use crate::loss::{
     binary_cross_entropy, binary_cross_entropy_with_logits, cosine_embedding_loss, cross_entropy,

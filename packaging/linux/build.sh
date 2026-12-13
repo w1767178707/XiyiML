@@ -57,4 +57,5 @@ find "$pkg" -exec touch -d "@$SOURCE_DATE_EPOCH" {} +
 dpkg-deb --root-owner-group -Zxz --build "$pkg" "$stage/$deb"
 
 mv -f -- "$stage/portable/$base/xiyiml" "$out/$base"
-mv -f -- "$stage/$base.tar.gz" "$stage/$deb" "$out/"
+mv -f -- "$stage/$base.tar.gz" "$out/"
+mv -f -- "$stage/$deb" "$out/$(printf '%s' "$deb" | tr '~' '.')"

@@ -467,3 +467,161 @@ fn invalid_parameters_overflow_and_unsupported_layouts_are_explicit() -> Result<
     assert!(q.forward_quantized(&channel).is_err());
     Ok(())
 }
+
+#[test]
+fn grouped_integer_convolution_and_linear_match_across_worker_counts() -> Result<()> {
+    use xiyiml::cpu;
+    let previous = cpu::num_threads();
+    let mut config = ConvNdConfig::new(4, 8, vec![9]);
+    config.groups = 2;
+    config.padding = vec![4];
+    config.bias = false;
+    let x = Tensor::new(values(&[2, 4, 4_103], 61, 0.25), [2, 4, 4_103])?;
+    let w = Tensor::new(values(&[8, 2, 9], 13, 0.125), [8, 2, 9])?;
+    let params = QuantizationParams::per_tensor(0.25, 32, QuantizedDType::U8)?;
+    let conv = QuantizedConvNd::from_tensors(
+        &w,
+        None,
+        config,
+        ActivationQuantization::Static(params.clone()),
+        true,
+    )?;
+    let input = QuantizedTensor::quantize(&x, params)?;
+    let linear = QuantizedLinear::from_linear(&xiyiml::nn::Linear::new(
+        128,
+        131,
+        true,
+        &mut Rng::new(152),
+    )?)?;
+    let features = Tensor::new(values(&[128, 128], 37, 0.125), [128, 128])?;
+    cpu::set_num_threads(1)?;
+    let expected = (
+        conv.forward_quantized(&input)?.data(),
+        linear.forward(&features)?.data(),
+    );
+    cpu::set_num_threads(4)?;
+    let actual = (conv.forward(&x)?.data(), linear.forward(&features)?.data());
+    cpu::set_num_threads(previous)?;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn integer_convolution_streams_kernel_larger_than_coordinate_tile() -> Result<()> {
+    let taps = 32 * 1024 + 1;
+    let params = QuantizationParams::per_tensor(1., 3, QuantizedDType::U8)?;
+    let mut config = ConvNdConfig::new(1, 1, vec![taps]);
+    config.bias = false;
+    let weight = QuantizedTensor::from_int_repr(
+        vec![5; taps],
+        vec![1, 1, taps],
+        params.clone(),
+        DType::F64,
+    )?;
+    let input = QuantizedTensor::from_int_repr(
+        vec![6; taps + 1],
+        vec![1, 1, taps + 1],
+        params.clone(),
+        DType::F64,
+    )?;
+    let layer = QuantizedConvNd::from_quantized(
+        weight,
+        None,
+        config,
+        ActivationQuantization::Static(params),
+    )?;
+    assert_eq!(
+        layer.forward_quantized(&input)?.data(),
+        vec![(6 * taps) as f64; 2]
+    );
+    Ok(())
+}
+
+#[test]
+fn grouped_three_by_three_preserves_extreme_integer_dots_at_padded_edges() -> Result<()> {
+    let channels = 4;
+    let outputs = 6;
+    let mut config = ConvNdConfig::new(channels, outputs, vec![3, 3]);
+    config.groups = 2;
+    config.padding = vec![1, 1];
+    let scales = vec![0.125, 0.25, 0.0625, 0.25, 0.125, 0.5];
+    let zeros = vec![-128, 127, -15, 0, 109, -127];
+    let params =
+        QuantizationParams::per_channel(scales.clone(), zeros.clone(), 0, QuantizedDType::I8)?;
+    let w: Vec<_> = (0..outputs * 2 * 9)
+        .map(|i| [127, -128, 4, -73, 99][i % 5])
+        .collect();
+    let xp = QuantizationParams::per_tensor(0.25, 253, QuantizedDType::U8)?;
+    for dtype in [DType::F64, DType::F32] {
+        let b = Tensor::new_with_dtype(vec![0.25; outputs], [outputs], dtype)?;
+        let weight = QuantizedTensor::from_int_repr(
+            w.clone(),
+            vec![outputs, 2, 3, 3],
+            params.clone(),
+            dtype,
+        )?;
+        let layer = QuantizedConvNd::from_quantized(
+            weight,
+            Some(&b),
+            config.clone(),
+            ActivationQuantization::Static(xp.clone()),
+        )?;
+        for (h, width) in [(1, 21), (2, 11), (7, 5), (1, 2)] {
+            let input: Vec<_> = (0..2 * channels * h * width)
+                .map(|i| [255, 0, 62, 101, 37, 252, 48][i % 7])
+                .collect();
+            let x = QuantizedTensor::from_int_repr(
+                input.clone(),
+                vec![2, channels, h, width],
+                xp.clone(),
+                dtype,
+            )?;
+            let actual = layer.forward_quantized(&x)?.data();
+            for (p, &value) in actual.iter().enumerate() {
+                let (y, col) = (p / width % h, p % width);
+                let (batch, oc) = (p / (outputs * h * width), p / (h * width) % outputs);
+                let mut sum = 0i64;
+                for ic in 0..2 {
+                    for ky in 0..3 {
+                        for kx in 0..3 {
+                            let (r, c) = (y + ky, col + kx);
+                            if r > 0 && r <= h && c > 0 && c <= width {
+                                let channel = batch * channels + (oc / 3) * 2 + ic;
+                                let a = input[(channel * h + r - 1) * width + c - 1] - 253;
+                                let b = w[((oc * 2 + ic) * 3 + ky) * 3 + kx] - zeros[oc];
+                                sum += i64::from(a) * i64::from(b);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(value, sum as f64 * 0.25 * scales[oc] + 0.25);
+            }
+        }
+    }
+    let fan_channels = i32::MAX as usize / (255 * 255 * 9) + 1;
+    let mut config = ConvNdConfig::new(fan_channels, 1, vec![3, 3]);
+    config.padding = vec![1, 1];
+    config.bias = false;
+    let q = QuantizationParams::per_tensor(1., 0, QuantizedDType::U8)?;
+    let weight = QuantizedTensor::from_int_repr(
+        vec![255; fan_channels * 9],
+        vec![1, fan_channels, 3, 3],
+        q.clone(),
+        DType::F64,
+    )?;
+    let image = QuantizedTensor::from_int_repr(
+        vec![255; fan_channels * 16],
+        vec![1, fan_channels, 4, 4],
+        q.clone(),
+        DType::F64,
+    )?;
+    let model =
+        QuantizedConvNd::from_quantized(weight, None, config, ActivationQuantization::Static(q))?;
+    let expected = 255_i64 * 255 * 9 * fan_channels as i64;
+    assert!(expected > i64::from(i32::MAX));
+    assert_eq!(
+        model.forward_quantized(&image)?.value_f64(5)?,
+        expected as f64
+    );
+    Ok(())
+}

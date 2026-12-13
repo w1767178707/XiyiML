@@ -57,79 +57,61 @@
     }
   }
 
-  function gradient(ctx) {
-    const xAt = x => 186 + x * 43;
-    const yAt = y => 67 - y * 40;
-    ctx.strokeStyle = "#a79ac7";
-    ctx.lineWidth = 1;
-    line(ctx, 28, yAt(0), 345, yAt(0));
-    line(ctx, xAt(0), 14, xAt(0), 120);
-    ctx.font = `10px ${mono}`;
-    for (const x of [-3, -2, -1, 1, 2, 3]) {
-      line(ctx, xAt(x), 64, xAt(x), 70);
-    }
-    for (const y of [-1, 1]) line(ctx, 182, yAt(y), 190, yAt(y));
-    for (const [fn, ink, dash] of [
-      [Math.tanh, "#5c38af", []],
-      [x => 1 - Math.tanh(x) ** 2, "#884bbc", [5, 4]],
-    ]) {
+  function sequence(ctx) {
+    ctx.font = `13px ${mono}`;
+    ctx.strokeStyle = "#775ab0";
+    ctx.lineWidth = 1.6;
+    for (let i = 0; i < 4; i++) {
+      const x = 62 + 82 * i;
+      label(ctx, "x" + (i + 1), x, 121, "#472689", "center");
+      label(ctx, "y" + (i + 1), x, 23, "#472689", "center");
+      line(ctx, x, 105, x, 30);
+      line(ctx, x - 4, 35, x, 30);
+      line(ctx, x + 4, 35, x, 30);
+      if (i < 3) {
+        line(ctx, x + 20, 66, x + 59, 66);
+        line(ctx, x + 53, 62, x + 59, 66);
+        line(ctx, x + 53, 70, x + 59, 66);
+      }
       ctx.beginPath();
-      for (let i = 0; i <= 180; i++) {
-        const x = -3.5 + (7 * i) / 180;
-        const px = xAt(x);
-        const py = yAt(fn(x));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.strokeStyle = ink;
-      ctx.lineWidth = dash.length ? 2.2 : 3;
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
-      ctx.setLineDash(dash);
+      ctx.roundRect(x - 21, 49, 42, 34, 7);
+      ctx.fillStyle = "#fff";
+      ctx.fill();
       ctx.stroke();
+      label(ctx, "h" + (i + 1), x, 71, "#533098", "center");
     }
+  }
+
+  function spikes(ctx) {
+    ctx.font = `11px ${mono}`;
+    ctx.lineWidth = 1.3;
+    ctx.strokeStyle = "#329782";
+    line(ctx, 30, 112, 338, 112);
+    line(ctx, 30, 32, 338, 32);
+    ctx.setLineDash([4, 4]);
+    line(ctx, 30, 62, 338, 62);
     ctx.setLineDash([]);
-    ctx.font = "italic 17px Georgia, serif";
-    label(ctx, "f", 324, 21, "#46298e");
-    label(ctx, "f′", 208, 27, "#783d9f");
-    ctx.font = `11px ${mono}`;
-    label(ctx, "x", 345, 82, "#73618a");
-  }
-
-  function weights(ctx) {
-    const cells = [
-      ["0.5", "−0.25", "0.125", "0.25"],
-      ["−1", "0.5", "0.25", "−0.125"],
-    ];
-    const xs = [40, 95, 150, 258];
-    ctx.font = `600 13px ${mono}`;
-    label(ctx, "weight", 40, 28, "#13635a");
-    label(ctx, "bias", 258, 28, "#13635a");
-    for (const [index, values] of cells.entries()) {
-      for (const [col, val] of values.entries()) {
-        const x = xs[col];
-        const y = 39 + index * 34;
-        const width = col === 3 ? 69 : 49;
-        ctx.beginPath();
-        ctx.roundRect(x, y, width, 27, 3.5);
-        ctx.fillStyle = val.startsWith("−") ? "#dcf5f0" : "#bcf0df";
-        ctx.fill();
-        ctx.strokeStyle = "#459e8b";
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.font = `13px ${mono}`;
-        label(ctx, val, x + width / 2, y + 18, "#165449", "center");
-      }
+    label(ctx, "V", 17, 93, "#205e5c");
+    label(ctx, "S", 17, 31, "#205e5c");
+    ctx.lineWidth = 2.4;
+    let v = 0;
+    for (let t = 0; t < 24; t++) {
+      const x = 30 + t * 12.8;
+      const charged = v * 0.5 + 0.62 + Math.sin(t * 0.77) * 0.11;
+      ctx.strokeStyle = "#136a6b";
+      line(ctx, x, 112 - 50 * v, x + 12.8, 112 - 50 * charged);
+      v = charged;
+      if (v < 1) continue;
+      line(ctx, x + 12.8, 112 - 50 * v, x + 12.8, 112);
+      ctx.strokeStyle = "#007858";
+      line(ctx, x + 12.8, 32, x + 12.8, 12);
+      v = 0;
     }
-    ctx.font = `11px ${mono}`;
-    label(ctx, "F32  [2, 3]", 40, 118, "#367267");
-    label(ctx, "F32  [2]", 258, 118, "#367267");
   }
-
   const diagrams = {
     model: { draw: model, colors: ["#eaf1ff", "#cfe7fc", "#ddf9fa"], grid: "#3576ae21" },
-    gradient: { draw: gradient, colors: ["#eae5ff", "#f3edfc", "#e3def7"], grid: "#8272ad29" },
-    weights: { draw: weights, colors: ["#def4e9", "#d0f1e6", "#e3f8f3"], grid: "#36856c23" },
+    sequence: { draw: sequence, colors: ["#eae5ff", "#f3edfc", "#e3def7"], grid: "#8272ad29" },
+    spikes: { draw: spikes, colors: ["#def4e9", "#d0f1e6", "#e3f8f3"], grid: "#36856c23" },
   };
 
   function draw(canvas) {

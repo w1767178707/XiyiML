@@ -1,6 +1,8 @@
 use super::{Module, checked_elements};
+mod average_pool;
 mod direct;
 use crate::{Error, Result, Tensor, random::Rng};
+pub(super) use direct::{Span, three_tap_row, three_tap_weight_row};
 
 /// NCHW convolution, including grouped and dilated convolution.
 #[derive(Clone, Copy, Debug)]
@@ -212,8 +214,6 @@ pub(super) fn forward_2d(
     }
     let output_shape = vec![n, c.out_channels, oh, ow];
     let count = checked_elements(&output_shape)?;
-    let x = input.data();
-    let weights = weight.data();
     let biases = bias.map(Tensor::data);
     let mut output = vec![0.0; count];
     if !output.is_empty()
@@ -224,14 +224,19 @@ pub(super) fn forward_2d(
         }
     }
     let kernel = direct::ConvRows::new(c, [n, h, w], [oh, ow]);
-    kernel.forward(&x, &weights, &mut output);
     if !crate::is_grad_enabled()
         || !(input.requires_grad()
             || weight.requires_grad()
             || bias.is_some_and(Tensor::requires_grad))
     {
+        input.with_f64_data(|x| {
+            weight.with_f64_data(|w| kernel.forward(x, w, &mut output));
+        });
         return Tensor::new_with_dtype(output, output_shape, input.dtype());
     }
+    let x = input.data();
+    let weights = weight.data();
+    kernel.forward(&x, &weights, &mut output);
     let has_bias = bias.is_some();
     let graph_input = input.clone();
     let graph_weight = weight.clone();
@@ -299,6 +304,13 @@ pub struct MaxPool2d {
     padding: [usize; 2],
 }
 impl MaxPool2d {
+    fn pooled_f32(value: f32) -> f32 {
+        if value.is_nan() {
+            f32::from_bits(value.to_bits() | 0x0040_0000)
+        } else {
+            value
+        }
+    }
     pub fn new(kernel: [usize; 2], stride: [usize; 2], padding: [usize; 2]) -> Result<Self> {
         validate_pool(kernel, stride, padding)?;
         Ok(Self {
@@ -316,7 +328,7 @@ impl MaxPool2d {
             .map(|&i| (i % (windows.height * windows.width)) as i64)
             .collect();
         Ok((
-            input.take_map(selected, shape.clone())?,
+            input.take_map_with_f32(selected, shape.clone(), Self::pooled_f32)?,
             Tensor::from_i64(indices, shape)?,
         ))
     }
@@ -341,19 +353,7 @@ impl Module for MaxPool2d {
             let windows = PoolWindows::new(input, self.kernel, self.stride, self.padding)?;
             if input.dtype() == crate::DType::F32 {
                 let values = input.with_f32_data(|x| {
-                    windows.maxima(
-                        x,
-                        |a, b| a > b || a.is_nan(),
-                        |_, v| {
-                            // The widening and narrowing in the F64 implementation
-                            // quiets a selected signaling NaN while retaining its payload.
-                            if v.is_nan() {
-                                f32::from_bits(v.to_bits() | 0x0040_0000)
-                            } else {
-                                v
-                            }
-                        },
-                    )
+                    windows.maxima(x, |a, b| a > b || a.is_nan(), |_, v| Self::pooled_f32(v))
                 })?;
                 return Tensor::from_f32_values(values, windows.output_shape);
             }
@@ -362,7 +362,7 @@ impl Module for MaxPool2d {
             return Tensor::new_with_dtype(values, windows.output_shape, input.dtype());
         }
         let (windows, selected) = self.selections(input)?;
-        input.take_map(selected, windows.output_shape)
+        input.take_map_with_f32(selected, windows.output_shape, Self::pooled_f32)
     }
     fn forward_with_state(
         &self,
@@ -385,6 +385,10 @@ pub struct AvgPool2d {
     count_include_pad: bool,
 }
 impl AvgPool2d {
+    pub fn pool_config(&self) -> ([usize; 2], [usize; 2], [usize; 2], bool) {
+        (self.kernel, self.stride, self.padding, self.count_include_pad)
+    }
+
     pub fn new(kernel: [usize; 2], stride: [usize; 2], padding: [usize; 2]) -> Result<Self> {
         validate_pool(kernel, stride, padding)?;
         Ok(Self {
@@ -402,38 +406,7 @@ impl AvgPool2d {
 impl Module for AvgPool2d {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let windows = PoolWindows::new(input, self.kernel, self.stride, self.padding)?;
-        let x = input.data();
-        let mut output = Vec::with_capacity(windows.count);
-        let record = crate::is_grad_enabled() && input.requires_grad();
-        let mut edges = Vec::new();
-        for i in 0..windows.count {
-            let window = windows.indices(i);
-            let mut valid = 0usize;
-            let mut sum = 0.0;
-            for j in window.clone() {
-                valid += 1;
-                sum += x[j];
-            }
-            if valid == 0 {
-                return Err(Error::InvalidShape(
-                    "pooling window contains no input elements".into(),
-                ));
-            }
-            let divisor = if self.count_include_pad {
-                self.kernel[0] as f64 * self.kernel[1] as f64
-            } else {
-                valid as f64
-            };
-            output.push(sum / divisor);
-            if record {
-                edges.push(window.map(|j| (j, 1.0 / divisor)).collect());
-            }
-        }
-        if record {
-            super::higher::linear_operation(input, output, windows.output_shape, edges)
-        } else {
-            Tensor::new_with_dtype(output, windows.output_shape, input.dtype())
-        }
+        windows.average(input, self.count_include_pad)
     }
     fn forward_with_state(
         &self,
@@ -492,23 +465,22 @@ impl PoolWindows {
         })
     }
 
-    fn indices(&self, i: usize) -> impl Iterator<Item = usize> + Clone + '_ {
-        let row = i / self.output_width;
-        let plane = row / self.output_height;
-        let top = row % self.output_height * self.stride[0];
-        let left = i % self.output_width * self.stride[1];
-        let ys = top.saturating_sub(self.padding[0])
-            ..(top + self.kernel[0])
-                .saturating_sub(self.padding[0])
-                .min(self.height);
-        let xs = left.saturating_sub(self.padding[1])
-            ..(left + self.kernel[1])
-                .saturating_sub(self.padding[1])
-                .min(self.width);
-        ys.flat_map(move |y| {
-            let start = (plane * self.height + y) * self.width;
-            xs.clone().map(move |x| start + x)
-        })
+    fn ranges(&self, axis: usize, size: usize, out: usize) -> Result<Vec<std::ops::Range<usize>>> {
+        (0..out)
+            .map(|i| {
+                let start = i * self.stride[axis];
+                let first = start.saturating_sub(self.padding[axis]);
+                let end = (start + self.kernel[axis])
+                    .saturating_sub(self.padding[axis])
+                    .min(size);
+                if end <= first {
+                    return Err(Error::InvalidShape(
+                        "pooling window contains no input elements".into(),
+                    ));
+                }
+                Ok(first..end)
+            })
+            .collect()
     }
 
     fn maxima<T: Copy, U>(
@@ -550,25 +522,8 @@ impl PoolWindows {
             }
             return Ok(result);
         }
-        let ranges = |axis: usize, size: usize, out: usize| -> Result<Vec<_>> {
-            (0..out)
-                .map(|i| {
-                    let start = i * self.stride[axis];
-                    let first = start.saturating_sub(self.padding[axis]);
-                    let end = (start + self.kernel[axis])
-                        .saturating_sub(self.padding[axis])
-                        .min(size);
-                    if end <= first {
-                        return Err(Error::InvalidShape(
-                            "pooling window contains no input elements".into(),
-                        ));
-                    }
-                    Ok(first..end)
-                })
-                .collect()
-        };
-        let ys = ranges(0, self.height, self.output_height)?;
-        let xs = ranges(1, self.width, self.output_width)?;
+        let ys = self.ranges(0, self.height, self.output_height)?;
+        let xs = self.ranges(1, self.width, self.output_width)?;
         let plane_size = self.height * self.width;
         let mut result = Vec::with_capacity(self.count);
         for (p, plane) in x.chunks_exact(plane_size).enumerate() {

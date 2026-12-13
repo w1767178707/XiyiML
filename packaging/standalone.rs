@@ -6,4 +6,5 @@ mod foundation;
 pub use foundation::*;
 
 include!("ann_modules.rs");
+pub mod snn;
 pub mod datasets;

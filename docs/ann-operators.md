@@ -1,6 +1,6 @@
 # CPU 神经网络算子对照
 
-希夷 `0.1.2-alpha` 源码中的单机 CPU 后端，按 PyTorch 2.15.0 官方目录核对。下表列出卷积、池化、填充、激活、归一化、循环、Transformer、线性层、Dropout、嵌入、距离、损失、视觉、通道重排和函数式接口。目录中涉及分布式、低精度硬件、基础类型和原地修改的项目也保留在表中。模型容器、初始化器、钩子、优化器、ATen 内部算子和第三方扩展不计入这两张表。[torch.nn 上游目录](https://github.com/pytorch/pytorch/blob/v2.15.0/docs/source/nn.md) · [torch.nn.functional 上游目录](https://github.com/pytorch/pytorch/blob/v2.15.0/docs/source/nn.functional.md)
+希夷 `0.1.3-alpha` 源码中的单机 CPU 后端，按 PyTorch 2.15.0 官方目录核对。下表列出卷积、池化、填充、激活、归一化、循环、Transformer、线性层、Dropout、嵌入、距离、损失、视觉、通道重排和函数式接口。目录中涉及分布式、低精度硬件、基础类型和原地修改的项目也保留在表中。模型容器、初始化器、钩子、优化器、ATen 内部算子和第三方扩展不计入这两张表。[torch.nn 上游目录](https://github.com/pytorch/pytorch/blob/v2.15.0/docs/source/nn.md) · [torch.nn.functional 上游目录](https://github.com/pytorch/pytorch/blob/v2.15.0/docs/source/nn.functional.md)
 
 本次共检查 278 个目录条目。278 项均可从 `xiyiml::nn` 或 `xiyiml::nn::functional` 访问。表中的 Rust 路径基于编译所得的 rustdoc。计数描述入口覆盖度，相同的计算会分别出现在层接口和函数式接口中。数值、梯度、存储行为和后端适用范围仍需分别判断。
 
@@ -15,7 +15,7 @@
 | MoE 分组矩阵乘法 | `grouped_mm` 的二维×三维、三维×二维、二维×二维输入分别按行、列、内积维分组，三维×三维输入逐批相乘。CPU 参考路径支持相同的实浮点 dtype 和可重复的 I64 累计端点，允许空组，对未分配的结果行或列填零。上游使用 I32 端点。此入口未提供 FP8、硬件专用缩放、偏置或独立输出 dtype。 |
 | 原地激活 | 六个带下划线的函数接收 `&mut Tensor`。推理支持可写视图；带梯度的训练要求独占的非叶张量。不可安全更新的别名、叶张量和重叠视图在写入前返回错误。`rrelu_` 接收显式随机数状态，本框架也支持 F16 训练。 |
 | 循环层 | `RnnBase::sequence`、`packed_sequence` 共享 RNN、GRU 和 LSTM 的前向入口。状态类型由模型决定，LSTM 同时传递隐藏状态和细胞状态。 |
-| 并行 | `DataParallel` 使用 CPU 线程和用户提供的副本构造函数处理批次，支持一阶反传。`DistributedDataParallel` 和 `SyncBatchNorm` 使用同一台主机上的 TCP 进程组。每个进程在反传后、优化器更新前调用 `sync_gradients()`。同步归一化支持大小不同的局部批次。 |
+| 并行 | `DataParallel` 使用 CPU 线程和用户提供的副本构造函数处理批次，支持一阶反传。`DistributedDataParallel` 和 `SyncBatchNorm` 使用本机 TCP 进程组。用 DDP 包装整个模型后，`fit`、`fit_with_options` 和 `fit_from_source` 自动按各进程的样本数加权，并在梯度裁剪和更新前同步。自行编写训练循环时，在反传后调用 `sync_gradients()`。所有进程应使用相同训练配置且执行相同数量的前向和更新，每批样本数可以不同。 |
 | 低精度乘法 | `ScaledOperand` 借用 FP8 E4M3FN/E5M2 或打包 FP4 E2M1 字节，支持六种缩放策略和三种缩放表布局。CPU 以 F32 累加，再输出 F16、BF16 或 F32。偏置及乘加输入可求导，编码与缩放表作为常量。分组缩放可选择全矩阵缩放表，或使用 `with_grouped_scales` 为每组指定独立的表。 |
 | 视觉任务 | 附加的检测框、抑制和 ROI 算子属于视觉任务扩展，单独测试。全表范围限于官方 `torch.nn` 和 `torch.nn.functional`。 |
 

@@ -1,4 +1,5 @@
 //! Activation checkpointing: retain explicit inputs, recompute intermediates for VJP.
+use super::CompressedActivation;
 use crate::{
     DType, Error, Result, Tensor, enable_grad, is_grad_enabled, nn::Module, no_grad,
     random::RngState,
@@ -26,10 +27,10 @@ impl Default for CheckpointOptions {
 struct OutputSpec {
     shape: Vec<usize>,
     dtype: DType,
-    values: Option<Vec<f64>>,
+    values: Option<CompressedActivation>,
 }
 impl OutputSpec {
-    fn capture(output: &Tensor, options: CheckpointOptions) -> Result<Self> {
+    fn capture(output: &Tensor, options: CheckpointOptions, data: &[f64]) -> Result<Self> {
         if !output.dtype().is_floating() {
             return Err(Error::InvalidArgument(
                 "activation checkpoint output must be floating".into(),
@@ -38,7 +39,9 @@ impl OutputSpec {
         Ok(Self {
             shape: output.shape(),
             dtype: output.dtype(),
-            values: options.verify_outputs.then(|| output.data()),
+            values: options
+                .verify_outputs
+                .then(|| CompressedActivation::capture(output, data)),
         })
     }
     fn check(&self, output: &Tensor) -> Result<()> {
@@ -48,10 +51,7 @@ impl OutputSpec {
             ));
         }
         if let Some(expected) = &self.values
-            && !expected
-                .iter()
-                .zip(output.data())
-                .all(|(&a, b)| a == b || (a.is_nan() && b.is_nan()))
+            && !output.with_f64_data(|data| expected.matches(data))
         {
             return Err(Error::Autograd(
                 "checkpoint replay changed output values; preserve randomness and external state"
@@ -153,14 +153,15 @@ where
     let versions = inputs.iter().map(Tensor::version).collect::<Vec<_>>();
     let output = no_grad(|| function(&inputs))?;
     unchanged(&inputs, &versions)?;
-    let spec = Rc::new(OutputSpec::capture(&output, options)?);
+    let data = output.data();
+    let spec = Rc::new(OutputSpec::capture(&output, options, &data)?);
     let graph_inputs = inputs.clone();
     let backward_inputs = inputs.clone();
     let graph_function = function.clone();
     let graph_spec = spec.clone();
     let backward_spec = spec.clone();
     Tensor::operation_with_optional_vjp(
-        output.data(),
+        data,
         output.shape(),
         output.dtype(),
         inputs,
@@ -365,7 +366,8 @@ pub fn checkpoint_module<M: Module + 'static>(
     let output = no_grad(|| module.borrow().forward(input))?;
     unchanged(&parents, &versions)?;
     validate_parameters(&*module.borrow(), &parents[1..])?;
-    let spec = Rc::new(OutputSpec::capture(&output, options)?);
+    let data = output.data();
+    let spec = Rc::new(OutputSpec::capture(&output, options, &data)?);
     let numeric_module = module.clone();
     let graph_module = module;
     let numeric_before = before.clone();
@@ -375,7 +377,7 @@ pub fn checkpoint_module<M: Module + 'static>(
     let numeric_spec = spec.clone();
     let graph_spec = spec;
     let result = Tensor::operation_with_optional_vjp(
-        output.data(),
+        data,
         output.shape(),
         output.dtype(),
         parents,
@@ -485,6 +487,16 @@ impl<M: Module + 'static> Module for CheckpointModule<M> {
     }
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         checkpoint_module(self.inner.clone(), input, self.options)
+    }
+    fn forward_with_state(
+        &self,
+        input: &Tensor,
+        state: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.inner
+            .try_borrow()
+            .map_err(|_| Error::Autograd("checkpoint module is already borrowed".into()))?
+            .forward_with_state(input, state)
     }
     fn parameters(&self) -> Vec<Tensor> {
         self.inner.borrow().parameters()

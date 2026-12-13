@@ -57,6 +57,11 @@ impl ModuleList {
     }
 }
 impl Module for ModuleList {
+    fn visit_step_children(&mut self, visit: &mut dyn FnMut(&mut dyn Module)) {
+        for module in &mut self.modules {
+            visit(module.as_mut())
+        }
+    }
     fn named_children(&self) -> Vec<(String, &dyn Module)> {
         self.iter()
             .enumerate()
@@ -240,6 +245,11 @@ impl ModuleDict {
     }
 }
 impl Module for ModuleDict {
+    fn visit_step_children(&mut self, visit: &mut dyn FnMut(&mut dyn Module)) {
+        for (_, module) in &mut self.modules {
+            visit(module.as_mut())
+        }
+    }
     fn named_children(&self) -> Vec<(String, &dyn Module)> {
         self.iter()
             .map(|(name, layer)| (name.to_owned(), layer))

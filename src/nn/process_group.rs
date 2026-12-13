@@ -1,7 +1,7 @@
 use crate::{Error, Result};
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -11,7 +11,7 @@ fn invalid(message: &str) -> Error {
     Error::InvalidArgument(message.into())
 }
 
-/// Ordered blocking collectives between trusted CPU processes on loopback TCP.
+/// Ordered blocking collectives between trusted CPU processes.
 /// All ranks must invoke matching collectives in the same order. A transport or
 /// protocol error invalidates the group. Create a fresh group to restart a job.
 #[derive(Clone, Debug)]
@@ -19,6 +19,61 @@ pub struct CpuProcessGroup {
     rank: usize,
     world: usize,
     streams: Arc<Mutex<Option<Vec<TcpStream>>>>,
+}
+
+/// A rank leaving an active operation early must wake peers blocked in collectives.
+pub(crate) struct CollectiveRun(Option<CpuProcessGroup>);
+
+impl CollectiveRun {
+    pub(crate) fn new(group: Option<&CpuProcessGroup>) -> Self {
+        Self(group.filter(|g| g.world_size() > 1).cloned())
+    }
+
+    pub(crate) fn complete(&mut self) {
+        self.0 = None;
+    }
+
+    pub(crate) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        if result.is_ok() {
+            self.complete();
+        }
+        result
+    }
+}
+
+impl Drop for CollectiveRun {
+    fn drop(&mut self) {
+        if let Some(group) = &self.0 {
+            let mut guard = group.streams.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(peers) = guard.take() {
+                for peer in peers {
+                    let _ = peer.shutdown(Shutdown::Both);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn agree<T>(group: Option<&CpuProcessGroup>, tag: &str, local: Result<T>) -> Result<T> {
+    agree_with_flag(group, tag, local, false).map(|(value, _)| value)
+}
+
+pub(crate) fn agree_with_flag<T>(
+    group: Option<&CpuProcessGroup>,
+    tag: &str,
+    local: Result<T>,
+    mut flag: bool,
+) -> Result<(T, bool)> {
+    if let Some(group) = group
+        && group.world_size() > 1
+    {
+        let votes = group.sum(tag, &[f64::from(local.is_err()), f64::from(flag)])?;
+        if votes[0] != 0.0 {
+            return local.and_then(|_| Err(invalid(&format!("another rank rejected {tag}"))));
+        }
+        flag = votes[1] != 0.0;
+    }
+    local.map(|value| (value, flag))
 }
 
 fn configure(stream: &TcpStream, timeout: Duration) -> Result<()> {
@@ -46,7 +101,7 @@ impl CpuProcessGroup {
             return Self::from_listener(TcpListener::bind(addr)?, world, timeout);
         }
         let start = Instant::now();
-        let mut stream = loop {
+        let stream = loop {
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err(invalid("CPU process group rendezvous timed out"));
@@ -64,6 +119,21 @@ impl CpuProcessGroup {
                 Err(e) => return Err(e.into()),
             }
         };
+        Self::from_coordinator(stream, rank, world, timeout)
+    }
+
+    /// Join a group over a caller-provided trusted connection to rank zero.
+    /// Existing address-based constructors remain restricted to loopback.
+    pub fn from_coordinator(
+        mut stream: TcpStream,
+        rank: usize,
+        world: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
+        if rank == 0 || rank >= world || timeout.is_zero() {
+            return Err(invalid("expected a worker rank and positive timeout"));
+        }
+        stream.set_nonblocking(false)?;
         configure(&stream, timeout)?;
         stream.write_all(&(world as u64).to_le_bytes())?;
         stream.write_all(&(rank as u64).to_le_bytes())?;
@@ -86,31 +156,53 @@ impl CpuProcessGroup {
         }
         listener.set_nonblocking(true)?;
         let start = Instant::now();
+        Self::rendezvous(world, timeout, || {
+            loop {
+                if start.elapsed() >= timeout {
+                    return Err(invalid("CPU process group rendezvous timed out"));
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => return Ok(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(3))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        })
+    }
+    /// Create rank zero from trusted worker streams in any order. The caller
+    /// owns transport setup, authentication and network isolation.
+    pub fn from_workers(streams: Vec<TcpStream>, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(invalid("expected a positive timeout"));
+        }
+        let world = streams.len() + 1;
+        let mut streams = streams.into_iter();
+        Self::rendezvous(world, timeout, || {
+            streams.next().ok_or_else(|| invalid("missing peer"))
+        })
+    }
+    fn rendezvous(
+        world: usize,
+        timeout: Duration,
+        mut accept: impl FnMut() -> Result<TcpStream>,
+    ) -> Result<Self> {
         let mut peers = std::collections::BTreeMap::new();
         while peers.len() < world - 1 {
-            if start.elapsed() >= timeout {
-                return Err(invalid("CPU process group rendezvous timed out"));
-            }
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    configure(&stream, timeout)?;
-                    let peer_world = word(&mut stream)?;
-                    let rank = word(&mut stream)?;
-                    if peer_world != world as u64
-                        || rank == 0
-                        || rank >= world as u64
-                        || peers.insert(rank, stream).is_some()
-                    {
-                        return Err(invalid(
-                            "CPU process group rank/world mismatch or duplicate rank",
-                        ));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(3))
-                }
-                Err(e) => return Err(e.into()),
+            let mut stream = accept()?;
+            stream.set_nonblocking(false)?;
+            configure(&stream, timeout)?;
+            let peer_world = word(&mut stream)?;
+            let rank = word(&mut stream)?;
+            if peer_world != world as u64
+                || rank == 0
+                || rank >= world as u64
+                || peers.insert(rank, stream).is_some()
+            {
+                return Err(invalid(
+                    "CPU process group rank/world mismatch or duplicate rank",
+                ));
             }
         }
         let mut streams: Vec<_> = peers.into_values().collect();
@@ -141,7 +233,7 @@ impl CpuProcessGroup {
             .ok_or_else(|| invalid("CPU process group is closed"))?;
         let mut header = vec![u8::from(sum)];
         header.extend_from_slice(&(label.len() as u64).to_le_bytes());
-        header.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(if sum { bytes.len() as u64 } else { 0 }).to_le_bytes());
         header.extend_from_slice(label.as_bytes());
         let mut run = || -> Result<()> {
             if self.rank == 0 {
@@ -171,6 +263,9 @@ impl CpuProcessGroup {
                 }
                 for peer in streams.iter_mut() {
                     peer.write_all(&[1])?;
+                    if !sum {
+                        peer.write_all(&(bytes.len() as u64).to_le_bytes())?;
+                    }
                     peer.write_all(&bytes)?;
                 }
             } else {
@@ -183,6 +278,14 @@ impl CpuProcessGroup {
                 peer.read_exact(&mut ack)?;
                 if ack != [1] {
                     return Err(invalid("CPU collective was rejected"));
+                }
+                if !sum {
+                    let length = usize::try_from(word(peer)?)
+                        .map_err(|_| invalid("invalid size of broadcast state"))?;
+                    if length > crate::safetensors::SafeTensorLimits::default().max_file_bytes {
+                        return Err(invalid("broadcast exceeds model state size limit"));
+                    }
+                    bytes.resize(length, 0);
                 }
                 peer.read_exact(&mut bytes)?;
             }
@@ -200,7 +303,15 @@ impl CpuProcessGroup {
         self.sum("user/sum", values)
     }
 
-    pub(super) fn sum(&self, tag: &str, values: &[f64]) -> Result<Vec<f64>> {
+    /// Like [`Self::all_reduce_sum`], rejecting conflicting operation or schema tags.
+    pub fn all_reduce_sum_tagged(&self, tag: &str, values: &[f64]) -> Result<Vec<f64>> {
+        self.sum(&format!("user/tagged/{tag}"), values)
+    }
+
+    pub(crate) fn sum(&self, tag: &str, values: &[f64]) -> Result<Vec<f64>> {
+        if self.world == 1 {
+            return Ok(values.to_vec());
+        }
         let bytes = values.iter().flat_map(|x| x.to_le_bytes()).collect();
         Ok(self
             .exchange(tag, bytes, true)?

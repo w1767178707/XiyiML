@@ -14,13 +14,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = {"README.md", "README.en.md", "LICENSE", "rust-toolchain.toml"}
-LIBRARY = {"docs/datasets.md", "docs/workspace.md", "docs/ann-operators.md", "docs/testing.md", "tools/audit_ann_operators.py",
+LIBRARY = {"docs/mamba3.md", "examples/mamba3.rs", "docs/snn-conversion.md", "docs/snn-events.md", "docs/snn-stats.md",
+           "docs/real-world.md", "docs/real-sequences.md", "docs/real-spikes.md", "docs/real-results.json",
+           "examples/real_vision.rs", "examples/real_tabular.rs", "examples/real_tabular/cells.rs",
+           "examples/real_spikes.rs", "examples/real_sequences.rs", "packaging/fashion_mnist.py",
+           "tools/prepare_real.py", "tools/prepare_sequences.py", "tools/prepare_spikes.py", "tools/real_world.py",
+           "docs/datasets.md", "docs/workspace.md", "docs/ann-operators.md", "docs/testing.md", "tools/audit_ann_operators.py",
+           "tools/verify_api_contracts.py", "docs/snn.md", "examples/spiking_classifier.rs", "examples/spiking_events.rs",
            "packaging/export_pytorch_dataset.py", "packaging/prepare_data.py", "examples/deploy_weights.rs",
            "examples/regression.rs", "examples/text_classification.rs", "examples/yesno.rs", "examples/cpu_operators.rs"}
 SOURCE_TOOLS = {
     "cli/Cargo.toml", "cli/build.rs", "packaging/standalone.rs",
     "packaging/source.py", "packaging/fashion_mnist.py", "packaging/linux/build.sh", "packaging/windows/build.py",
-    "tools/check_source_quickstart.py",
+    "tools/check_source_quickstart.py", "tools/compare_cpu_models.py",
     "tools/check_distribution.py", "tools/check_packaged_weights.py", "tools/check_weight_interop.py",
 }
 
@@ -127,6 +133,23 @@ def distribution_license():
     return bytes(notices)
 
 
+def example_files():
+    package = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["package"]
+    files = {name: path.read_bytes() for name, path in sdk_sources().items()}
+    for name in LIBRARY | {"rust-toolchain.toml"}:
+        if name.startswith(("examples/real_", "tools/prepare_", "docs/real-")) or name in {
+                "tools/real_world.py", "packaging/fashion_mnist.py", "rust-toolchain.toml"}:
+            files[name] = (ROOT / name).read_bytes()
+    files["Cargo.toml"] = standalone_manifest()
+    files["Cargo.lock"] = (f'version = 4\n\n[[package]]\nname = "xiyiml"\n'
+                           f'version = "{package["version"]}"\n').encode()
+    files["README.md"] = ("# XiyiML · " + package["version"] +
+        "\n\n[真实数据训练指南 / Training on real data](docs/real-world.md)\n\n"
+        "离线运行手写数字去噪 / Run the offline digit denoising example\n\n"
+        "```sh\ncargo run --release --offline --locked --example real_vision -- denoise train data runs/digits.safetensors\n```\n").encode()
+    return files
+
+
 def build(output, registry_source=None):
     package = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["package"]
     prefix = f"{package['name']}-{package['version']}"
@@ -150,6 +173,12 @@ def build(output, registry_source=None):
         if registry_source is not None:
             shutil.copytree(project, registry_source)
     (output / "LICENSE").write_bytes(distribution_license())
+    with zipfile.ZipFile(output / f"{prefix}-examples.zip", "w") as archive:
+        for relative, content in sorted(example_files().items()):
+            entry = zipfile.ZipInfo(f"{prefix}-examples/{relative}")
+            entry.create_system = 3
+            entry.external_attr = 0o100644 << 16
+            archive.writestr(entry, content, compress_type=zipfile.ZIP_DEFLATED)
     sources = source_files()
     destination = output / f"{prefix}-source.zip"
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:

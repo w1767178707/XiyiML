@@ -1,18 +1,21 @@
-use super::Module;
+use super::{Module, StepMode};
 use crate::{
-    DType, Error, Result, Tensor,
+    Error, Result, Tensor,
+    cpu::{self, LinearPrecision},
+    data::OwnedTensor,
     random::{Rng, RngState},
-    safetensors::{self, SafeTensors},
 };
 use std::{
     collections::BTreeMap,
     fmt,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver, Sender},
     },
     thread,
 };
+
+mod inference;
 
 type Gradients = Vec<Option<Vec<f64>>>;
 type Backward = (Vec<f64>, Sender<Result<Gradients>>);
@@ -22,102 +25,183 @@ fn failure(message: &str) -> Error {
 }
 
 struct Output {
-    shape: Vec<usize>,
-    dtype: DType,
-    data: Vec<f64>,
+    data: OwnedTensor,
     track: bool,
-    buffers: Option<Vec<u8>>,
+    updates: Vec<(String, OwnedTensor)>,
     rng: Vec<(String, RngState)>,
 }
-#[derive(Clone)]
 struct ReplicaState {
-    weights: Vec<u8>,
+    weights: Vec<(String, OwnedTensor)>,
     modes: Vec<(String, bool)>,
+    layouts: Vec<StepMode>,
     rng: Vec<(String, RngState)>,
     flags: Vec<(String, bool)>,
     schema: String,
+    trainable_names: Vec<String>,
+}
+#[derive(Clone, Copy)]
+struct Execution {
     autocast: crate::amp::AutocastConfig,
+    precision: LinearPrecision,
+    attention: super::SdpaBackend,
+}
+impl Execution {
+    fn current() -> Self {
+        Self {
+            autocast: crate::amp::autocast_config(),
+            precision: cpu::linear_precision(),
+            attention: super::sdpa_backend(),
+        }
+    }
+    fn forward(&self, model: &impl Module, x: &Tensor, track: bool) -> Result<Tensor> {
+        cpu::with_linear_precision(self.precision, || {
+            super::with_sdpa_backend(self.attention, || {
+                crate::amp::autocast(self.autocast, || {
+                    crate::tensor::set_grad_enabled(track, || model.forward(x))
+                })
+            })
+        })
+    }
 }
 struct Shard {
-    shape: Vec<usize>,
-    dtype: DType,
-    data: Vec<f64>,
+    data: OwnedTensor,
     track: bool,
     input_grad: bool,
     rank: usize,
 }
 
-fn archive(tensors: Vec<(String, Tensor)>) -> Result<Vec<u8>> {
-    safetensors::encode(&SafeTensors::new(tensors, BTreeMap::new())?)
+impl ReplicaState {
+    fn capture(
+        module: &impl Module,
+        named: Vec<(String, Tensor)>,
+        trainable: &[(String, Tensor)],
+        layouts: Vec<StepMode>,
+    ) -> Result<Self> {
+        let flags = named
+            .iter()
+            .map(|(name, p)| (name.clone(), p.requires_grad()))
+            .collect();
+        Ok(Self {
+            schema: super::distributed::schema(&named),
+            trainable_names: trainable.iter().map(|(name, _)| name.clone()).collect(),
+            weights: snapshot(named.into_iter().chain(module.named_buffers()).collect())?,
+            modes: module.named_mode_states(),
+            layouts,
+            rng: module.rng_states(),
+            flags,
+        })
+    }
+}
+fn snapshot(tensors: Vec<(String, Tensor)>) -> Result<Vec<(String, OwnedTensor)>> {
+    tensors
+        .into_iter()
+        .map(|(name, t)| Ok((name, OwnedTensor::from_tensor(&t)?)))
+        .collect()
+}
+
+fn make_replica<M: Module>(
+    factory: impl Fn() -> Result<M>,
+    state: &ReplicaState,
+    rank: usize,
+) -> Result<(M, Vec<Tensor>)> {
+    let mut model = factory()?;
+    if !state.layouts.is_empty() {
+        apply_layouts(&mut model, &mut state.layouts.iter().copied());
+        if replica_layouts(&model, true)? != state.layouts {
+            return Err(failure(
+                "replica time layouts differ from the primary model",
+            ));
+        }
+    }
+    let weights = state
+        .weights
+        .iter()
+        .map(|(n, t)| Ok((n.clone(), t.clone().into_tensor()?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    for (name, tensor) in model
+        .named_parameters()
+        .into_iter()
+        .chain(model.named_buffers())
+    {
+        if let Some(target) = weights.get(&name)
+            && tensor.dtype().is_floating()
+            && target.dtype().is_floating()
+        {
+            tensor.to_dtype_in_place(target.dtype())?;
+        }
+    }
+    model.load_state_dict(&weights)?;
+    model.load_mode_states(&state.modes)?;
+    let parameters = model.named_parameters();
+    if parameters.len() != state.flags.len() {
+        return Err(failure("replica parameter schema differs"));
+    }
+    for ((name, t), (expected, flag)) in parameters.iter().zip(&state.flags) {
+        if name != expected {
+            return Err(failure("replica parameter registration order differs"));
+        }
+        t.set_requires_grad(*flag)?;
+    }
+    if super::distributed::schema(&parameters) != state.schema {
+        return Err(failure("replica parameter shapes or ties differ"));
+    }
+    let mut rng = state.rng.clone();
+    if rank != 0 {
+        for (_, stream) in &mut rng {
+            stream.state =
+                Rng::new(stream.state ^ (rank as u64).wrapping_mul(0x9e3779b97f4a7c15)).next_u64();
+            stream.spare = None;
+        }
+    }
+    model.load_rng_states(&rng)?;
+    let trainable = super::distributed::named_trainable(&model, &parameters)?;
+    if !trainable
+        .iter()
+        .map(|(n, _)| n)
+        .eq(state.trainable_names.iter())
+    {
+        return Err(failure("replica trainable registration differs"));
+    }
+    Ok((model, trainable.into_iter().map(|(_, p)| p).collect()))
 }
 
 fn worker<M: Module>(
     factory: impl Fn() -> Result<M>,
-    state: &ReplicaState,
+    state: Arc<ReplicaState>,
+    execution: Execution,
     shard: Shard,
     ready: Sender<Result<Output>>,
     requests: Receiver<Backward>,
 ) {
     let build = || -> Result<_> {
-        let mut model = factory()?;
-        let weights = safetensors::decode(&state.weights)?;
-        for (name, tensor) in model
-            .named_parameters()
-            .into_iter()
-            .chain(model.named_buffers())
-        {
-            if let Some(target) = weights.tensors.get(&name)
-                && tensor.dtype().is_floating()
-                && target.dtype().is_floating()
-            {
-                tensor.to_dtype_in_place(target.dtype())?;
-            }
-        }
-        weights.restore_model(&model)?;
-        model.load_mode_states(&state.modes)?;
-        let parameters = model.named_parameters();
-        if parameters.len() != state.flags.len() {
-            return Err(failure("replica parameter schema differs"));
-        }
-        for ((name, t), (expected, flag)) in parameters.iter().zip(&state.flags) {
-            if name != expected {
-                return Err(failure("replica parameter registration order differs"));
-            }
-            t.set_requires_grad(*flag)?;
-        }
-        if super::distributed::schema(&parameters) != state.schema {
-            return Err(failure("replica parameter shapes or ties differ"));
-        }
-        let mut rng = state.rng.clone();
-        if shard.rank != 0 {
-            for (_, stream) in &mut rng {
-                stream.state =
-                    Rng::new(stream.state ^ (shard.rank as u64).wrapping_mul(0x9e3779b97f4a7c15))
-                        .next_u64();
-                stream.spare = None;
-            }
-        }
-        model.load_rng_states(&rng)?;
-        let x = Tensor::new_with_dtype(shard.data, shard.shape, shard.dtype)?;
+        let (model, trainable) = make_replica(factory, &state, shard.rank)?;
+        let x = shard.data.into_tensor()?;
         x.set_requires_grad(shard.input_grad)?;
         let mut parents = vec![x.clone()];
-        parents.extend(model.trainable_parameters()?);
-        let y = crate::amp::autocast(state.autocast, || {
-            crate::tensor::set_grad_enabled(shard.track, || model.forward(&x))
-        })?;
-        if !y.dtype().is_floating() {
-            return Err(failure("DataParallel expects a floating output"));
-        }
+        parents.extend(trainable);
+        let primary = (shard.rank == 0).then(|| {
+            model
+                .named_parameters()
+                .into_iter()
+                .chain(model.named_buffers())
+                .map(|(name, t)| {
+                    let version = t.version();
+                    (name, t, version)
+                })
+                .collect::<Vec<_>>()
+        });
+        let y = execution.forward(&model, &x, shard.track)?;
         let result = Output {
-            shape: y.shape(),
-            dtype: y.dtype(),
-            data: y.data(),
+            data: OwnedTensor::from_tensor(&y)?,
             track: y.requires_grad(),
-            buffers: if shard.rank == 0 && !model.named_buffers().is_empty() {
-                Some(archive(model.named_buffers())?)
-            } else {
-                None
-            },
+            updates: snapshot(
+                primary
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, t, v)| t.version() != *v)
+                    .map(|(name, t, _)| (name, t))
+                    .collect(),
+            )?,
             rng: if shard.rank == 0 {
                 model.rng_states()
             } else {
@@ -133,6 +217,7 @@ fn worker<M: Module>(
             return;
         }
     };
+    drop(state);
     let track = result.track;
     if ready.send(Ok(result)).is_err() || !track {
         return;
@@ -154,8 +239,8 @@ fn worker<M: Module>(
 /// zero, outputs are concatenated on axis zero, and scalar outputs are stacked.
 /// The factory builds the same initialized architecture and parameter ties as the
 /// primary model. Registered parameters, buffers, training modes and RNG state
-/// are copied to replicas. The first active replica supplies updated buffers and
-/// RNG state. Pass floating batched input and return one floating tensor.
+/// are copied to replicas. The first active replica supplies in-place parameter and buffer updates and
+/// RNG state. Pass one batched tensor and return a tensor.
 /// Backward sums replica parameter gradients and concatenates input gradients.
 /// Each retained first-order graph keeps its participating worker threads alive.
 ///
@@ -178,6 +263,47 @@ where
     data_parallel_shared(module, input, workers, Arc::new(factory))
 }
 
+// Axis zero is split on every call. A time axis there cuts recurrent history,
+// and fresh replicas cannot carry live single-step state between calls.
+fn replica_layouts(module: &dyn Module, split: bool) -> Result<Vec<StepMode>> {
+    fn collect(module: &dyn Module, layouts: &mut Vec<StepMode>, mut split: bool) -> Result<()> {
+        if module.training_process_group().is_some() {
+            return Err(failure(
+                "wrap DataParallel in DistributedDataParallel to synchronize training across ranks",
+            ));
+        }
+        if split && let Some(mode) = module.step_mode() {
+            if matches!(mode, StepMode::TimeMajor | StepMode::Single) {
+                return Err(failure(
+                    "multi-worker DataParallel requires batch-first or time-last sequences",
+                ));
+            }
+            layouts.push(mode);
+            split = false;
+        }
+        for (_, child) in module.named_children() {
+            collect(child, layouts, split)?;
+        }
+        Ok(())
+    }
+    let mut layouts = Vec::new();
+    collect(module, &mut layouts, split)?;
+    Ok(layouts)
+}
+
+fn apply_layouts(model: &mut dyn Module, layouts: &mut impl Iterator<Item = StepMode>) {
+    if let Some(current) = model.step_mode() {
+        if let Some(mode) = layouts.next()
+            && mode != current
+            && model.supports_step_mode(mode)
+        {
+            model.set_step_mode(mode);
+        }
+    } else {
+        model.visit_step_children(&mut |child| apply_layouts(child, layouts));
+    }
+}
+
 fn data_parallel_shared<M, F>(
     module: &M,
     input: &Tensor,
@@ -188,11 +314,12 @@ where
     M: Module,
     F: Fn() -> Result<M> + Send + Sync + 'static,
 {
+    let layouts = replica_layouts(module, workers > 1)?;
     module.validate_initialized()?;
     let shape = input.shape();
-    if workers == 0 || shape.is_empty() || !input.dtype().is_floating() {
+    if workers == 0 || shape.is_empty() {
         return Err(failure(
-            "DataParallel requires at least one worker and floating batched input",
+            "DataParallel requires at least one worker and a batched input",
         ));
     }
     let batch = shape[0];
@@ -200,32 +327,18 @@ where
         return module.forward(input);
     }
     let n = batch.min(workers);
-    let trainable = module.trainable_parameters()?;
     let named = module.named_parameters();
-    let flags = named
-        .iter()
-        .map(|(name, p)| (name.clone(), p.requires_grad()))
-        .collect();
-    let state = Arc::new(ReplicaState {
-        schema: super::distributed::schema(&named),
-        autocast: crate::amp::autocast_config(),
-        weights: archive(named.into_iter().chain(module.named_buffers()).collect())?,
-        modes: module.named_mode_states(),
-        rng: module.rng_states(),
-        flags,
-    });
+    let trainable = super::distributed::named_trainable(module, &named)?;
+    let state = Arc::new(ReplicaState::capture(module, named, &trainable, layouts)?);
+    let execution = Execution::current();
     let stride = input.numel() / batch;
-    let values = input.data();
+    let thread_budget = (cpu::num_threads() / n).max(1);
     let mut start = 0;
     let mut handles = Vec::new();
     for rank in 0..n {
         let len = batch / n + usize::from(rank < batch % n);
-        let mut dims = shape.clone();
-        dims[0] = len;
         let shard = Shard {
-            shape: dims,
-            dtype: input.dtype(),
-            data: values[start * stride..(start + len) * stride].to_vec(),
+            data: OwnedTensor::from_tensor(&input.detach().narrow(0, start, len)?)?,
             track: crate::tensor::is_grad_enabled(),
             input_grad: input.requires_grad(),
             rank,
@@ -235,7 +348,11 @@ where
         let shared = Arc::clone(&state);
         let (tx, rx) = mpsc::channel();
         let (send, recv) = mpsc::channel();
-        thread::Builder::new().spawn(move || worker(|| replica(), &shared, shard, tx, recv))?;
+        thread::Builder::new().spawn(move || {
+            cpu::with_thread_budget(thread_budget, || {
+                worker(|| replica(), shared, execution, shard, tx, recv)
+            })
+        })?;
         handles.push((rx, send, len * stride));
     }
     let mut outputs = Vec::new();
@@ -247,53 +364,47 @@ where
             input_len,
         ));
     }
-    let first = &outputs[0].0;
-    let dtype = first.dtype;
-    let scalar = first.shape.is_empty();
-    let mut dims = if scalar { vec![0] } else { first.shape.clone() };
-    dims[0] = 0;
-    let mut values = Vec::new();
+    let mut data = Vec::with_capacity(n);
+    let mut workers = Vec::with_capacity(n);
+    let mut primary = None;
     let mut any_grad = false;
-    for (y, _, _) in &outputs {
-        if y.dtype != dtype
-            || y.shape.is_empty() != scalar
-            || (!scalar && y.shape[1..] != dims[1..])
-        {
-            return Err(failure(
-                "replica outputs must have matching dtype, rank and trailing dimensions",
-            ));
+    for (rank, (y, send, input_len)) in outputs.into_iter().enumerate() {
+        if rank == 0 {
+            primary = Some((y.updates, y.rng));
         }
-        dims[0] = dims[0]
-            .checked_add(y.shape.first().copied().unwrap_or(1))
-            .ok_or_else(|| failure("gathered dimension overflow"))?;
-        values.extend_from_slice(&y.data);
         any_grad |= y.track;
+        workers.push((y.data.numel(), input_len, y.track, send));
+        data.push(y.data);
     }
-    module.validate_rng_states(&first.rng)?;
-    if let Some(bytes) = &first.buffers {
-        let buffers = safetensors::decode(bytes)?
-            .tensors
+    let gathered = OwnedTensor::gather_batch(data)?;
+    let (updates, rng) = primary.expect("non-empty replica set");
+    module.validate_rng_states(&rng)?;
+    if !updates.is_empty() {
+        let saved = updates
             .into_iter()
+            .map(|(n, t)| Ok((n, t.into_tensor()?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let targets = module
+            .named_parameters()
+            .into_iter()
+            .chain(module.named_buffers())
+            .filter(|(n, _)| saved.contains_key(n))
             .collect::<Vec<_>>();
-        crate::checkpoint::restore_named_tensors(&module.named_buffers(), &buffers)?;
+        let mut candidate = module.state_dict();
+        candidate.extend(saved.iter().map(|(n, t)| (n.clone(), t.clone())));
+        module.validate_state_dict(&candidate)?;
+        crate::checkpoint::restore_named_tensors(&targets, &saved.into_iter().collect::<Vec<_>>())?;
     }
-    if !first.rng.is_empty() {
-        module.load_rng_states(&first.rng)?;
+    if !rng.is_empty() {
+        module.load_rng_states(&rng)?;
     }
     if !any_grad {
-        return Tensor::new_with_dtype(values, dims, dtype);
+        return Ok(gathered);
     }
-    let workers = outputs
-        .into_iter()
-        .map(|(y, send, input_len)| (y.data.len(), input_len, y.track, send))
-        .collect::<Vec<_>>();
     let mut parents = vec![input.clone()];
-    parents.extend(trainable);
+    parents.extend(trainable.into_iter().map(|(_, p)| p));
     let parent_count = parents.len();
-    Tensor::operation_with_optional_vjp(
-        values,
-        dims,
-        dtype,
+    Ok(gathered.with_optional_vjp(
         parents,
         move |g| {
             let mut sent = Vec::new();
@@ -352,14 +463,17 @@ where
                 "DataParallel supports first-order gradients".into(),
             ))
         },
-    )
+    ))
 }
 
 /// Reusable CPU replica factory. Optimizers bind to `module.parameters()`.
+/// Side-effect-free modules may opt in to keeping workers and replicas across
+/// no-grad evaluation calls. Changes to registered weights invalidate replicas.
 pub struct DataParallel<M, F> {
     pub module: M,
     workers: usize,
     factory: Arc<F>,
+    inference: Mutex<Option<inference::Replicas>>,
 }
 impl<M: fmt::Debug, F> fmt::Debug for DataParallel<M, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -374,19 +488,60 @@ impl<M: Module, F: Fn() -> Result<M> + Send + Sync + 'static> DataParallel<M, F>
         if workers == 0 {
             return Err(failure("DataParallel workers must be positive"));
         }
+        replica_layouts(&module, false)?;
         Ok(Self {
             module,
             workers,
             factory: Arc::new(factory),
+            inference: Mutex::new(None),
         })
     }
 }
 impl<M: Module, F: Fn() -> Result<M> + Send + Sync + 'static> Module for DataParallel<M, F> {
+    fn visit_step_children(&mut self, visit: &mut dyn FnMut(&mut dyn Module)) {
+        visit(&mut self.module);
+    }
+    fn supports_step_mode(&self, mode: StepMode) -> bool {
+        self.workers == 1 || matches!(mode, StepMode::BatchFirst | StepMode::TimeLast)
+    }
+    fn step_mode(&self) -> Option<StepMode> {
+        self.module.step_mode()
+    }
+    fn temporal_memory(&self) -> Option<&dyn super::TemporalMemory> {
+        self.module.temporal_memory()
+    }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if !crate::tensor::is_grad_enabled()
+            && !self.module.is_training()
+            && self.module.reusable_inference_replica()
+            && let Some(&batch) = x.shape().first()
+            && self.workers.min(batch) > 1
+        {
+            let layouts = replica_layouts(&self.module, true)?;
+            self.module.validate_initialized()?;
+            return inference::forward(
+                &mut self.inference.lock().unwrap_or_else(|p| p.into_inner()),
+                &self.module,
+                x,
+                batch.min(self.workers),
+                &self.factory,
+                layouts,
+            );
+        }
+        self.inference
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         data_parallel_shared(&self.module, x, self.workers, Arc::clone(&self.factory))
     }
     fn parameters(&self) -> Vec<Tensor> {
         self.module.parameters()
+    }
+    fn named_children(&self) -> Vec<(String, &dyn Module)> {
+        self.module.named_children()
+    }
+    fn apply_dtype_preference(&self, dtype: crate::DType) -> Result<()> {
+        self.module.apply_dtype_preference(dtype)
     }
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
         self.module.named_parameters()
@@ -395,6 +550,7 @@ impl<M: Module, F: Fn() -> Result<M> + Send + Sync + 'static> Module for DataPar
         self.module.named_buffers()
     }
     fn validate_initialized(&self) -> Result<()> {
+        replica_layouts(&self.module, false)?;
         self.module.validate_initialized()
     }
     fn train(&mut self) {

@@ -9,12 +9,22 @@ use std::{
 type Job = Box<dyn FnOnce() + Send>;
 static WORKERS: Mutex<Vec<mpsc::Sender<Job>>> = Mutex::new(Vec::new());
 
-pub(super) fn inference_count(rows: usize, inputs: usize, outputs: usize) -> usize {
+pub(super) fn forward_count(rows: usize, inputs: usize, outputs: usize, tracked: bool) -> usize {
     // Forward workers share cached weights and return compact F32 rows. The
     // smaller result amortizes dispatch earlier than a full F64 weight VJP.
     let work = rows.saturating_mul(inputs).saturating_mul(outputs);
     if rows >= 32 && inputs >= 64 && outputs >= 32 && (524_288..=2_097_152).contains(&work) {
-        return super::super::num_threads().min(4);
+        let team = super::super::num_threads().min(4);
+        // Tracked projections refill weights after each update. Keep the
+        // lower dispatch threshold within the measured four-worker band.
+        if !tracked
+            || (cfg!(target_feature = "avx")
+                && team == 4
+                && outputs >= 64
+                && (1_048_576..=1_572_864).contains(&work))
+        {
+            return team;
+        }
     }
     count(rows, inputs, outputs)
 }
@@ -63,13 +73,15 @@ pub(super) fn collect<T: Send + 'static>(
             let range = start..(start + block).min(rows);
             workers[i]
                 .send(Box::new(move || {
-                    let _ = tx.send(catch_unwind(AssertUnwindSafe(|| compute(range))));
+                    let _ = tx.send(catch_unwind(AssertUnwindSafe(|| {
+                        super::super::with_thread_budget(1, || compute(range))
+                    })));
                 }))
                 .expect("matrix worker stopped");
             pending.push(rx);
         }
     }
-    let mut output = compute(0..block.min(rows));
+    let mut output = super::super::with_thread_budget(1, || compute(0..block.min(rows)));
     output.reserve_exact(rows * width - output.len());
     for rx in pending {
         match rx.recv().expect("matrix worker stopped") {

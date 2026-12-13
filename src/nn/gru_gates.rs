@@ -42,25 +42,25 @@ fn sigmoid(v: f64) -> f64 {
 }
 
 fn forward(
-    x: &[f64],
+    x: &[impl Copy + Into<f64>],
     h: &[f64],
     p: &[f64],
     d: usize,
     round: impl Fn(f64) -> f64,
     mut save: impl FnMut(SavedGate),
-) -> Vec<f64> {
-    let mut output = Vec::with_capacity(p.len());
+    output: &mut Vec<f64>,
+) {
     for ((x, h), p) in x
         .chunks_exact(3 * d)
         .zip(h.chunks_exact(3 * d))
         .zip(p.chunks_exact(d))
     {
         for i in 0..d {
-            let sr = sigmoid(round(x[i] + h[i]));
-            let sz = sigmoid(round(x[d + i] + h[d + i]));
+            let sr = sigmoid(round(x[i].into() + h[i]));
+            let sz = sigmoid(round(x[d + i].into() + h[d + i]));
             let (reset, update) = (round(sr), round(sz));
             let hidden_next = h[2 * d + i];
-            let tn = round(x[2 * d + i] + round(reset * hidden_next)).tanh();
+            let tn = round(x[2 * d + i].into() + round(reset * hidden_next)).tanh();
             let next = round(tn);
             let keep_next = round(1.0 - update);
             output.push(round(round(keep_next * next) + round(update * p[i])));
@@ -78,7 +78,53 @@ fn forward(
             });
         }
     }
-    output
+}
+
+/// The input projection is [T,B,3H]. Write [B,T,H] directly instead of
+/// allocating a tensor, two views and a stack entry for every time step.
+pub(super) fn scan(
+    projection: &Tensor,
+    initial: &Tensor,
+    reverse: bool,
+    project: impl Fn(&[f64], &mut [f64]),
+) -> Result<(Tensor, Tensor)> {
+    let (batch, d) = (initial.shape_ref()[0], initial.shape_ref()[1]);
+    let time = projection.shape_ref()[0];
+    let mut state = initial.data();
+    let mut hidden = vec![0.; 3 * state.len()];
+    let mut next = Vec::with_capacity(state.len());
+    let mut output = vec![0.; projection.numel() / 3];
+    for i in 0..time {
+        let t = if reverse { time - 1 - i } else { i };
+        project(&state, &mut hidden);
+        let range = t * hidden.len()..(t + 1) * hidden.len();
+        next.clear();
+        if projection.dtype() == DType::F32 {
+            projection.with_f32_data(|x| {
+                forward(
+                    &x[range],
+                    &hidden,
+                    &state,
+                    d,
+                    |v| f64::from(v as f32),
+                    |_| (),
+                    &mut next,
+                )
+            });
+        } else {
+            projection.with_f64_data(|x| {
+                forward(&x[range], &hidden, &state, d, |v| v, |_| (), &mut next)
+            });
+        }
+        std::mem::swap(&mut state, &mut next);
+        for (sample, row) in output.chunks_exact_mut(time * d).zip(state.chunks_exact(d)) {
+            sample[t * d..(t + 1) * d].copy_from_slice(row);
+        }
+    }
+    Ok((
+        Tensor::new_with_dtype(output, [batch, time, d], initial.dtype())?,
+        Tensor::new_with_dtype(state, [batch, d], initial.dtype())?,
+    ))
 }
 
 pub(super) fn update(x: &Tensor, h: &Tensor, p: &Tensor, d: usize) -> Result<Tensor> {
@@ -98,15 +144,24 @@ pub(super) fn update(x: &Tensor, h: &Tensor, p: &Tensor, d: usize) -> Result<Ten
     let needs = [x.requires_grad(), h.requires_grad(), p.requires_grad()];
     let track = is_grad_enabled() && needs.iter().any(|&n| n);
     let mut saved = Vec::with_capacity(if track { p.numel() } else { 0 });
-    let output = x.with_f64_data(|x| {
+    let mut output = Vec::with_capacity(p.numel());
+    x.with_f64_data(|x| {
         h.with_f64_data(|h| {
             p.with_f64_data(|p| match (dtype, track) {
-                (DType::F32, true) => {
-                    forward(x, h, p, d, |v| f64::from(v as f32), |s| saved.push(s))
+                (DType::F32, true) => forward(
+                    x,
+                    h,
+                    p,
+                    d,
+                    |v| f64::from(v as f32),
+                    |s| saved.push(s),
+                    &mut output,
+                ),
+                (DType::F32, false) => {
+                    forward(x, h, p, d, |v| f64::from(v as f32), |_| (), &mut output)
                 }
-                (DType::F32, false) => forward(x, h, p, d, |v| f64::from(v as f32), |_| ()),
-                (_, true) => forward(x, h, p, d, |v| v, |s| saved.push(s)),
-                (_, false) => forward(x, h, p, d, |v| v, |_| ()),
+                (_, true) => forward(x, h, p, d, |v| v, |s| saved.push(s), &mut output),
+                (_, false) => forward(x, h, p, d, |v| v, |_| (), &mut output),
             })
         })
     });

@@ -3,7 +3,7 @@ use crate::{
     Error, Result, Tensor,
     data::TensorDataset,
     loss,
-    nn::Module,
+    nn::{CollectiveRun, Module, agree, agree_with_flag},
     no_grad,
     optim::{Optimizer, OptimizerState},
 };
@@ -296,6 +296,69 @@ fn weighted_mean(mean: f64, value: f64, weight: f64) -> f64 {
     }
 }
 
+fn check_rank_batches(model: &(impl Module + ?Sized), batches: usize) -> Result<()> {
+    if let Some(group) = model.training_process_group() {
+        group.sum(&format!("trainer/batches/{batches}"), &[])?;
+    }
+    Ok(())
+}
+
+fn validate_training_topology(model: &(impl Module + ?Sized)) -> Result<()> {
+    fn contains_distributed(model: &dyn Module) -> bool {
+        model.training_process_group().is_some()
+            || model
+                .named_children()
+                .into_iter()
+                .any(|(_, child)| contains_distributed(child))
+    }
+    if model.training_process_group().is_none()
+        && model
+            .named_children()
+            .into_iter()
+            .any(|(_, child)| contains_distributed(child))
+    {
+        return Err(Error::InvalidArgument(
+            "wrap the entire model in DistributedDataParallel for the built-in trainer".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn loss_weight(model: &(impl Module + ?Sized), samples: usize, microbatches: usize) -> Result<f64> {
+    let Some(group) = model.training_process_group() else {
+        return Ok(1.0);
+    };
+    let total = group.sum(&format!("trainer/window/{microbatches}"), &[samples as f64])?[0];
+    Ok(if samples == 0 {
+        0.0
+    } else {
+        samples as f64 * group.world_size() as f64 / total
+    })
+}
+
+fn global_metrics(model: &(impl Module + ?Sized), metrics: Metrics) -> Result<Metrics> {
+    let Some(group) = model.training_process_group() else {
+        return Ok(metrics);
+    };
+    let samples = group.sum("trainer/metric-count", &[metrics.samples as f64])?[0];
+    if samples == 0.0 {
+        return Ok(metrics);
+    }
+    let weight = metrics.samples as f64 / samples;
+    let sums = group.sum(
+        "trainer/metrics",
+        &[
+            metrics.loss * weight,
+            metrics.accuracy.unwrap_or_default() * weight,
+        ],
+    )?;
+    Ok(Metrics {
+        loss: sums[0],
+        accuracy: metrics.accuracy.map(|_| sums[1]),
+        samples: samples as usize,
+    })
+}
+
 /// Evaluate without graph construction; the model is left in evaluation mode.
 pub fn evaluate<M: Module + ?Sized>(
     model: &mut M,
@@ -303,17 +366,24 @@ pub fn evaluate<M: Module + ?Sized>(
     task: Task,
     batch_size: usize,
 ) -> Result<Metrics> {
+    let batches = agree(
+        model.training_process_group(),
+        "trainer/evaluate-input",
+        dataset.batches(batch_size, false, 0),
+    )?;
+    let run = CollectiveRun::new(model.training_process_group());
     model.eval();
-    no_grad(|| {
+    run.finish(no_grad(|| {
         let mut metrics = empty_metrics(task);
-        for batch in dataset.batches(batch_size, false, 0)? {
+        check_rank_batches(model, batches.len())?;
+        for batch in batches {
             let batch = batch?;
             let prediction = model.forward(&batch.inputs)?;
             let (loss, accuracy) = objective(&prediction, &batch.targets, task)?;
             add_metrics(&mut metrics, loss.item()?, accuracy, batch.indices.len())?;
         }
-        Ok(metrics)
-    })
+        global_metrics(model, metrics)
+    }))
 }
 
 /// Inference disables dropout and uses normalization running statistics.
@@ -334,20 +404,30 @@ pub fn fit<M: Module + ?Sized, O: Optimizer + ?Sized>(
     task: Task,
     config: &TrainConfig,
 ) -> Result<History> {
-    model.validate_initialized()?;
-    config.validate(validation.is_some())?;
-    let model_ids: HashSet<_> = model
-        .parameters()
-        .iter()
-        .filter(|p| p.requires_grad())
-        .map(Tensor::id)
-        .collect();
-    let optimizer_ids: HashSet<_> = optimizer.parameters().iter().map(Tensor::id).collect();
-    if model_ids != optimizer_ids {
-        return Err(Error::InvalidArgument(
-            "optimizer parameters do not match the model's trainable parameters".into(),
-        ));
-    }
+    let preflight = (|| {
+        model.validate_initialized()?;
+        validate_training_topology(model)?;
+        config.validate(validation.is_some())?;
+        let model_ids: HashSet<_> = model
+            .parameters()
+            .iter()
+            .filter(|p| p.requires_grad())
+            .map(Tensor::id)
+            .collect();
+        let optimizer_ids: HashSet<_> = optimizer.parameters().iter().map(Tensor::id).collect();
+        if model_ids != optimizer_ids {
+            return Err(Error::InvalidArgument(
+                "optimizer parameters do not match the model's trainable parameters".into(),
+            ));
+        }
+        Ok(())
+    })();
+    agree(
+        model.training_process_group(),
+        "trainer/fit-input",
+        preflight,
+    )?;
+    let mut run = CollectiveRun::new(model.training_process_group());
     let mut history = History::default();
     let mut best_loss = f64::INFINITY;
     let mut without_improvement = 0;
@@ -356,22 +436,27 @@ pub fn fit<M: Module + ?Sized, O: Optimizer + ?Sized>(
         model.train();
         let learning_rate = optimizer.learning_rate();
         let mut training = empty_metrics(task);
-        for batch in dataset.batches(
+        let batches = dataset.batches(
             config.batch_size,
             config.shuffle,
             config.seed.wrapping_add(epoch.saturating_sub(1) as u64),
-        )? {
+        )?;
+        check_rank_batches(model, batches.len())?;
+        for batch in batches {
             let batch = batch?;
             optimizer.zero_grad();
             let prediction = model.forward(&batch.inputs)?;
             let (loss, accuracy) = objective(&prediction, &batch.targets, task)?;
             add_metrics(&mut training, loss.item()?, accuracy, batch.indices.len())?;
-            loss.backward()?;
+            let weight = loss_weight(model, batch.indices.len(), 1)?;
+            loss.backward_with_grad(&[weight])?;
+            model.synchronize_training_gradients()?;
             if let Some(maximum) = config.gradient_clip {
                 optimizer.clip_grad_norm(maximum)?;
             }
             optimizer.step()?;
         }
+        let training = global_metrics(model, training)?;
         let validation_metrics = validation
             .map(|data| evaluate(model, data, task, config.batch_size))
             .transpose()?;
@@ -430,6 +515,7 @@ pub fn fit<M: Module + ?Sized, O: Optimizer + ?Sized>(
     }
     optimizer.zero_grad();
     model.eval();
+    run.complete();
     Ok(history)
 }
 
@@ -514,7 +600,9 @@ pub fn evaluate_with_loss(
     model.eval();
     no_grad(|| {
         let mut metrics = empty_metrics(Task::Regression);
-        for batch in dataset.batches(batch_size, false, 0)? {
+        let batches = dataset.batches(batch_size, false, 0)?;
+        check_rank_batches(model, batches.len())?;
+        for batch in batches {
             let batch = batch?;
             let output = model.forward(&batch.inputs)?;
             let loss = loss_fn(&output, &batch.targets)?;
@@ -525,7 +613,7 @@ pub fn evaluate_with_loss(
             }
             add_metrics(&mut metrics, loss.item()?, None, batch.indices.len())?;
         }
-        Ok(metrics)
+        global_metrics(model, metrics)
     })
 }
 
@@ -619,18 +707,17 @@ fn fit_entry(
         )
     }
 }
-#[allow(clippy::too_many_arguments)]
-fn fit_with_options_inner(
-    model: &mut dyn Module,
+fn prepare_fit_options<'a>(
+    model: &dyn Module,
     optimizer: &mut dyn Optimizer,
-    source: &dyn BatchSource,
+    source: &'a dyn BatchSource,
     validation: Option<&dyn BatchSource>,
-    loss_fn: &mut dyn FnMut(&Tensor, &Tensor) -> Result<Tensor>,
     config: &TrainConfig,
     options: &mut FitOptions<'_>,
     track_source: bool,
-) -> Result<History> {
+) -> Result<(Vec<u8>, Option<BatchStream<'a>>)> {
     model.validate_initialized()?;
+    validate_training_topology(model)?;
     config.validate(validation.is_some())?;
     let source_schema = input::combined_schema(source, validation)?;
     if track_source {
@@ -705,8 +792,8 @@ fn fit_with_options_inner(
             || schedule.steps != options.state.global_step
         {
             return Err(Error::InvalidArgument(
-                "optimizer-step scheduler needs matching global_step and cannot require an epoch metric".into(),
-            ));
+            "optimizer-step scheduler needs matching global_step and cannot require an epoch metric".into(),
+        ));
         }
     }
     if options.scheduler_interval == SchedulerInterval::Epoch
@@ -738,8 +825,8 @@ fn fit_with_options_inner(
         && options.best_snapshot.is_none()
     {
         return Err(Error::InvalidArgument(
-            "resumed best-model restoration requires FitOptions.best_snapshot from the training checkpoint".into(),
-        ));
+        "resumed best-model restoration requires FitOptions.best_snapshot from the training checkpoint".into(),
+    ));
     }
     let expected: HashSet<_> = model
         .parameters()
@@ -771,18 +858,18 @@ fn fit_with_options_inner(
             ));
         }
         match (&mut options.scheduler,&metadata.scheduler){
-            (Some(target),Some(historical))=>{
-                let current=target.state_dict();
-                if current.kind!=historical.kind||current.config!=historical.config||current.base_lrs.len()!=historical.base_lrs.len(){return Err(Error::InvalidArgument("historical best snapshot scheduler differs from the resumed scheduler".into()));}
-                target.load_state_dict(historical)?;target.load_state_dict(&current)?;
-            }
-            (None,None)=>{},
-            _=>return Err(Error::InvalidArgument("historical best snapshot scheduler presence differs from the resumed configuration".into())),
+        (Some(target),Some(historical))=>{
+            let current=target.state_dict();
+            if current.kind!=historical.kind||current.config!=historical.config||current.base_lrs.len()!=historical.base_lrs.len(){return Err(Error::InvalidArgument("historical best snapshot scheduler differs from the resumed scheduler".into()));}
+            target.load_state_dict(historical)?;target.load_state_dict(&current)?;
         }
+        (None,None)=>{},
+        _=>return Err(Error::InvalidArgument("historical best snapshot scheduler presence differs from the resumed configuration".into())),
+    }
     }
     // Recreate and validate the first epoch (including its replayed prefix)
     // before applying a scheduler or changing model modes.
-    let mut prepared = options
+    let prepared = options
         .state
         .epoch
         .checked_add(1)
@@ -797,6 +884,36 @@ fn fit_with_options_inner(
             )
         })
         .transpose()?;
+    Ok((source_schema, prepared))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_with_options_inner(
+    model: &mut dyn Module,
+    optimizer: &mut dyn Optimizer,
+    source: &dyn BatchSource,
+    validation: Option<&dyn BatchSource>,
+    loss_fn: &mut dyn FnMut(&Tensor, &Tensor) -> Result<Tensor>,
+    config: &TrainConfig,
+    options: &mut FitOptions<'_>,
+    track_source: bool,
+) -> Result<History> {
+    let preflight = prepare_fit_options(
+        model,
+        optimizer,
+        source,
+        validation,
+        config,
+        options,
+        track_source,
+    );
+    let ((source_schema, mut prepared), callbacks_active) = agree_with_flag(
+        model.training_process_group(),
+        "trainer/fit-options-input",
+        preflight,
+        options.callback.is_some(),
+    )?;
+    let mut run = CollectiveRun::new(model.training_process_group());
     if let Some(scheduler) = &options.scheduler {
         crate::scheduler::apply_state(optimizer, &scheduler.state_dict())?;
     }
@@ -850,25 +967,26 @@ fn fit_with_options_inner(
                 .by_ref()
                 .take(options.gradient_accumulation_steps)
                 .collect::<Result<_>>()?;
-            if window.is_empty() {
-                break;
-            }
             let final_window = window.len() < options.gradient_accumulation_steps;
             if window.iter().any(|b| b.indices.is_empty()) {
                 return Err(Error::InvalidArgument(
                     "batch sources must emit nonempty minibatches".into(),
                 ));
             }
-            let next_step = options
-                .state
-                .global_step
-                .checked_add(1)
-                .ok_or_else(|| Error::InvalidArgument("training step overflow".into()))?;
             let total = window.iter().try_fold(0usize, |n, b| {
                 n.checked_add(b.indices.len()).ok_or_else(|| {
                     Error::InvalidArgument("accumulation sample count overflow".into())
                 })
             })?;
+            let rank_weight = loss_weight(model, total, window.len())?;
+            if window.is_empty() {
+                break;
+            }
+            let next_step = options
+                .state
+                .global_step
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidArgument("training step overflow".into()))?;
             optimizer.zero_grad();
             let mut iteration_scaler = options
                 .amp
@@ -894,10 +1012,11 @@ fn fit_with_options_inner(
                     ));
                 }
                 add_metrics(&mut training, loss.item()?, None, batch.indices.len())?;
-                let loss = if batch.indices.len() == total {
+                let weight = (batch.indices.len() as f64 / total as f64) * rank_weight;
+                let loss = if weight == 1.0 {
                     loss
                 } else {
-                    loss.scale(batch.indices.len() as f64 / total as f64)?
+                    loss.scale(weight)?
                 };
                 let loss = if let Some(scaler) = &iteration_scaler {
                     scaler.scale(&loss)?
@@ -906,6 +1025,7 @@ fn fit_with_options_inner(
                 };
                 crate::amp::disabled(|| loss.backward())?;
             }
+            model.synchronize_training_gradients()?;
             if let Some(scaler) = &mut iteration_scaler {
                 scaler.unscale(optimizer, scaler_key)?;
             }
@@ -979,7 +1099,9 @@ fn fit_with_options_inner(
             } else {
                 TrainingEventKind::OptimizerStepSkipped
             };
-            if notify(options, event, model, optimizer)? == TrainingControl::Stop {
+            if callbacks_active
+                && notify(options, event, model, optimizer, &mut run)? == TrainingControl::Stop
+            {
                 stopped = true;
                 break;
             }
@@ -991,6 +1113,8 @@ fn fit_with_options_inner(
         // rather than fabricate zero loss; optimization history remains intact.
         if training.samples == 0 {
             training = evaluate_source(model, source, batch_config, loss_fn)?;
+        } else {
+            training = global_metrics(model, training)?;
         }
         let validation_metrics = if let Some(data) = validation {
             Some(evaluate_source(
@@ -1074,14 +1198,16 @@ fn fit_with_options_inner(
             training,
             validation: validation_metrics,
         };
-        let control = notify(
-            options,
-            TrainingEventKind::EpochEnd(metrics.clone()),
-            model,
-            optimizer,
-        )?;
+        let stop = callbacks_active
+            && notify(
+                options,
+                TrainingEventKind::EpochEnd(metrics.clone()),
+                model,
+                optimizer,
+                &mut run,
+            )? == TrainingControl::Stop;
         history.epochs.push(metrics);
-        if control == TrainingControl::Stop
+        if stop
             || config
                 .early_stopping_patience
                 .is_some_and(|p| options.state.epochs_without_improvement >= p)
@@ -1124,6 +1250,7 @@ fn fit_with_options_inner(
     history.stopped_early |= stopped;
     optimizer.zero_grad();
     model.eval();
+    run.complete();
     Ok(history)
 }
 fn notify(
@@ -1131,25 +1258,51 @@ fn notify(
     kind: TrainingEventKind,
     model: &dyn Module,
     optimizer: &dyn Optimizer,
+    run: &mut CollectiveRun,
 ) -> Result<TrainingControl> {
-    let event = TrainingEvent {
-        kind,
-        state: options.state.clone(),
-        scheduler: options.scheduler.as_ref().map(|s| s.state_dict()),
-        scheduler_interval: options.scheduler_interval,
-        best_snapshot: options.best_snapshot.clone(),
-        amp: options
-            .amp
-            .as_ref()
-            .map(TrainerAmp::state_dict)
-            .transpose()?,
-        batch_source: options.source_state.clone(),
-    };
-    if let Some(callback) = &mut options.callback {
-        callback.call(&event, model, optimizer)
-    } else {
-        Ok(TrainingControl::Continue)
+    let local = (|| {
+        if let Some(callback) = &mut options.callback {
+            let event = TrainingEvent {
+                kind,
+                state: options.state.clone(),
+                scheduler: options.scheduler.as_ref().map(|s| s.state_dict()),
+                scheduler_interval: options.scheduler_interval,
+                best_snapshot: options.best_snapshot.clone(),
+                amp: options
+                    .amp
+                    .as_ref()
+                    .map(TrainerAmp::state_dict)
+                    .transpose()?,
+                batch_source: options.source_state.clone(),
+            };
+            callback.call(&event, model, optimizer)
+        } else {
+            Ok(TrainingControl::Continue)
+        }
+    })();
+    if let Some(group) = model.training_process_group() {
+        let flags = group.sum(
+            "trainer/callback",
+            &[
+                f64::from(matches!(local, Ok(TrainingControl::Stop))),
+                f64::from(local.is_err()),
+            ],
+        )?;
+        if flags[1] > 0.0 {
+            run.complete();
+            return local.and_then(|_| {
+                Err(Error::InvalidArgument(
+                    "another rank's training callback failed".into(),
+                ))
+            });
+        }
+        return Ok(if flags[0] > 0.0 {
+            TrainingControl::Stop
+        } else {
+            TrainingControl::Continue
+        });
     }
+    local
 }
 
 fn epoch_config(config: &TrainConfig, drop_last: bool, epoch: usize) -> crate::data::BatchConfig {
@@ -1191,13 +1344,20 @@ pub fn evaluate_source(
     config: crate::data::BatchConfig,
     loss_fn: &mut dyn FnMut(&Tensor, &Tensor) -> Result<Tensor>,
 ) -> Result<Metrics> {
-    source.schema()?;
-    let stream = source.epoch(config, None)?;
+    let stream = agree(
+        model.training_process_group(),
+        "trainer/evaluate-source-input",
+        source.schema().and_then(|_| source.epoch(config, None)),
+    )?;
+    let run = CollectiveRun::new(model.training_process_group());
     model.eval();
-    no_grad(|| {
+    run.finish(no_grad(|| {
         let mut metrics = empty_metrics(Task::Regression);
-        for batch in stream.batches {
-            let batch = batch?;
+        let mut batches = stream.batches;
+        loop {
+            let batch = batches.next().transpose()?;
+            check_rank_batches(model, usize::from(batch.is_some()))?;
+            let Some(batch) = batch else { break };
             if batch.indices.is_empty() {
                 return Err(Error::InvalidArgument(
                     "batch sources must emit nonempty minibatches".into(),
@@ -1214,8 +1374,8 @@ pub fn evaluate_source(
         if metrics.samples == 0 {
             return Err(Error::InvalidArgument("empty evaluation source".into()));
         }
-        Ok(metrics)
-    })
+        global_metrics(model, metrics)
+    }))
 }
 
 fn prepare_source_epoch<'a>(

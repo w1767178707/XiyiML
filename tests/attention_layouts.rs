@@ -230,3 +230,59 @@ fn longer_masked_gqa_agrees_across_head_partitions() -> Result<()> {
     assert_eq!(no_grad(run)?.data(), run()?.data());
     Ok(())
 }
+
+#[test]
+fn short_causal_attention_preserves_masked_and_nonfinite_products() -> Result<()> {
+    let (queries, keys) = (5, 7);
+    for dtype in [DType::F32, DType::F64] {
+        let q = values(&[4, queries, 9], 0.12, dtype)?;
+        let k = values(&[2, keys, 9], 0.75, dtype)?;
+        let base = values(&[2, keys, 3], -0.4, dtype)?;
+        for value in [0.25, f64::NAN, f64::INFINITY] {
+            let mut data = base.data();
+            data[(keys - 1) * 3] = value;
+            let v = Tensor::new_with_dtype(data, base.shape(), dtype)?;
+            for bias in [0.375, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+                let mut additive = vec![0.; keys];
+                additive[1] = bias;
+                let mask = Tensor::new_with_dtype(additive.clone(), [keys], dtype)?;
+                for offset in [-2, 0, 3] {
+                    let options = AttentionOptions {
+                        enable_gqa: true,
+                        causal: true,
+                        causal_offset: offset,
+                        ..Default::default()
+                    };
+                    let materialized = (0..queries * keys)
+                        .map(|i| {
+                            let key = i % keys;
+                            if key as isize <= (i / keys) as isize + offset {
+                                additive[key]
+                            } else {
+                                f64::NEG_INFINITY
+                            }
+                        })
+                        .collect();
+                    let reference_mask =
+                        Tensor::new_with_dtype(materialized, [queries, keys], dtype)?;
+                    let run = |m: &Tensor, o| {
+                        no_grad(|| {
+                            scaled_dot_product_attention_with_options(&q, &k, &v, Some(m), o, None)
+                        })
+                    };
+                    let expected = run(
+                        &reference_mask,
+                        AttentionOptions {
+                            enable_gqa: true,
+                            ..Default::default()
+                        },
+                    )?;
+                    for (a, b) in run(&mask, options)?.data().into_iter().zip(expected.data()) {
+                        assert!(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

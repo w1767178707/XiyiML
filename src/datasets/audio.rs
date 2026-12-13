@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 
 mod corpora;
 mod libri;
+mod speech;
 pub use corpora::{
     CmuDictionary, DrRecording, DrVctk, FluentCommand, Musdb, MusdbSplit, QuesstItem, QuesstSet,
     cmudict, dr_vctk, fluent_speech_commands, musdb_hq, quesst14,
 };
 pub use corpora::{DialogKind, Emotion, iemocap};
+pub use speech::SpeechCommands;
 mod vox;
 mod wav;
 pub use libri::{LibriMixDataset, LibriTtsDataset, LibriTtsItem, MixTask, libri_mix, libri_tts};
@@ -178,6 +180,10 @@ pub fn speech_commands(
             paths
         }
     };
+    speech_metadata(paths)
+}
+
+fn speech_metadata(paths: Vec<PathBuf>) -> Result<AudioDataset<SpeechCommand>> {
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
         let label = path

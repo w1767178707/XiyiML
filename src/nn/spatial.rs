@@ -1,6 +1,7 @@
 //! Dimension-independent spatial kernels (one, two, or three spatial axes).
 use super::{Module, checked_elements};
 use crate::{Error, Result, Tensor, random::Rng};
+mod convolution;
 
 #[derive(Clone, Debug)]
 pub struct ConvNdConfig {
@@ -142,7 +143,23 @@ impl ConvNd {
     }
 }
 impl Module for ConvNd {
+    fn forward_with_state(
+        &self,
+        input: &Tensor,
+        state: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        let weight = state.get("weight")?.clone();
+        let bias = self
+            .bias
+            .as_ref()
+            .map(|_| state.get("bias").cloned())
+            .transpose()?;
+        Self::from_tensors(self.config.clone(), weight, bias)?.forward(input)
+    }
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        if input.ndim() == self.config.kernel_size.len() + 1 {
+            return self.forward(&input.unsqueeze(0)?)?.squeeze(Some(0));
+        }
         let mut operands = vec![input, &self.weight];
         operands.extend(self.bias.as_ref());
         if let Some(dtype) = crate::amp::lower_precision(&operands) {
@@ -216,52 +233,123 @@ impl Module for ConvNd {
                 [output_shape[2], output_shape[3]],
             );
         }
+        let weight_shape = self.weight.shape();
+        let channels = if c.transposed {
+            [c.in_channels, c.out_channels / c.groups]
+        } else {
+            [c.out_channels, c.in_channels / c.groups]
+        };
+        if weight_shape.get(..2) != Some(&channels)
+            || weight_shape.get(2..) != Some(&c.kernel_size)
+            || self
+                .bias
+                .as_ref()
+                .is_some_and(|b| b.shape() != [c.out_channels])
+        {
+            return Err(Error::InvalidShape(
+                "convolution parameters disagree with configured dimensions".into(),
+            ));
+        }
         let count = checked_elements(&output_shape)?;
+        let output_spatial = if count == 0 {
+            0
+        } else {
+            output_shape[2..].iter().product::<usize>()
+        };
+        let mut y = vec![0.0; count];
+        if count != 0
+            && let Some(bias) = &self.bias
+        {
+            bias.with_f64_data(|b| {
+                for (plane, values) in y.chunks_exact_mut(output_spatial).enumerate() {
+                    values.fill(b[plane % c.out_channels]);
+                }
+            });
+        }
+        let kernel = (count != 0 && input.numel() != 0)
+            .then(|| convolution::Correlation::new(&s, &output_shape, c));
+        let transposed = c.transposed;
+        let forward = |x: &[f64], w: &[f64], y: &mut [f64]| {
+            if let Some(k) = &kernel {
+                if transposed {
+                    k.apply::<true>(x, w, y);
+                } else {
+                    k.apply::<false>(x, w, y);
+                }
+            }
+        };
+        let needs = [
+            input.requires_grad(),
+            self.weight.requires_grad(),
+            self.bias.as_ref().is_some_and(Tensor::requires_grad),
+        ];
+        if !crate::is_grad_enabled() || !needs.contains(&true) {
+            input.with_f64_data(|x| self.weight.with_f64_data(|w| forward(x, w, &mut y)));
+            return Tensor::new_with_dtype(y, output_shape, input.dtype());
+        }
         let x = input.data();
         let w = self.weight.data();
-        let b = self.bias.as_ref().map(Tensor::data);
-        let output_spatial: usize = output_shape[2..].iter().product();
-        let mut y = vec![0.0; count];
-        if let Some(b) = &b {
-            for (n, value) in y.iter_mut().enumerate() {
-                *value = b[(n / output_spatial) % c.out_channels];
-            }
-        }
-        visit_connections(&s, &output_shape, c, |xi, wi, yi| {
-            y[yi] += x[xi] * w[wi];
-        });
+        forward(&x, &w, &mut y);
         let mut parents = vec![input.clone(), self.weight.clone()];
         if let Some(b) = &self.bias {
             parents.push(b.clone());
         }
         let has_bias = self.bias.is_some();
-        let config = c.clone();
+        let out_channels = c.out_channels;
         let graph_config = c.clone();
         let graph_input = input.clone();
         let graph_weight = self.weight.clone();
-        let os = output_shape.clone();
-        Tensor::operation(y, output_shape, parents, move |g| {
-            let mut gx = vec![0.0; x.len()];
-            let mut gw = vec![0.0; w.len()];
-            visit_connections(&s, &os, &config, |xi, wi, yi| {
-                gx[xi] += g[yi] * w[wi];
-                gw[wi] += g[yi] * x[xi];
-            });
-            let mut result = vec![gx, gw];
-            if has_bias {
-                let mut gb = vec![0.0; config.out_channels];
-                for (i, &v) in g.iter().enumerate() {
-                    gb[(i / output_spatial) % config.out_channels] += v;
+        Tensor::operation_with_optional_vjp(
+            y,
+            output_shape,
+            input.dtype(),
+            parents,
+            move |g| {
+                let mut gx = needs[0].then(|| vec![0.0; x.len()]);
+                let mut gw = needs[1].then(|| vec![0.0; w.len()]);
+                if let Some(k) = &kernel {
+                    if let Some(dx) = &mut gx {
+                        if transposed {
+                            k.apply::<false>(g, &w, dx);
+                        } else {
+                            k.apply::<true>(g, &w, dx);
+                        }
+                    }
+                    if let Some(dw) = &mut gw {
+                        let (samples, anchors) = if transposed {
+                            (g, x.as_slice())
+                        } else {
+                            (x.as_slice(), g)
+                        };
+                        k.weight_gradient(samples, anchors, dw);
+                    }
                 }
-                result.push(gb);
-            }
-            Ok(result)
-        })
-        .map(|out| {
-            out.with_graph_backward(move |g| {
-                convolution_graph_vjp(&graph_input, &graph_weight, g, &graph_config, has_bias)
-            })
-        })
+                let mut result = vec![gx, gw];
+                if has_bias {
+                    result.push(needs[2].then(|| {
+                        let mut gb = vec![0.0; out_channels];
+                        if !g.is_empty() {
+                            for (plane, row) in g.chunks_exact(output_spatial).enumerate() {
+                                let sum = &mut gb[plane % out_channels];
+                                for &v in row {
+                                    *sum += v;
+                                }
+                            }
+                        }
+                        gb
+                    }));
+                }
+                Ok(result)
+            },
+            move |g| {
+                Ok(
+                    convolution_graph_vjp(&graph_input, &graph_weight, g, &graph_config, has_bias)?
+                        .into_iter()
+                        .map(Some)
+                        .collect(),
+                )
+            },
+        )
     }
     fn parameters(&self) -> Vec<Tensor> {
         self.named_parameters()
@@ -278,12 +366,15 @@ impl Module for ConvNd {
     }
 }
 
-fn coordinates(mut index: usize, shape: &[usize]) -> Vec<usize> {
-    let mut out = vec![0; shape.len()];
-    for a in (0..shape.len()).rev() {
-        out[a] = index % shape[a];
-        index /= shape[a];
+fn coordinates_into(mut index: usize, shape: &[usize], out: &mut [usize]) {
+    for (coordinate, &extent) in out.iter_mut().zip(shape).rev() {
+        *coordinate = index % extent;
+        index /= extent;
     }
+}
+fn coordinates(index: usize, shape: &[usize]) -> Vec<usize> {
+    let mut out = vec![0; shape.len()];
+    coordinates_into(index, shape, &mut out);
     out
 }
 fn flattened(coords: &[usize], shape: &[usize]) -> usize {
@@ -298,66 +389,53 @@ fn visit_connections(
     c: &ConvNdConfig,
     mut f: impl FnMut(usize, usize, usize),
 ) {
+    if input[0] == 0 {
+        return;
+    }
     let ni: usize = input[2..].iter().product();
     let no: usize = output[2..].iter().product();
     let nk: usize = c.kernel_size.iter().product();
     let ci = c.in_channels / c.groups;
     let co = c.out_channels / c.groups;
-    let (major, minor, positions) = if c.transposed {
-        (c.in_channels, co, ni)
+    let (major, minor, positions, position_shape, mapped_shape) = if c.transposed {
+        (c.in_channels, co, ni, &input[2..], &output[2..])
     } else {
-        (c.out_channels, ci, no)
+        (c.out_channels, ci, no, &output[2..], &input[2..])
     };
+    let mut point = [0; 3];
+    let mut kernel_point = [0; 3];
     for batch in 0..input[0] {
         for channel in 0..major {
             for position in 0..positions {
-                let point = coordinates(
-                    position,
-                    if c.transposed {
-                        &input[2..]
-                    } else {
-                        &output[2..]
-                    },
-                );
+                coordinates_into(position, position_shape, &mut point);
                 for inner in 0..minor {
-                    for kernel in 0..nk {
-                        let kernel_point = coordinates(kernel, &c.kernel_size);
-                        let mut mapped = vec![0; point.len()];
-                        let mut valid = true;
-                        for a in 0..point.len() {
+                    'kernel: for kernel in 0..nk {
+                        coordinates_into(kernel, &c.kernel_size, &mut kernel_point);
+                        let mut mapped = 0;
+                        for (a, &bound) in mapped_shape.iter().enumerate() {
                             let value = point[a] as i128 * c.stride[a] as i128
                                 + kernel_point[a] as i128 * c.dilation[a] as i128
                                 - c.padding[a] as i128;
-                            let bound = if c.transposed {
-                                output[a + 2]
-                            } else {
-                                input[a + 2]
-                            };
                             if value < 0 || value >= bound as i128 {
-                                valid = false;
-                                break;
+                                continue 'kernel;
                             }
-                            mapped[a] = value as usize;
+                            mapped = mapped * bound + value as usize;
                         }
-                        if valid {
-                            let wi = (channel * minor + inner) * nk + kernel;
-                            if c.transposed {
-                                let oc = (channel / ci) * co + inner;
-                                f(
-                                    (batch * c.in_channels + channel) * ni + position,
-                                    wi,
-                                    (batch * c.out_channels + oc) * no
-                                        + flattened(&mapped, &output[2..]),
-                                );
-                            } else {
-                                let ic = (channel / co) * ci + inner;
-                                f(
-                                    (batch * c.in_channels + ic) * ni
-                                        + flattened(&mapped, &input[2..]),
-                                    wi,
-                                    (batch * c.out_channels + channel) * no + position,
-                                );
-                            }
+                        let wi = (channel * minor + inner) * nk + kernel;
+                        if c.transposed {
+                            let oc = (channel / ci) * co + inner;
+                            f(
+                                (batch * c.in_channels + channel) * ni + position,
+                                wi,
+                                (batch * c.out_channels + oc) * no + mapped,
+                            );
+                        } else {
+                            let ic = (channel / co) * ci + inner;
+                            f(
+                                (batch * c.in_channels + ic) * ni + mapped,
+                                wi,
+                                (batch * c.out_channels + channel) * no + position,
+                            );
                         }
                     }
                 }
@@ -395,7 +473,11 @@ pub(super) fn convolution_graph_vjp(
     let mut result = vec![gx, gw];
     if has_bias {
         let shape = g.shape();
-        let spatial: usize = shape[2..].iter().product();
+        let spatial = if g.numel() == 0 {
+            0
+        } else {
+            shape[2..].iter().product::<usize>()
+        };
         result.push(
             g.reshape(&[shape[0], shape[1], spatial])?
                 .sum_axis(0, false)?
@@ -431,6 +513,13 @@ macro_rules! transpose_conv {
         impl Module for $name {
             fn forward(&self, x: &Tensor) -> Result<Tensor> {
                 self.0.forward(x)
+            }
+            fn forward_with_state(
+                &self,
+                x: &Tensor,
+                state: &crate::func::FunctionalState<'_>,
+            ) -> Result<Tensor> {
+                self.0.forward_with_state(x, state)
             }
             fn parameters(&self) -> Vec<Tensor> {
                 self.0.parameters()
@@ -510,7 +599,13 @@ impl PoolNd {
             ));
         }
         let (output, indices) = self.compute(input)?;
-        let spatial: usize = input.shape()[2..].iter().product();
+        if indices.is_empty() {
+            return Ok((output, indices));
+        }
+        let shape = input.shape();
+        let spatial: usize = shape[shape.len() - self.config.kernel_size.len()..]
+            .iter()
+            .product();
         Ok((
             output,
             indices.into_iter().map(|index| index % spatial).collect(),
@@ -520,6 +615,10 @@ impl PoolNd {
         let s = input.shape();
         let c = &self.config;
         let d = c.kernel_size.len();
+        if s.len() == d + 1 {
+            let (output, selections) = self.compute(&input.unsqueeze(0)?)?;
+            return Ok((output.squeeze(Some(0))?, selections));
+        }
         if s.len() != d + 2 {
             return Err(Error::InvalidShape("pooling spatial rank mismatch".into()));
         }
@@ -543,6 +642,9 @@ impl PoolNd {
             os.push(out as usize);
         }
         let count = checked_elements(&os)?;
+        if count == 0 {
+            return Ok((input.take_map(Vec::new(), os)?, Vec::new()));
+        }
         let ni: usize = s[2..].iter().product();
         let no: usize = os[2..].iter().product();
         let nk: usize = c.kernel_size.iter().product();
@@ -614,6 +716,13 @@ impl PoolNd {
     }
 }
 impl Module for PoolNd {
+    fn forward_with_state(
+        &self,
+        x: &Tensor,
+        _: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.forward(x)
+    }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(self.compute(x)?.0)
     }
@@ -639,6 +748,13 @@ macro_rules! pool_wrapper {
         impl Module for $name {
             fn forward(&self, x: &Tensor) -> Result<Tensor> {
                 self.0.forward(x)
+            }
+            fn forward_with_state(
+                &self,
+                x: &Tensor,
+                s: &crate::func::FunctionalState<'_>,
+            ) -> Result<Tensor> {
+                self.0.forward_with_state(x, s)
             }
             fn parameters(&self) -> Vec<Tensor> {
                 Vec::new()
@@ -672,9 +788,19 @@ impl AdaptivePoolNd {
     }
 }
 impl Module for AdaptivePoolNd {
+    fn forward_with_state(
+        &self,
+        x: &Tensor,
+        _: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.forward(x)
+    }
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let s = input.shape();
         let d = self.output_size.len();
+        if s.len() == d + 1 {
+            return self.forward(&input.unsqueeze(0)?)?.squeeze(Some(0));
+        }
         if s.len() != d + 2 {
             return Err(Error::InvalidShape(
                 "adaptive pool spatial rank mismatch".into(),
@@ -683,8 +809,61 @@ impl Module for AdaptivePoolNd {
         let mut os = s[..2].to_vec();
         os.extend(&self.output_size);
         let count = checked_elements(&os)?;
+        if self.maximum && s[1] == 0 {
+            return Err(Error::InvalidShape(
+                "adaptive max pooling requires channels".into(),
+            ));
+        }
+        if s[2..].contains(&0) {
+            if self.maximum || self.output_size.iter().any(|&n| n != 1) {
+                return Err(Error::InvalidShape(
+                    "adaptive pooling window has empty input".into(),
+                ));
+            }
+            return super::higher::linear_operation(
+                input,
+                vec![f64::NAN; count],
+                os,
+                vec![Vec::new(); count],
+            );
+        }
+        if count == 0 {
+            return input.take_map(Vec::new(), os);
+        }
         let ni: usize = s[2..].iter().product();
         let no: usize = self.output_size.iter().product();
+        if no == 1 && !self.maximum {
+            let values = input
+                .with_contiguous_f32(|x| {
+                    x.chunks_exact(ni)
+                        .map(|row| row.iter().copied().map(f64::from).sum::<f64>() / ni as f64)
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    input.with_f64_data(|x| {
+                        x.chunks_exact(ni)
+                            .map(|row| row.iter().sum::<f64>() / ni as f64)
+                            .collect()
+                    })
+                });
+            let factor = 1. / ni as f64;
+            return Tensor::operation_with_graph(
+                values,
+                os,
+                vec![input.clone()],
+                move |g| {
+                    let mut dx = Vec::with_capacity(g.len() * ni);
+                    for &v in g {
+                        dx.extend(std::iter::repeat_n(0. + v * factor, ni));
+                    }
+                    Ok(vec![dx])
+                },
+                move |g| {
+                    let weight = Tensor::full(&[], factor, g.dtype())?;
+                    Ok(vec![g.mul(&weight)?.expand(&s)?])
+                },
+            );
+        }
         let x = input.data();
         let mut out = vec![0.0; count];
         let mut edges = vec![Vec::new(); count];
@@ -740,6 +919,13 @@ macro_rules! adaptive_wrapper {
         impl Module for $name {
             fn forward(&self, x: &Tensor) -> Result<Tensor> {
                 self.0.forward(x)
+            }
+            fn forward_with_state(
+                &self,
+                x: &Tensor,
+                s: &crate::func::FunctionalState<'_>,
+            ) -> Result<Tensor> {
+                self.0.forward_with_state(x, s)
             }
             fn parameters(&self) -> Vec<Tensor> {
                 Vec::new()

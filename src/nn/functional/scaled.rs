@@ -228,6 +228,39 @@ impl<'a> ScaledOperand<'a> {
         }
         let elements = extent(&[self.rows, self.cols])?;
         let total = extent(&[groups, elements])?;
+        if !self.group_scales
+            && total >= 256
+            && let [scale] = self.scales
+            && scale.recipe == ScalingType::TensorWise
+            && scale.values.len() == 1
+            && let Some(table) = match self.format {
+                LowPrecisionFormat::E4M3Fn => Some(&FP8_E4M3),
+                LowPrecisionFormat::E5M2 => Some(&FP8_E5M2),
+                LowPrecisionFormat::E2M1FnX2 => None,
+            }
+        {
+            let factor = scale.values.at(0);
+            let table = table.map(|value| value * factor);
+            if !self.transposed {
+                return Ok(self
+                    .bytes
+                    .iter()
+                    .map(|&byte| table[usize::from(byte)])
+                    .collect());
+            }
+            let mut values = Vec::with_capacity(total);
+            for matrix in self.bytes.chunks_exact(elements) {
+                for row in 0..self.rows {
+                    values.extend(
+                        matrix[row..]
+                            .iter()
+                            .step_by(self.rows)
+                            .map(|&byte| table[usize::from(byte)]),
+                    );
+                }
+            }
+            return Ok(values);
+        }
         let mut k_groups = Vec::new();
         if self.group_scales {
             for (group, &end) in ends.unwrap_or_default().iter().enumerate() {
@@ -552,16 +585,30 @@ fn accumulate(
     cols: Range<usize>,
     inner: Range<usize>,
 ) {
-    for i in rows {
-        for p in inner.clone() {
-            let x = a[i * k + p];
-            let output = &mut out[i * n + cols.start..i * n + cols.end];
-            let weights = &b[p * n + cols.start..p * n + cols.end];
-            for (y, w) in output.iter_mut().zip(weights) {
-                *y += x * w;
-            }
-        }
+    if rows.is_empty() || cols.is_empty() || inner.is_empty() {
+        return;
     }
+    let work_per_worker = 1_048_576usize.saturating_mul(n).div_ceil(cols.len());
+    crate::cpu::row_groups(
+        &mut out[rows.start * n..rows.end * n],
+        inner.len(),
+        n,
+        1,
+        work_per_worker,
+        |start, values| {
+            for (i, row) in values.chunks_exact_mut(n).enumerate() {
+                let base = (rows.start + start + i) * k;
+                let output = &mut row[cols.clone()];
+                for p in inner.clone() {
+                    let x = a[base + p];
+                    let weights = &b[p * n + cols.start..p * n + cols.end];
+                    for (y, w) in output.iter_mut().zip(weights) {
+                        *y += x * w;
+                    }
+                }
+            }
+        },
+    );
 }
 
 /// FP32 CPU accumulation with one output cast and optional differentiable `[N]` bias.

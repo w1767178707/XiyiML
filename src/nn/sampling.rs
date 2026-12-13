@@ -509,6 +509,9 @@ impl Module for LpPoolNd {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let d = self.config.kernel_size.len();
         let s = input.shape();
+        if s.len() == d + 1 {
+            return self.forward(&input.unsqueeze(0)?)?.squeeze(Some(0));
+        }
         if s.len() != d + 2 || !input.dtype().is_floating() {
             return Err(Error::InvalidShape(
                 "LpPool spatial rank/dtype mismatch".into(),

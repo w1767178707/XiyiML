@@ -424,20 +424,27 @@ impl Module for QuantizedLinear {
             );
             return Tensor::new_with_dtype(output, shape, input.dtype());
         }
-        for (row, dst) in x
-            .chunks_exact(in_features)
-            .zip(output.chunks_exact_mut(out_features))
-        {
-            for (out, weights) in prepared
-                .centered_weights
-                .chunks_exact(in_features)
-                .enumerate()
-            {
-                let acc = centered_dot(row, weights)?;
-                dst[out] =
-                    acc as f64 * params.scales[0] * prepared.scales[out] + prepared.bias[out];
-            }
-        }
+        let weights = &prepared.centered_weights;
+        let scales = &prepared.scales;
+        let bias = &prepared.bias;
+        crate::cpu::try_row_groups(
+            &mut output,
+            in_features,
+            out_features,
+            524_288,
+            |start, chunk| {
+                for (row, dst) in x[start * in_features..]
+                    .chunks_exact(in_features)
+                    .zip(chunk.chunks_exact_mut(out_features))
+                {
+                    for (out, filter) in weights.chunks_exact(in_features).enumerate() {
+                        let acc = centered_dot(row, filter)?;
+                        dst[out] = acc as f64 * params.scales[0] * scales[out] + bias[out];
+                    }
+                }
+                Ok(())
+            },
+        )?;
         Tensor::new_with_dtype(output, shape, input.dtype())
     }
     fn parameters(&self) -> Vec<Tensor> {

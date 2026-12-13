@@ -193,6 +193,9 @@ pub trait BatchSource: Debug {
 #[derive(Debug)]
 struct BorrowedCollate<'a>(&'a dyn Collate);
 impl Collate for BorrowedCollate<'_> {
+    fn is_standard_stack(&self) -> bool {
+        self.0.is_standard_stack()
+    }
     fn collate(&self, samples: &[Sample]) -> Result<(crate::Tensor, crate::Tensor)> {
         self.0.collate(samples)
     }

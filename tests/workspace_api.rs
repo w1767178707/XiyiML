@@ -28,3 +28,20 @@ fn reader_backend_and_facade_share_tensor_and_error_types() -> Result<()> {
     assert_eq!(xiyiml_cpu_ann::dtype::DType::F16.element_size(), 2);
     Ok(())
 }
+
+#[test]
+fn spiking_backend_uses_the_same_graph_as_the_public_facade() -> Result<()> {
+    let cell: xiyiml_cpu_snn::Neuron = xiyiml::snn::Neuron::lif(2., false, Default::default())?;
+    let frames: xiyiml_cpu_ann::Tensor = Tensor::parameter(vec![0.75, 0.75], [2, 1])?;
+    let (output, _) = cell.multi_step_with_state(&frames, None)?;
+    assert_eq!(output.data(), [0., 1.]);
+    output.sum()?.backward()?;
+    assert!(
+        frames
+            .grad()
+            .unwrap()
+            .iter()
+            .all(|g| g.is_finite() && *g != 0.)
+    );
+    Ok(())
+}

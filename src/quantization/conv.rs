@@ -104,8 +104,8 @@ fn output_shape(c: &ConvNdConfig, input: &[usize]) -> Result<Vec<usize>> {
     elements(&output)?;
     Ok(output)
 }
-fn coords(mut n: usize, s: &[usize]) -> Vec<usize> {
-    let mut c = vec![0; s.len()];
+fn coords(mut n: usize, s: &[usize]) -> [usize; 3] {
+    let mut c = [0; 3];
     for a in (0..s.len()).rev() {
         c[a] = n % s[a];
         n /= s[a];
@@ -119,7 +119,7 @@ fn input_position(
     c: &ConvNdConfig,
 ) -> Option<usize> {
     let mut flat = 0usize;
-    for a in 0..point.len() {
+    for a in 0..shape.len() {
         let v = point[a]
             .checked_mul(c.stride[a])?
             .checked_add(kernel[a].checked_mul(c.dilation[a])?)?
@@ -131,6 +131,20 @@ fn input_position(
     }
     Some(flat)
 }
+fn accumulate_three_taps(sum: &mut [i32], x: &[i32], [a, b, c]: [i32; 3]) {
+    let width = sum.len();
+    sum[0] += x[0] * b + x[1] * c;
+    for (((dst, &left), &center), &right) in sum[1..width - 1]
+        .iter_mut()
+        .zip(x)
+        .zip(&x[1..])
+        .zip(&x[2..])
+    {
+        *dst += left * a + center * b + right * c;
+    }
+    sum[width - 1] += x[width - 2] * a + x[width - 1] * b;
+}
+
 fn adapted(c: Conv2d) -> Result<ConvNd> {
     let original = c.config();
     let mut config = ConvNdConfig::new(
@@ -150,7 +164,7 @@ fn adapted(c: Conv2d) -> Result<ConvNd> {
 }
 
 /// Frozen 1D/2D/3D grouped convolution. Weights occupy one packed byte each;
-/// products accumulate as checked I64, then dequantize to F32/F64 outputs.
+/// integer dots use checked I64, or I32 when the full sum is proven to fit, then dequantize to F32/F64.
 /// This reference kernel does not fuse output requantization or an activation.
 #[derive(Debug)]
 pub struct QuantizedConvNd {
@@ -278,12 +292,16 @@ impl QuantizedConvNd {
     fn integer_forward(&self, input: &QuantizedTensor, weight: &QuantizedTensor) -> Result<Tensor> {
         let c = &self.config;
         let out_shape = output_shape(c, input.shape())?;
-        let si = elements(&input.shape()[2..])?;
+        if out_shape[0] == 0 {
+            return Tensor::full(&out_shape, 0., input.source_dtype());
+        }
+        let spatial = &input.shape()[2..];
+        let si = elements(spatial)?;
         let so = elements(&out_shape[2..])?;
         let sk = elements(&c.kernel_size)?;
         let ci = c.in_channels / c.groups;
         let co = c.out_channels / c.groups;
-        let x = input.int_repr();
+        let mut x = input.int_repr();
         let w = weight.int_repr();
         let bias = self
             .packed
@@ -294,43 +312,116 @@ impl QuantizedConvNd {
         let wp = weight.params();
         let xp = input.params();
         let mut out = vec![0.; elements(&out_shape)?];
-        let kernels = (0..sk)
-            .map(|k| coords(k, &c.kernel_size))
-            .collect::<Vec<_>>();
-        for batch in 0..out_shape[0] {
-            for oc in 0..c.out_channels {
-                let group = oc / co;
-                let wc = usize::from(wp.axis.is_some()) * oc;
-                for p in 0..so {
-                    let point = coords(p, &out_shape[2..]);
-                    let mut acc = 0i64;
-                    for ic in 0..ci {
-                        for (k, kernel) in kernels.iter().enumerate() {
-                            if let Some(position) =
-                                input_position(&point, kernel, &input.shape()[2..], c)
-                            {
-                                let a = i64::from(
-                                    x[(batch * c.in_channels + group * ci + ic) * si + position]
-                                        - xp.zero_points[0],
-                                );
-                                let b = i64::from(w[(oc * ci + ic) * sk + k] - wp.zero_points[wc]);
-                                acc = acc.checked_add(a * b).ok_or_else(|| {
-                                    invalid("integer convolution accumulation overflow")
-                                })?;
+        let fan = ci * sk;
+        let dequantize = |acc: i64, oc: usize, wc: usize| -> Result<f64> {
+            let value =
+                acc as f64 * xp.scales[0] * wp.scales[wc] + bias.as_ref().map_or(0., |b| b[oc]);
+            if !value.is_finite()
+                || input.source_dtype() == DType::F32 && !(value as f32).is_finite()
+            {
+                return Err(invalid("quantized convolution output is not representable"));
+            }
+            Ok(value)
+        };
+        // A centered byte has magnitude at most 255. This bounds every partial I32 sum.
+        if c.kernel_size == [3, 3]
+            && c.stride == [1, 1]
+            && c.padding == [1, 1]
+            && c.dilation == [1, 1]
+            && spatial[1] >= 4
+            && si >= 16
+            && fan <= i32::MAX as usize / (255 * 255)
+        {
+            let (height, width) = (spatial[0], spatial[1]);
+            for v in &mut x {
+                *v -= xp.zero_points[0];
+            }
+            crate::cpu::try_row_groups(&mut out, fan, so, 262_144, |first, planes| {
+                let mut sums = vec![0i32; width];
+                for (i, plane) in planes.chunks_exact_mut(so).enumerate() {
+                    let oc = (first + i) % c.out_channels;
+                    let wc = usize::from(wp.axis.is_some()) * oc;
+                    let batch = (first + i) / c.out_channels;
+                    let base = (batch * c.in_channels + oc / co * ci) * si;
+                    let inputs = &x[base..base + ci * si];
+                    let filters = &w[oc * fan..(oc + 1) * fan];
+                    for (row, output) in plane.chunks_exact_mut(width).enumerate() {
+                        sums.fill(0);
+                        for (channel, filter) in
+                            inputs.chunks_exact(si).zip(filters.as_chunks::<9>().0)
+                        {
+                            let first_y = usize::from(row == 0);
+                            let end_y = 3 - usize::from(row + 1 == height);
+                            for ky in first_y..end_y {
+                                let src = (row + ky - 1) * width;
+                                let taps = std::array::from_fn(|j| {
+                                    filter[ky * 3 + j] - wp.zero_points[wc]
+                                });
+                                accumulate_three_taps(&mut sums, &channel[src..src + width], taps);
                             }
                         }
+                        for (dst, &acc) in output.iter_mut().zip(&sums) {
+                            *dst = dequantize(i64::from(acc), oc, wc)?;
+                        }
                     }
-                    let v = acc as f64 * xp.scales[0] * wp.scales[wc]
-                        + bias.as_ref().map_or(0., |b| b[oc]);
-                    if !v.is_finite()
-                        || input.source_dtype() == DType::F32 && !(v as f32).is_finite()
-                    {
-                        return Err(invalid("quantized convolution output is not representable"));
+                }
+                Ok(())
+            })?;
+            return Tensor::new_with_dtype(out, out_shape, input.source_dtype());
+        }
+        // Bound the coordinate table per worker and share each tile across its output planes.
+        const MAX_POSITIONS: usize = 32 * 1024;
+        let tile = (MAX_POSITIONS / sk).clamp(1, so);
+        crate::cpu::try_row_groups(&mut out, fan, so, 262_144, |first, planes| {
+            let mut table = if sk <= MAX_POSITIONS {
+                vec![0; tile * sk]
+            } else {
+                Vec::new()
+            };
+            for begin in (0..so).step_by(tile) {
+                let count = tile.min(so - begin);
+                for (p, taps) in table.chunks_exact_mut(sk).take(count).enumerate() {
+                    let point = coords(begin + p, &out_shape[2..]);
+                    for (k, at) in taps.iter_mut().enumerate() {
+                        *at = input_position(&point, &coords(k, &c.kernel_size), spatial, c)
+                            .unwrap_or(usize::MAX);
                     }
-                    out[(batch * c.out_channels + oc) * so + p] = v;
+                }
+                for (i, plane) in planes.chunks_exact_mut(so).enumerate() {
+                    let oc = (first + i) % c.out_channels;
+                    let batch = (first + i) / c.out_channels;
+                    let wc = usize::from(wp.axis.is_some()) * oc;
+                    let group_start = (batch * c.in_channels + oc / co * ci) * si;
+                    let inputs = &x[group_start..group_start + ci * si];
+                    let weights = &w[oc * fan..(oc + 1) * fan];
+                    let zero_weight = wp.zero_points[wc];
+                    for (p, dst) in plane[begin..begin + count].iter_mut().enumerate() {
+                        let point = coords(begin + p, &out_shape[2..]);
+                        let mut acc = 0i64;
+                        for (channel, taps) in inputs.chunks_exact(si).zip(weights.chunks_exact(sk))
+                        {
+                            for (k, &weight) in taps.iter().enumerate() {
+                                let at = if table.is_empty() {
+                                    input_position(&point, &coords(k, &c.kernel_size), spatial, c)
+                                        .unwrap_or(usize::MAX)
+                                } else {
+                                    table[p * sk + k]
+                                };
+                                if let Some(&value) = channel.get(at) {
+                                    let a = i64::from(value - xp.zero_points[0]);
+                                    let b = i64::from(weight - zero_weight);
+                                    acc = acc.checked_add(a * b).ok_or_else(|| {
+                                        invalid("integer convolution accumulation overflow")
+                                    })?;
+                                }
+                            }
+                        }
+                        *dst = dequantize(acc, oc, wc)?;
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         Tensor::new_with_dtype(out, out_shape, input.source_dtype())
     }
 }

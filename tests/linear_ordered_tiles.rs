@@ -87,3 +87,63 @@ fn relu_weight_gradient_preserves_each_active_row_and_partial_group() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn partial_panels_match_scalar_forward_and_both_adjoints() -> Result<()> {
+    let (batch, inputs, outputs) = (41, 65, 103);
+    for dtype in [DType::F32, DType::F64] {
+        let layer = Linear::new(inputs, outputs, true, &mut Rng::new(83))?;
+        layer.to_dtype(dtype)?;
+        let x = Tensor::new_with_dtype(
+            (0..batch * inputs)
+                .map(|i| ((i * 23 % 151) as f64 - 75.) / 17.)
+                .collect(),
+            [batch, inputs],
+            dtype,
+        )?;
+        x.set_requires_grad(true)?;
+        let weights = layer.weight.data();
+        let input = x.data();
+        let bias = layer.bias.as_ref().unwrap().data();
+        let incoming: Vec<_> = (0..batch * outputs)
+            .map(|i| ((i * 31 % 167) as f64 - 83.) / 51.)
+            .collect();
+        let y = layer.forward(&x)?;
+        y.backward_with_grad(&incoming)?;
+        for (r, row) in y.data().chunks_exact(outputs).enumerate() {
+            for (c, &actual) in row.iter().enumerate() {
+                let dot = (0..inputs).fold(0., |s, k| {
+                    s + input[r * inputs + k] * weights[c * inputs + k]
+                });
+                let expected = match dtype {
+                    DType::F32 => f64::from(dot as f32 + bias[c] as f32),
+                    _ => dot + bias[c],
+                };
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        for (r, row) in x.grad().unwrap().chunks_exact(inputs).enumerate() {
+            for (k, &actual) in row.iter().enumerate() {
+                let expected = (0..outputs).fold(0., |s, c| {
+                    s + incoming[r * outputs + c] * weights[c * inputs + k]
+                });
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        for (c, row) in layer
+            .weight
+            .grad()
+            .unwrap()
+            .chunks_exact(inputs)
+            .enumerate()
+        {
+            for (k, &actual) in row.iter().enumerate() {
+                let expected = (0..batch).fold(0., |s, r| {
+                    s + incoming[r * outputs + c] * input[r * inputs + k]
+                });
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
+    Ok(())
+}

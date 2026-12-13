@@ -11,8 +11,8 @@ pub mod vision;
 /// Columns give the domain, upstream name, availability and Rust reader.
 pub const PYTORCH_CATALOG_TSV: &str = include_str!("../datasets/pytorch-catalog.tsv");
 
-use crate::data::{Dataset, Sample};
-use crate::{DType, Error, Result, Tensor};
+use crate::data::{Dataset, OwnedSample, OwnedTensor, OwnedTensorData, Sample, ThreadDataset};
+use crate::{Error, Result, Tensor, random::Rng};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::Read;
@@ -47,6 +47,19 @@ impl ImageDataset {
         (self.height, self.width)
     }
 
+    fn row(&self, index: usize) -> Result<(impl Iterator<Item = f32> + '_, u8)> {
+        let &label = self
+            .labels
+            .get(index)
+            .ok_or_else(|| Error::InvalidArgument(format!("image index {index} out of range")))?;
+        let width = self.height * self.width;
+        let start = index * width;
+        let pixels = self.pixels[start..start + width]
+            .iter()
+            .map(|&p| f32::from(p) / 255.);
+        Ok((pixels, label))
+    }
+
     /// Gather a batch in caller-specified order as normalized F32 NCHW and class indices.
     pub fn batch(&self, indices: &[usize]) -> Result<(Tensor, Vec<usize>)> {
         let stride = self.height * self.width;
@@ -60,22 +73,12 @@ impl ImageDataset {
             .map_err(|_| Error::InvalidShape("image batch exceeds allocation capacity".into()))?;
         let mut labels = Vec::with_capacity(indices.len());
         for &index in indices {
-            let &label = self.labels.get(index).ok_or_else(|| {
-                Error::InvalidArgument(format!("image index {index} out of range"))
-            })?;
+            let (pixels, label) = self.row(index)?;
             labels.push(usize::from(label));
-            let start = index * stride;
-            values.extend(
-                self.pixels[start..start + stride]
-                    .iter()
-                    .map(|&p| f64::from(p) / 255.0),
-            );
+            values.extend(pixels);
         }
-        let images = Tensor::new_with_dtype(
-            values,
-            [indices.len(), 1, self.height, self.width],
-            DType::F32,
-        )?;
+        let images =
+            Tensor::from_f32_values(values, vec![indices.len(), 1, self.height, self.width])?;
         Ok((images, labels))
     }
 }
@@ -86,10 +89,43 @@ impl Dataset for ImageDataset {
     }
 
     fn get(&self, index: usize) -> Result<Sample> {
-        let (images, labels) = self.batch(&[index])?;
+        let (pixels, label) = self.row(index)?;
         Ok(Sample {
-            input: images.reshape(&[1, self.height, self.width])?,
-            target: Tensor::from_i64(vec![labels[0] as i64], [])?,
+            input: Tensor::from_f32_values(pixels.collect(), vec![1, self.height, self.width])?,
+            target: Tensor::from_i64(vec![i64::from(label)], [])?,
+        })
+    }
+
+    fn stacked_batch(&self, indices: &[usize]) -> Option<Result<(Tensor, Tensor)>> {
+        Some((|| {
+            if indices.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "cannot collate an empty batch".into(),
+                ));
+            }
+            let (inputs, labels) = self.batch(indices)?;
+            let targets = Tensor::from_i64(
+                labels.into_iter().map(|v| v as i64).collect(),
+                [indices.len()],
+            )?;
+            Ok((inputs, targets))
+        })())
+    }
+}
+
+impl ThreadDataset for ImageDataset {
+    fn len(&self) -> usize {
+        self.labels.len()
+    }
+
+    fn get_owned(&self, index: usize, _rng: &mut Rng) -> Result<OwnedSample> {
+        let (pixels, label) = self.row(index)?;
+        Ok(OwnedSample {
+            input: OwnedTensor::new(
+                OwnedTensorData::F32(pixels.collect()),
+                vec![1, self.height, self.width],
+            )?,
+            target: OwnedTensor::new(OwnedTensorData::I64(vec![i64::from(label)]), vec![])?,
         })
     }
 }

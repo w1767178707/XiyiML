@@ -15,7 +15,7 @@ Usage:
   xiyiml datasets [vision|audio|text]  List dataset availability and Rust readers
   xiyiml --license                Print the framework and dataset licenses
   xiyiml new <directory>          Create an offline Rust project in a new directory
-  xiyiml new <directory> --example <semeion|fashion-mnist|ag-news|yesno>
+  xiyiml new <directory> --example <semeion|fashion-mnist|ag-news|yesno|spiking|spiking-events>
   xiyiml init-model <model.rs>    Create a standalone Rust model at a path of your choice
   xiyiml train <model.rs> <weights> [--module]    Compile and run the train action
   xiyiml predict <model.rs> <weights> [--module]  Compile and run the predict action
@@ -109,7 +109,19 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn Error>> {
                     include_bytes!("../../examples/yesno.rs"),
                     "<waves_yesno_dir> <weights>",
                 ),
-                _ => return Err("choose --example semeion, fashion-mnist, ag-news or yesno".into()),
+                Some("spiking") => (
+                    include_bytes!("../../examples/spiking_classifier.rs"),
+                    "<weights>",
+                ),
+                Some("spiking-events") => (
+                    include_bytes!("../../examples/spiking_events.rs"),
+                    "<Train> <weights.safetensors> [epochs]",
+                ),
+                _ => {
+                    return Err(
+                        "choose --example semeion, fashion-mnist, ag-news, yesno, spiking or spiking-events".into(),
+                    );
+                }
             };
             let dir = Path::new(dir);
             project::create(dir, Some(template))

@@ -481,6 +481,10 @@ impl BatchNorm1d {
     pub fn eps(&self) -> f64 {
         self.eps
     }
+    /// Weight of the newest batch, or None for the cumulative average.
+    pub fn running_momentum(&self) -> Option<f64> {
+        self.momentum
+    }
     pub fn num_features(&self) -> usize {
         self.features
     }

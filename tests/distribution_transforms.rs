@@ -216,6 +216,11 @@ fn scalar_vector_and_mvn_mixture_densities_statistics_and_hvps_match_native() ->
     let x = seq(&[5, 1, 4], 0.6)?;
     let scalar = MixtureSameFamily::new(Categorical::from_logits(&w)?, Normal::new(&l, &s)?)?;
     assert_eq!(scalar.batch_shape(), [2, 4]);
+    check(
+        "mixture.cdf",
+        &scalar.cdf(&x)?,
+        &[l.clone(), s.clone(), w.clone(), x.clone()],
+    )?;
     check("mixture.scalar", &scalar.log_prob(&x)?, &[l, s, w, x])?;
     let l = seq(&[2, 3, 2], 0.)?;
     let s = seq(&[3, 2], 1.)?;

@@ -196,6 +196,8 @@ impl Dims {
             .scale
             .unwrap_or_else(|| 1.0 / (self.features as f64).sqrt());
         let per_head = self.queries * self.values;
+        let trims_keys =
+            self.options.causal && (self.options.causal_offset as i128 + 1) < self.keys as i128;
         let run_heads = |first_head: usize, output: &mut [f64]| {
             let mut scores = vec![0.; self.keys];
             let mut probabilities = vec![0.; self.keys];
@@ -209,6 +211,8 @@ impl Dims {
                 let head_offset = mask.map_or(0, |m| m.head_offset(head));
                 let key = &k[first * self.features..(first + self.keys) * self.features];
                 let values = &v[first * self.values..(first + self.keys) * self.values];
+                // Masked probabilities still multiply NaN or infinite values.
+                let skip_suffix = trims_keys && values.iter().all(|x| x.is_finite());
                 for (i, (row, out)) in query
                     .chunks_exact(self.features)
                     .zip(dest.chunks_exact_mut(self.values))
@@ -220,7 +224,6 @@ impl Dims {
                     } else {
                         self.keys
                     };
-                    scores[allowed..].fill(f64::NEG_INFINITY);
                     super::scores::dot_rows(row, key, &mut scores[..allowed]);
                     for score in &mut scores[..allowed] {
                         *score = round(round(*score) * scale);
@@ -228,6 +231,15 @@ impl Dims {
                     if let Some(mask) = mask {
                         mask.add(head_offset, i, &mut scores[..allowed], &round);
                     }
+                    if skip_suffix && allowed < self.keys {
+                        let prefix = &mut probabilities[..allowed];
+                        crate::tensor::softmax_row(&scores[..allowed], prefix, false, true);
+                        if prefix.first().is_none_or(|p| p.is_finite()) {
+                            weighted_sum(out, prefix, values, &round);
+                            continue;
+                        }
+                    }
+                    scores[allowed..].fill(f64::NEG_INFINITY);
                     crate::tensor::softmax_row(&scores, &mut probabilities, false, true);
                     weighted_sum(out, &probabilities, values, &round);
                 }

@@ -85,24 +85,16 @@ fn convolution(
     config.transposed = transposed;
     config.bias = bias.is_some();
     let conv = ConvNd::from_tensors(config, weight.clone(), bias.cloned())?;
-    let unbatched = input.ndim() == dimensions + 1;
-    let input = if unbatched {
-        input.unsqueeze(0)?
-    } else {
-        input.clone()
-    };
-    if input.ndim() != dimensions + 2 || input.shape()[2..].contains(&0) {
+    let shape = input.shape();
+    if !(dimensions + 1..=dimensions + 2).contains(&shape.len())
+        || shape[shape.len() - dimensions..].contains(&0)
+    {
         return Err(Error::InvalidShape(
             "functional convolution requires [N,C,spatial...] or [C,spatial...] with nonempty spatial axes"
                 .into(),
         ));
     }
-    let output = conv.forward(&input)?;
-    if unbatched {
-        output.squeeze(Some(0))
-    } else {
-        Ok(output)
-    }
+    conv.forward(input)
 }
 
 macro_rules! convolutions {

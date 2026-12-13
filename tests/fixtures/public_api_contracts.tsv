@@ -1,0 +1,1667 @@
+rustdoc_path	kind	source	line	target	test
+xiyiml::DType::clone	trait impl	src/dtype.rs	4	unmapped_traits	core_values::facade_traits
+xiyiml::DType::eq	trait impl	src/dtype.rs	4	unmapped_traits	core_values::facade_traits
+xiyiml::DType::fmt	trait impl	src/dtype.rs	4	unmapped_traits	core_values::facade_traits
+xiyiml::Error::fmt	trait impl	src/error.rs	4	unmapped_traits	core_values::facade_traits
+xiyiml::Tensor::clone	trait impl	src/tensor.rs	184	unmapped_traits	core_values::facade_traits
+xiyiml::TensorIndex::clone	trait impl	src/tensor/indexing.rs	7	unmapped_traits	core_values::facade_traits
+xiyiml::TensorIndex::fmt	trait impl	src/tensor/indexing.rs	7	unmapped_traits	core_values::facade_traits
+xiyiml::amp::AutocastConfig::clone	trait impl	src/amp.rs	19	unmapped_traits	core_values::amp_traits
+xiyiml::amp::AutocastConfig::eq	trait impl	src/amp.rs	19	unmapped_traits	core_values::amp_traits
+xiyiml::amp::AutocastConfig::fmt	trait impl	src/amp.rs	19	unmapped_traits	core_values::amp_traits
+xiyiml::amp::GradScaler::fmt	trait impl	src/amp.rs	146	unmapped_traits	core_values::amp_traits
+xiyiml::amp::GradScalerConfig::clone	trait impl	src/amp.rs	110	unmapped_traits	core_values::amp_traits
+xiyiml::amp::GradScalerConfig::eq	trait impl	src/amp.rs	110	unmapped_traits	core_values::amp_traits
+xiyiml::amp::GradScalerConfig::fmt	trait impl	src/amp.rs	110	unmapped_traits	core_values::amp_traits
+xiyiml::amp::GradScalerState::clone	trait impl	src/amp.rs	129	unmapped_traits	core_values::amp_traits
+xiyiml::amp::GradScalerState::eq	trait impl	src/amp.rs	129	unmapped_traits	core_values::amp_traits
+xiyiml::amp::GradScalerState::fmt	trait impl	src/amp.rs	129	unmapped_traits	core_values::amp_traits
+xiyiml::amp::OptimizerKey::clone	trait impl	src/amp.rs	97	unmapped_traits	core_values::amp_traits
+xiyiml::amp::OptimizerKey::cmp	trait impl	src/amp.rs	97	unmapped_traits	core_values::amp_traits
+xiyiml::amp::OptimizerKey::eq	trait impl	src/amp.rs	97	unmapped_traits	core_values::amp_traits
+xiyiml::amp::OptimizerKey::fmt	trait impl	src/amp.rs	97	unmapped_traits	core_values::amp_traits
+xiyiml::amp::OptimizerKey::partial_cmp	trait impl	src/amp.rs	97	unmapped_traits	core_values::amp_traits
+xiyiml::amp::StepOutcome::clone	trait impl	src/amp.rs	135	unmapped_traits	core_values::amp_traits
+xiyiml::amp::StepOutcome::eq	trait impl	src/amp.rs	135	unmapped_traits	core_values::amp_traits
+xiyiml::amp::StepOutcome::fmt	trait impl	src/amp.rs	135	unmapped_traits	core_values::amp_traits
+xiyiml::autograd::CheckpointModule::fmt	trait impl	src/autograd/recompute.rs	442	unmapped_traits	workflows::autograd_values
+xiyiml::autograd::CheckpointOptions::clone	trait impl	src/autograd/recompute.rs	12	unmapped_traits	workflows::autograd_values
+xiyiml::autograd::CheckpointOptions::fmt	trait impl	src/autograd/recompute.rs	12	unmapped_traits	workflows::autograd_values
+xiyiml::autograd::GradcheckOptions::clone	trait impl	src/autograd.rs	8	unmapped_traits	workflows::autograd_values
+xiyiml::autograd::GradcheckOptions::fmt	trait impl	src/autograd.rs	8	unmapped_traits	workflows::autograd_values
+xiyiml::autograd::GradcheckReport::clone	trait impl	src/autograd.rs	31	unmapped_traits	workflows::autograd_values
+xiyiml::autograd::GradcheckReport::fmt	trait impl	src/autograd.rs	31	unmapped_traits	workflows::autograd_values
+xiyiml::autograd::GradientMismatch::clone	trait impl	src/autograd.rs	23	unmapped_traits	workflows::autograd_values
+xiyiml::autograd::GradientMismatch::fmt	trait impl	src/autograd.rs	23	unmapped_traits	workflows::autograd_values
+xiyiml::checkpoint::CheckpointLimits::clone	trait impl	src/checkpoint.rs	36	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::CheckpointLimits::fmt	trait impl	src/checkpoint.rs	36	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::TrainingMetadata::clone	trait impl	src/checkpoint.rs	673	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::TrainingMetadata::default	trait impl	src/checkpoint.rs	673	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::TrainingMetadata::eq	trait impl	src/checkpoint.rs	673	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::TrainingMetadata::fmt	trait impl	src/checkpoint.rs	673	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::WeightFormat::clone	trait impl	src/checkpoint/weights.rs	21	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::WeightFormat::default	trait impl	src/checkpoint/weights.rs	21	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::WeightFormat::eq	trait impl	src/checkpoint/weights.rs	21	unmapped_traits	core_values::checkpoint_traits
+xiyiml::checkpoint::WeightFormat::fmt	trait impl	src/checkpoint/weights.rs	21	unmapped_traits	core_values::checkpoint_traits
+xiyiml::cpu::LinearPrecision::clone	trait impl	src/cpu.rs	29	unmapped_traits	core_values::cpu_traits
+xiyiml::cpu::LinearPrecision::default	trait impl	src/cpu.rs	29	unmapped_traits	core_values::cpu_traits
+xiyiml::cpu::LinearPrecision::eq	trait impl	src/cpu.rs	29	unmapped_traits	core_values::cpu_traits
+xiyiml::cpu::LinearPrecision::fmt	trait impl	src/cpu.rs	29	unmapped_traits	core_values::cpu_traits
+xiyiml::data::Batch::clone	trait impl	src/data.rs	312	unmapped_traits	external_values::data_values
+xiyiml::data::Batch::fmt	trait impl	src/data.rs	312	unmapped_traits	external_values::data_values
+xiyiml::data::BatchConfig::clone	trait impl	src/data.rs	118	unmapped_traits	external_values::data_values
+xiyiml::data::BatchConfig::fmt	trait impl	src/data.rs	118	unmapped_traits	external_values::data_values
+xiyiml::data::BatchSampler::clone	trait impl	src/data/samplers.rs	190	unmapped_traits	external_values::data_values
+xiyiml::data::BatchSampler::fmt	trait impl	src/data/samplers.rs	190	unmapped_traits	external_values::data_values
+xiyiml::data::ChainDataset::fmt	trait impl	src/data/composition.rs	130	unmapped_traits	external_values::data_values
+xiyiml::data::Collate::collate	trait method	src/data.rs	41	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::data::ConcatDataset::fmt	trait impl	src/data/composition.rs	39	unmapped_traits	external_values::data_values
+xiyiml::data::DataLoader::fmt	trait impl	src/data.rs	319	unmapped_traits	external_values::data_values
+xiyiml::data::DataLoaderState::clone	trait impl	src/data.rs	147	unmapped_traits	external_values::data_values
+xiyiml::data::DataLoaderState::eq	trait impl	src/data.rs	147	unmapped_traits	external_values::data_values
+xiyiml::data::DataLoaderState::fmt	trait impl	src/data.rs	147	unmapped_traits	external_values::data_values
+xiyiml::data::Dataset::get	trait method	src/data.rs	25	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::data::Dataset::len	trait method	src/data.rs	24	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::data::DistributedSampler::clone	trait impl	src/data/samplers.rs	117	unmapped_traits	external_values::data_values
+xiyiml::data::DistributedSampler::fmt	trait impl	src/data/samplers.rs	117	unmapped_traits	external_values::data_values
+xiyiml::data::IterableDataset::iter	trait method	src/data.rs	37	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::data::OwnedSample::clone	trait impl	src/data/parallel.rs	152	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedSample::eq	trait impl	src/data/parallel.rs	152	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedSample::fmt	trait impl	src/data/parallel.rs	152	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedTensor::clone	trait impl	src/data/parallel.rs	45	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedTensor::eq	trait impl	src/data/parallel.rs	45	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedTensor::fmt	trait impl	src/data/parallel.rs	45	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedTensorData::clone	trait impl	src/data/parallel.rs	15	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedTensorData::eq	trait impl	src/data/parallel.rs	15	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedTensorData::fmt	trait impl	src/data/parallel.rs	15	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedTensorDataset::clone	trait impl	src/data/parallel.rs	184	unmapped_traits	external_values::data_values
+xiyiml::data::OwnedTensorDataset::fmt	trait impl	src/data/parallel.rs	184	unmapped_traits	external_values::data_values
+xiyiml::data::ParallelDataLoader::fmt	trait impl	src/data/parallel.rs	471	unmapped_traits	external_values::data_values
+xiyiml::data::ParallelDataLoaderState::clone	trait impl	src/data/parallel.rs	277	unmapped_traits	external_values::data_values
+xiyiml::data::ParallelDataLoaderState::eq	trait impl	src/data/parallel.rs	277	unmapped_traits	external_values::data_values
+xiyiml::data::ParallelDataLoaderState::fmt	trait impl	src/data/parallel.rs	277	unmapped_traits	external_values::data_values
+xiyiml::data::ParallelLoaderConfig::clone	trait impl	src/data/parallel.rs	249	unmapped_traits	external_values::data_values
+xiyiml::data::ParallelLoaderConfig::fmt	trait impl	src/data/parallel.rs	249	unmapped_traits	external_values::data_values
+xiyiml::data::RandomSampler::clone	trait impl	src/data.rs	82	unmapped_traits	external_values::data_values
+xiyiml::data::RandomSampler::default	trait impl	src/data.rs	82	unmapped_traits	external_values::data_values
+xiyiml::data::RandomSampler::fmt	trait impl	src/data.rs	82	unmapped_traits	external_values::data_values
+xiyiml::data::Sample::clone	trait impl	src/data.rs	16	unmapped_traits	external_values::data_values
+xiyiml::data::Sample::fmt	trait impl	src/data.rs	16	unmapped_traits	external_values::data_values
+xiyiml::data::Sampler::sample	trait method	src/data.rs	69	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::data::SequentialSampler::clone	trait impl	src/data.rs	72	unmapped_traits	external_values::data_values
+xiyiml::data::SequentialSampler::default	trait impl	src/data.rs	72	unmapped_traits	external_values::data_values
+xiyiml::data::SequentialSampler::fmt	trait impl	src/data.rs	72	unmapped_traits	external_values::data_values
+xiyiml::data::StackCollate::clone	trait impl	src/data.rs	49	unmapped_traits	external_values::data_values
+xiyiml::data::StackCollate::default	trait impl	src/data.rs	49	unmapped_traits	external_values::data_values
+xiyiml::data::StackCollate::fmt	trait impl	src/data.rs	49	unmapped_traits	external_values::data_values
+xiyiml::data::StackDataset::fmt	trait impl	src/data/composition.rs	91	unmapped_traits	external_values::data_values
+xiyiml::data::Subset::fmt	trait impl	src/data/composition.rs	4	unmapped_traits	external_values::data_values
+xiyiml::data::SubsetRandomSampler::clone	trait impl	src/data/samplers.rs	3	unmapped_traits	external_values::data_values
+xiyiml::data::SubsetRandomSampler::fmt	trait impl	src/data/samplers.rs	3	unmapped_traits	external_values::data_values
+xiyiml::data::TensorDataset::clone	trait impl	src/data.rs	205	unmapped_traits	external_values::data_values
+xiyiml::data::TensorDataset::fmt	trait impl	src/data.rs	205	unmapped_traits	external_values::data_values
+xiyiml::data::ThreadDataset::get_owned	trait method	src/data/parallel.rs	178	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::data::ThreadDataset::len	trait method	src/data/parallel.rs	177	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::data::WeightedRandomSampler::clone	trait impl	src/data/samplers.rs	25	unmapped_traits	external_values::data_values
+xiyiml::data::WeightedRandomSampler::fmt	trait impl	src/data/samplers.rs	25	unmapped_traits	external_values::data_values
+xiyiml::datasets::ImageDataset::fmt	trait impl	src/datasets.rs	28	unmapped_traits	external_values::datasets_values
+xiyiml::datasets::Split::clone	trait impl	src/datasets.rs	21	unmapped_traits	external_values::datasets_values
+xiyiml::datasets::Split::eq	trait impl	src/datasets.rs	21	unmapped_traits	external_values::datasets_values
+xiyiml::datasets::Split::fmt	trait impl	src/datasets.rs	21	unmapped_traits	external_values::datasets_values
+xiyiml::datasets::archive::Array::eq	trait impl	src/datasets/archive.rs	28	unmapped_traits	external_values::datasets_archive_values
+xiyiml::datasets::archive::Array::fmt	trait impl	src/datasets/archive.rs	28	unmapped_traits	external_values::datasets_archive_values
+xiyiml::datasets::archive::Value::eq	trait impl	src/datasets/archive.rs	7	unmapped_traits	external_values::datasets_archive_values
+xiyiml::datasets::archive::Value::fmt	trait impl	src/datasets/archive.rs	7	unmapped_traits	external_values::datasets_archive_values
+xiyiml::datasets::audio::ArcticTranscript::eq	trait impl	src/datasets/audio.rs	251	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::ArcticTranscript::fmt	trait impl	src/datasets/audio.rs	251	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::AudioDataset::fmt	trait impl	src/datasets/audio.rs	26	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::CmuDictionary::fmt	trait impl	src/datasets/audio/corpora.rs	311	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::DialogKind::clone	trait impl	src/datasets/audio/corpora.rs	8	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::DialogKind::fmt	trait impl	src/datasets/audio/corpora.rs	8	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::DrRecording::fmt	trait impl	src/datasets/audio/corpora.rs	240	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::DrVctk::fmt	trait impl	src/datasets/audio/corpora.rs	250	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::Emotion::fmt	trait impl	src/datasets/audio/corpora.rs	14	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::FluentCommand::fmt	trait impl	src/datasets/audio/corpora.rs	89	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::LibriMixDataset::fmt	trait impl	src/datasets/audio/libri.rs	111	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::LibriTtsDataset::fmt	trait impl	src/datasets/audio/libri.rs	15	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::LibriTtsItem::fmt	trait impl	src/datasets/audio/libri.rs	8	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::MixTask::clone	trait impl	src/datasets/audio/libri.rs	103	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::MixTask::eq	trait impl	src/datasets/audio/libri.rs	103	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::MixTask::fmt	trait impl	src/datasets/audio/libri.rs	103	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::Musdb::fmt	trait impl	src/datasets/audio/corpora.rs	379	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::MusdbSplit::clone	trait impl	src/datasets/audio/corpora.rs	372	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::MusdbSplit::fmt	trait impl	src/datasets/audio/corpora.rs	372	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::QuesstItem::fmt	trait impl	src/datasets/audio/corpora.rs	173	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::QuesstSet::clone	trait impl	src/datasets/audio/corpora.rs	167	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::QuesstSet::fmt	trait impl	src/datasets/audio/corpora.rs	167	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::SpeechCommand::eq	trait impl	src/datasets/audio.rs	121	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::SpeechCommand::fmt	trait impl	src/datasets/audio.rs	121	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::SpeechSplit::clone	trait impl	src/datasets/audio.rs	113	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::SpeechSplit::eq	trait impl	src/datasets/audio.rs	113	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::SpeechSplit::fmt	trait impl	src/datasets/audio.rs	113	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::TranscriptPair::eq	trait impl	src/datasets/audio.rs	210	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::TranscriptPair::fmt	trait impl	src/datasets/audio.rs	210	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::VoxPair::fmt	trait impl	src/datasets/audio/vox.rs	74	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::VoxRecording::fmt	trait impl	src/datasets/audio/vox.rs	7	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::VoxVerification::fmt	trait impl	src/datasets/audio/vox.rs	82	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::audio::Waveform::fmt	trait impl	src/datasets/audio/wav.rs	6	unmapped_traits	external_values::datasets_audio_values
+xiyiml::datasets::cnndm::Story::eq	trait impl	src/datasets/cnndm.rs	6	unmapped_traits	external_values::datasets_cnndm_values
+xiyiml::datasets::cnndm::Story::fmt	trait impl	src/datasets/cnndm.rs	6	unmapped_traits	external_values::datasets_cnndm_values
+xiyiml::datasets::glue::Record::eq	trait impl	src/datasets/glue.rs	33	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Record::fmt	trait impl	src/datasets/glue.rs	33	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Target::clone	trait impl	src/datasets/glue.rs	27	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Target::eq	trait impl	src/datasets/glue.rs	27	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Target::fmt	trait impl	src/datasets/glue.rs	27	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Targets::clone	trait impl	src/datasets/glue.rs	21	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Targets::eq	trait impl	src/datasets/glue.rs	21	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Targets::fmt	trait impl	src/datasets/glue.rs	21	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Task::clone	trait impl	src/datasets/glue.rs	7	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Task::eq	trait impl	src/datasets/glue.rs	7	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::glue::Task::fmt	trait impl	src/datasets/glue.rs	7	unmapped_traits	external_values::datasets_glue_values
+xiyiml::datasets::squad::Answer::clone	trait impl	src/datasets/squad.rs	12	unmapped_traits	external_values::datasets_squad_values
+xiyiml::datasets::squad::Answer::eq	trait impl	src/datasets/squad.rs	12	unmapped_traits	external_values::datasets_squad_values
+xiyiml::datasets::squad::Answer::fmt	trait impl	src/datasets/squad.rs	12	unmapped_traits	external_values::datasets_squad_values
+xiyiml::datasets::squad::Question::clone	trait impl	src/datasets/squad.rs	32	unmapped_traits	external_values::datasets_squad_values
+xiyiml::datasets::squad::Question::fmt	trait impl	src/datasets/squad.rs	32	unmapped_traits	external_values::datasets_squad_values
+xiyiml::datasets::text::Classification::clone	trait impl	src/datasets/text.rs	122	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::Classification::eq	trait impl	src/datasets/text.rs	122	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::Classification::fmt	trait impl	src/datasets/text.rs	122	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::CorpusSplit::clone	trait impl	src/datasets/text.rs	240	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::CorpusSplit::eq	trait impl	src/datasets/text.rs	240	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::CorpusSplit::fmt	trait impl	src/datasets/text.rs	240	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::LabeledText::eq	trait impl	src/datasets/text.rs	135	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::LabeledText::fmt	trait impl	src/datasets/text.rs	135	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::LanguageModel::clone	trait impl	src/datasets/text.rs	282	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::LanguageModel::eq	trait impl	src/datasets/text.rs	282	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::LanguageModel::fmt	trait impl	src/datasets/text.rs	282	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::Multi30kSource::clone	trait impl	src/datasets/text.rs	407	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::Multi30kSource::eq	trait impl	src/datasets/text.rs	407	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::Multi30kSource::fmt	trait impl	src/datasets/text.rs	407	unmapped_traits	external_values::datasets_text_values
+xiyiml::datasets::text::iwslt::Edition::clone	trait impl	src/datasets/text/iwslt.rs	9	unmapped_traits	external_values::datasets_text_iwslt_values
+xiyiml::datasets::text::iwslt::Edition::eq	trait impl	src/datasets/text/iwslt.rs	9	unmapped_traits	external_values::datasets_text_iwslt_values
+xiyiml::datasets::text::iwslt::Edition::fmt	trait impl	src/datasets/text/iwslt.rs	9	unmapped_traits	external_values::datasets_text_iwslt_values
+xiyiml::datasets::text::iwslt::Set::clone	trait impl	src/datasets/text/iwslt.rs	15	unmapped_traits	external_values::datasets_text_iwslt_values
+xiyiml::datasets::text::iwslt::Set::eq	trait impl	src/datasets/text/iwslt.rs	15	unmapped_traits	external_values::datasets_text_iwslt_values
+xiyiml::datasets::text::iwslt::Set::fmt	trait impl	src/datasets/text/iwslt.rs	15	unmapped_traits	external_values::datasets_text_iwslt_values
+xiyiml::datasets::vision::ChairsSplit::clone	trait impl	src/datasets/vision/flying_chairs.rs	5	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::ChairsSplit::eq	trait impl	src/datasets/vision/flying_chairs.rs	5	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::ChairsSplit::fmt	trait impl	src/datasets/vision/flying_chairs.rs	5	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::Cifar100Target::clone	trait impl	src/datasets/vision.rs	91	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::Cifar100Target::fmt	trait impl	src/datasets/vision.rs	91	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::EmnistSplit::clone	trait impl	src/datasets/vision.rs	307	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::EmnistSplit::fmt	trait impl	src/datasets/vision.rs	307	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::FerRecord::fmt	trait impl	src/datasets/vision/grayscale.rs	42	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::FlowPair::fmt	trait impl	src/datasets/vision/flying_chairs.rs	10	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::FlyingChairs::fmt	trait impl	src/datasets/vision/flying_chairs.rs	16	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::MnistKind::clone	trait impl	src/datasets/vision.rs	317	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::MnistKind::fmt	trait impl	src/datasets/vision.rs	317	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::MovingMnist::fmt	trait impl	src/datasets/vision/moving_mnist.rs	10	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::PhotoTour::fmt	trait impl	src/datasets/vision/photo_tour.rs	20	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::QmnistSplit::clone	trait impl	src/datasets/vision.rs	375	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::QmnistSplit::fmt	trait impl	src/datasets/vision.rs	375	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::QmnistTarget::clone	trait impl	src/datasets/vision.rs	97	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::QmnistTarget::fmt	trait impl	src/datasets/vision.rs	97	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::Stl10Split::clone	trait impl	src/datasets/vision.rs	423	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::Stl10Split::eq	trait impl	src/datasets/vision.rs	423	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::Stl10Split::fmt	trait impl	src/datasets/vision.rs	423	unmapped_traits	external_values::datasets_vision_values
+xiyiml::datasets::vision::VisionDataset::fmt	trait impl	src/datasets/vision.rs	208	unmapped_traits	external_values::datasets_vision_values
+xiyiml::distributions::AffineTransform::clone	trait impl	src/distributions/transforms.rs	35	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::AffineTransform::fmt	trait impl	src/distributions/transforms.rs	35	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Bernoulli::clone	trait impl	src/distributions.rs	374	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Bernoulli::fmt	trait impl	src/distributions.rs	374	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Beta::clone	trait impl	src/distributions/concentration.rs	138	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Beta::fmt	trait impl	src/distributions/concentration.rs	138	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Binomial::clone	trait impl	src/distributions/counts.rs	337	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Binomial::fmt	trait impl	src/distributions/counts.rs	337	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Categorical::clone	trait impl	src/distributions.rs	458	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Categorical::fmt	trait impl	src/distributions.rs	458	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Cauchy::clone	trait impl	src/distributions/real_families.rs	103	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Cauchy::fmt	trait impl	src/distributions/real_families.rs	103	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::ComposeTransform::clone	trait impl	src/distributions/transforms.rs	208	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::ComposeTransform::default	trait impl	src/distributions/transforms.rs	208	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::ComposeTransform::fmt	trait impl	src/distributions/transforms.rs	208	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Dirichlet::clone	trait impl	src/distributions/concentration.rs	237	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Dirichlet::fmt	trait impl	src/distributions/concentration.rs	237	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Distribution::batch_shape	trait method	src/distributions.rs	158	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::distributions::Distribution::entropy	trait method	src/distributions.rs	170	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::distributions::Distribution::log_prob	trait method	src/distributions.rs	171	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::distributions::Distribution::mean	trait method	src/distributions.rs	165	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::distributions::Distribution::variance	trait method	src/distributions.rs	166	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::distributions::ExpTransform::clone	trait impl	src/distributions/transforms.rs	96	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::ExpTransform::default	trait impl	src/distributions/transforms.rs	96	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::ExpTransform::fmt	trait impl	src/distributions/transforms.rs	96	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::ExpandableDistribution::expand_batch	trait method	src/distributions/expand.rs	7	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::distributions::Exponential::clone	trait impl	src/distributions.rs	693	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Exponential::fmt	trait impl	src/distributions.rs	693	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Gamma::clone	trait impl	src/distributions/concentration.rs	49	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Gamma::fmt	trait impl	src/distributions/concentration.rs	49	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Geometric::clone	trait impl	src/distributions/counts.rs	634	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Geometric::fmt	trait impl	src/distributions/counts.rs	634	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Gumbel::clone	trait impl	src/distributions/real_families.rs	396	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Gumbel::fmt	trait impl	src/distributions/real_families.rs	396	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::HalfCauchy::clone	trait impl	src/distributions/real_families.rs	207	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::HalfCauchy::fmt	trait impl	src/distributions/real_families.rs	207	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::HalfNormal::clone	trait impl	src/distributions/real_families.rs	301	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::HalfNormal::fmt	trait impl	src/distributions/real_families.rs	301	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Independent::clone	trait impl	src/distributions.rs	909	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Independent::fmt	trait impl	src/distributions.rs	909	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::KlDivergence::kl_divergence	trait method	src/distributions.rs	197	unmapped_numerics	analytic_kl_trait_extreme_scales
+xiyiml::distributions::Kumaraswamy::clone	trait impl	src/distributions/real_families.rs	632	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Kumaraswamy::fmt	trait impl	src/distributions/real_families.rs	632	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Laplace::clone	trait impl	src/distributions.rs	753	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Laplace::fmt	trait impl	src/distributions.rs	753	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::LogNormal::clone	trait impl	src/distributions.rs	851	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::LogNormal::fmt	trait impl	src/distributions.rs	851	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::LowRankMultivariateNormal::clone	trait impl	src/distributions/multivariate.rs	210	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::LowRankMultivariateNormal::fmt	trait impl	src/distributions/multivariate.rs	210	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::MixtureSameFamily::clone	trait impl	src/distributions/mixture.rs	4	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::MixtureSameFamily::fmt	trait impl	src/distributions/mixture.rs	4	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::MultivariateNormal::clone	trait impl	src/distributions/multivariate.rs	61	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::MultivariateNormal::fmt	trait impl	src/distributions/multivariate.rs	61	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::NegativeBinomial::clone	trait impl	src/distributions/counts.rs	512	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::NegativeBinomial::fmt	trait impl	src/distributions/counts.rs	512	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Normal::clone	trait impl	src/distributions.rs	203	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Normal::fmt	trait impl	src/distributions.rs	203	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::OneHotCategorical::clone	trait impl	src/distributions.rs	615	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::OneHotCategorical::fmt	trait impl	src/distributions.rs	615	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Poisson::clone	trait impl	src/distributions/counts.rs	267	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Poisson::fmt	trait impl	src/distributions/counts.rs	267	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::PowerTransform::clone	trait impl	src/distributions/transforms.rs	171	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::PowerTransform::fmt	trait impl	src/distributions/transforms.rs	171	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::SigmoidTransform::clone	trait impl	src/distributions/transforms.rs	114	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::SigmoidTransform::default	trait impl	src/distributions/transforms.rs	114	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::SigmoidTransform::fmt	trait impl	src/distributions/transforms.rs	114	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::SoftplusTransform::clone	trait impl	src/distributions/transforms.rs	155	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::SoftplusTransform::default	trait impl	src/distributions/transforms.rs	155	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::SoftplusTransform::fmt	trait impl	src/distributions/transforms.rs	155	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::TanhTransform::clone	trait impl	src/distributions/transforms.rs	136	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::TanhTransform::default	trait impl	src/distributions/transforms.rs	136	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::TanhTransform::fmt	trait impl	src/distributions/transforms.rs	136	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Transform::forward	trait method	src/distributions/transforms.rs	22	unmapped_numerics	transform_trait_values_inverse_and_jacobian
+xiyiml::distributions::Transform::inverse	trait method	src/distributions/transforms.rs	23	unmapped_numerics	transform_trait_values_inverse_and_jacobian
+xiyiml::distributions::Transform::log_abs_det_jacobian	trait method	src/distributions/transforms.rs	24	unmapped_numerics	transform_trait_values_inverse_and_jacobian
+xiyiml::distributions::TransformedDistribution::clone	trait impl	src/distributions/transforms.rs	259	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::TransformedDistribution::fmt	trait impl	src/distributions/transforms.rs	259	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Uniform::clone	trait impl	src/distributions.rs	281	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Uniform::fmt	trait impl	src/distributions.rs	281	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Weibull::clone	trait impl	src/distributions/real_families.rs	496	unmapped_traits	external_values::distributions_values
+xiyiml::distributions::Weibull::fmt	trait impl	src/distributions/real_families.rs	496	unmapped_traits	external_values::distributions_values
+xiyiml::dtype::DType::clone	trait impl	src/dtype.rs	4	unmapped_traits	core_values::dtype_traits
+xiyiml::dtype::DType::eq	trait impl	src/dtype.rs	4	unmapped_traits	core_values::dtype_traits
+xiyiml::dtype::DType::fmt	trait impl	src/dtype.rs	4	unmapped_traits	core_values::dtype_traits
+xiyiml::error::Error::fmt	trait impl	src/error.rs	4	unmapped_traits	core_values::error_traits
+xiyiml::fft::ComplexTensor::clone	trait impl	src/fft.rs	12	unmapped_traits	core_values::fft_traits
+xiyiml::fft::ComplexTensor::fmt	trait impl	src/fft.rs	12	unmapped_traits	core_values::fft_traits
+xiyiml::fft::FftNorm::clone	trait impl	src/fft.rs	181	unmapped_traits	core_values::fft_traits
+xiyiml::fft::FftNorm::default	trait impl	src/fft.rs	181	unmapped_traits	core_values::fft_traits
+xiyiml::fft::FftNorm::eq	trait impl	src/fft.rs	181	unmapped_traits	core_values::fft_traits
+xiyiml::fft::FftNorm::fmt	trait impl	src/fft.rs	181	unmapped_traits	core_values::fft_traits
+xiyiml::func::FunctionalCallOutput::fmt	trait impl	src/func/module_state.rs	155	unmapped_traits	external_values::func_values
+xiyiml::func::FunctionalState::fmt	trait impl	src/func/module_state.rs	14	unmapped_traits	external_values::func_values
+xiyiml::func::GradOptions::clone	trait impl	src/func.rs	36	unmapped_traits	external_values::func_values
+xiyiml::func::GradOptions::fmt	trait impl	src/func.rs	36	unmapped_traits	external_values::func_values
+xiyiml::func::Linearization::fmt	trait impl	src/func/linearize.rs	14	unmapped_traits	external_values::func_values
+xiyiml::func::StackedModuleState::fmt	trait impl	src/func/module_state.rs	279	unmapped_traits	external_values::func_values
+xiyiml::func::UnusedInput::clone	trait impl	src/func.rs	28	unmapped_traits	external_values::func_values
+xiyiml::func::UnusedInput::eq	trait impl	src/func.rs	28	unmapped_traits	external_values::func_values
+xiyiml::func::UnusedInput::fmt	trait impl	src/func.rs	28	unmapped_traits	external_values::func_values
+xiyiml::func::Vjp::fmt	trait impl	src/func.rs	189	unmapped_traits	external_values::func_values
+xiyiml::func::VmapRandomness::clone	trait impl	src/func.rs	429	unmapped_traits	external_values::func_values
+xiyiml::func::VmapRandomness::eq	trait impl	src/func.rs	429	unmapped_traits	external_values::func_values
+xiyiml::func::VmapRandomness::fmt	trait impl	src/func.rs	429	unmapped_traits	external_values::func_values
+xiyiml::linalg::GeqrfResult::clone	trait impl	src/linalg/householder.rs	4	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::GeqrfResult::fmt	trait impl	src/linalg/householder.rs	4	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LinalgExResult::clone	trait impl	src/linalg/householder.rs	11	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LinalgExResult::fmt	trait impl	src/linalg/householder.rs	11	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LstsqResult::fmt	trait impl	src/linalg/decomposition.rs	568	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LuDecomposition::clone	trait impl	src/linalg/lu.rs	21	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LuDecomposition::fmt	trait impl	src/linalg/lu.rs	21	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LuFactorization::clone	trait impl	src/linalg/lu.rs	5	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LuFactorization::fmt	trait impl	src/linalg/lu.rs	5	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LuFactorizationEx::clone	trait impl	src/linalg/lu.rs	13	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::LuFactorizationEx::fmt	trait impl	src/linalg/lu.rs	13	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::MatrixNorm::clone	trait impl	src/linalg/decomposition.rs	635	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::MatrixNorm::eq	trait impl	src/linalg/decomposition.rs	635	unmapped_traits	external_values::linalg_values
+xiyiml::linalg::MatrixNorm::fmt	trait impl	src/linalg/decomposition.rs	635	unmapped_traits	external_values::linalg_values
+xiyiml::loss::BinaryCrossEntropyOptions::clone	trait impl	src/loss.rs	59	unmapped_traits	core_values::loss_traits
+xiyiml::loss::BinaryCrossEntropyOptions::default	trait impl	src/loss.rs	59	unmapped_traits	core_values::loss_traits
+xiyiml::loss::BinaryCrossEntropyOptions::fmt	trait impl	src/loss.rs	59	unmapped_traits	core_values::loss_traits
+xiyiml::loss::CrossEntropyOptions::clone	trait impl	src/loss.rs	41	unmapped_traits	core_values::loss_traits
+xiyiml::loss::CrossEntropyOptions::fmt	trait impl	src/loss.rs	41	unmapped_traits	core_values::loss_traits
+xiyiml::loss::CtcOptions::clone	trait impl	src/loss/ctc.rs	4	unmapped_traits	core_values::loss_traits
+xiyiml::loss::CtcOptions::fmt	trait impl	src/loss/ctc.rs	4	unmapped_traits	core_values::loss_traits
+xiyiml::loss::LinearCrossEntropyOptions::clone	trait impl	src/loss/linear.rs	5	unmapped_traits	core_values::loss_traits
+xiyiml::loss::LinearCrossEntropyOptions::fmt	trait impl	src/loss/linear.rs	5	unmapped_traits	core_values::loss_traits
+xiyiml::loss::Reduction::clone	trait impl	src/loss.rs	17	unmapped_traits	core_values::loss_traits
+xiyiml::loss::Reduction::default	trait impl	src/loss.rs	17	unmapped_traits	core_values::loss_traits
+xiyiml::loss::Reduction::eq	trait impl	src/loss.rs	17	unmapped_traits	core_values::loss_traits
+xiyiml::loss::Reduction::fmt	trait impl	src/loss.rs	17	unmapped_traits	core_values::loss_traits
+xiyiml::loss::TripletDistanceOptions::clone	trait impl	src/loss/linear.rs	280	unmapped_traits	core_values::loss_traits
+xiyiml::loss::TripletDistanceOptions::fmt	trait impl	src/loss/linear.rs	280	unmapped_traits	core_values::loss_traits
+xiyiml::loss::TripletMarginOptions::clone	trait impl	src/loss/extra.rs	145	unmapped_traits	core_values::loss_traits
+xiyiml::loss::TripletMarginOptions::fmt	trait impl	src/loss/extra.rs	145	unmapped_traits	core_values::loss_traits
+xiyiml::nn::AdaptiveAvgPool1d::fmt	trait impl	src/nn/spatial.rs	788	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AdaptiveAvgPool1d::forward	trait impl	src/nn/spatial.rs	788	unmapped_nn	spatial::pool1d
+xiyiml::nn::AdaptiveAvgPool1d::new	method	src/nn/spatial.rs	788	unmapped_nn	spatial::pool1d
+xiyiml::nn::AdaptiveAvgPool1d::parameters	trait impl	src/nn/spatial.rs	788	unmapped_nn	spatial::pool1d
+xiyiml::nn::AdaptiveAvgPool2d::fmt	trait impl	src/nn/spatial.rs	789	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AdaptiveAvgPool2d::forward	trait impl	src/nn/spatial.rs	789	unmapped_nn	spatial::pool2d
+xiyiml::nn::AdaptiveAvgPool2d::new	method	src/nn/spatial.rs	789	unmapped_nn	spatial::pool2d
+xiyiml::nn::AdaptiveAvgPool2d::parameters	trait impl	src/nn/spatial.rs	789	unmapped_nn	spatial::pool2d
+xiyiml::nn::AdaptiveAvgPool3d::fmt	trait impl	src/nn/spatial.rs	790	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AdaptiveAvgPool3d::forward	trait impl	src/nn/spatial.rs	790	unmapped_nn	spatial::pool3d
+xiyiml::nn::AdaptiveAvgPool3d::new	method	src/nn/spatial.rs	790	unmapped_nn	spatial::pool3d
+xiyiml::nn::AdaptiveAvgPool3d::parameters	trait impl	src/nn/spatial.rs	790	unmapped_nn	spatial::pool3d
+xiyiml::nn::AdaptiveLogSoftmaxConfig::clone	trait impl	src/nn/adaptive_softmax.rs	6	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::AdaptiveLogSoftmaxConfig::fmt	trait impl	src/nn/adaptive_softmax.rs	6	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::AdaptiveLogSoftmaxOutput::fmt	trait impl	src/nn/adaptive_softmax.rs	17	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::AdaptiveLogSoftmaxWithLoss::fmt	trait impl	src/nn/adaptive_softmax.rs	32	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::AdaptiveMaxPool1d::fmt	trait impl	src/nn/spatial.rs	791	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AdaptiveMaxPool1d::forward	trait impl	src/nn/spatial.rs	791	unmapped_nn	spatial::pool1d
+xiyiml::nn::AdaptiveMaxPool1d::new	method	src/nn/spatial.rs	791	unmapped_nn	spatial::pool1d
+xiyiml::nn::AdaptiveMaxPool1d::parameters	trait impl	src/nn/spatial.rs	791	unmapped_nn	spatial::pool1d
+xiyiml::nn::AdaptiveMaxPool2d::fmt	trait impl	src/nn/spatial.rs	792	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AdaptiveMaxPool2d::forward	trait impl	src/nn/spatial.rs	792	unmapped_nn	spatial::pool2d
+xiyiml::nn::AdaptiveMaxPool2d::new	method	src/nn/spatial.rs	792	unmapped_nn	spatial::pool2d
+xiyiml::nn::AdaptiveMaxPool2d::parameters	trait impl	src/nn/spatial.rs	792	unmapped_nn	spatial::pool2d
+xiyiml::nn::AdaptiveMaxPool3d::fmt	trait impl	src/nn/spatial.rs	793	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AdaptiveMaxPool3d::forward	trait impl	src/nn/spatial.rs	793	unmapped_nn	spatial::pool3d
+xiyiml::nn::AdaptiveMaxPool3d::new	method	src/nn/spatial.rs	793	unmapped_nn	spatial::pool3d
+xiyiml::nn::AdaptiveMaxPool3d::parameters	trait impl	src/nn/spatial.rs	793	unmapped_nn	spatial::pool3d
+xiyiml::nn::AdaptivePoolNd::clone	trait impl	src/nn/spatial.rs	671	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AdaptivePoolNd::fmt	trait impl	src/nn/spatial.rs	671	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AlphaDropout::fmt	trait impl	src/nn/regularization.rs	9	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::AttentionForward::clone	trait impl	src/nn/transformer.rs	232	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionForward::default	trait impl	src/nn/transformer.rs	232	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionForward::fmt	trait impl	src/nn/transformer.rs	232	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionOptions::clone	trait impl	src/nn/attention.rs	37	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionOptions::default	trait impl	src/nn/attention.rs	37	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionOptions::fmt	trait impl	src/nn/attention.rs	37	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionWeights::clone	trait impl	src/nn/transformer.rs	222	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionWeights::default	trait impl	src/nn/transformer.rs	222	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionWeights::eq	trait impl	src/nn/transformer.rs	222	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AttentionWeights::fmt	trait impl	src/nn/transformer.rs	222	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::AvgPool1d::fmt	trait impl	src/nn/spatial.rs	668	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AvgPool1d::forward	trait impl	src/nn/spatial.rs	668	unmapped_nn	spatial::fixed1d
+xiyiml::nn::AvgPool1d::forward_with_indices	method	src/nn/spatial.rs	668	unmapped_nn	spatial::fixed1d
+xiyiml::nn::AvgPool1d::new	method	src/nn/spatial.rs	668	unmapped_nn	spatial::fixed1d
+xiyiml::nn::AvgPool1d::parameters	trait impl	src/nn/spatial.rs	668	unmapped_nn	spatial::fixed1d
+xiyiml::nn::AvgPool2d::clone	trait impl	src/nn/conv.rs	378	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AvgPool2d::fmt	trait impl	src/nn/conv.rs	378	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AvgPool3d::fmt	trait impl	src/nn/spatial.rs	669	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::AvgPool3d::forward	trait impl	src/nn/spatial.rs	669	unmapped_nn	spatial::fixed3d
+xiyiml::nn::AvgPool3d::forward_with_indices	method	src/nn/spatial.rs	669	unmapped_nn	spatial::fixed3d
+xiyiml::nn::AvgPool3d::new	method	src/nn/spatial.rs	669	unmapped_nn	spatial::fixed3d
+xiyiml::nn::AvgPool3d::parameters	trait impl	src/nn/spatial.rs	669	unmapped_nn	spatial::fixed3d
+xiyiml::nn::BatchNorm1d::fmt	trait impl	src/nn/norm.rs	418	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::BatchNorm2d::affine	method	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::deref	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::eval	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::fmt	trait impl	src/nn/norm.rs	716	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::BatchNorm2d::forward	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::forward_with_state	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::is_training	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::momentum	method	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::named_buffers	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::named_parameters	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::new	method	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::parameters	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::track_running_stats	method	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::train	trait impl	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm2d::with_momentum	method	src/nn/norm.rs	716	unmapped_nn	modules::batch2d
+xiyiml::nn::BatchNorm3d::affine	method	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::deref	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::eval	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::fmt	trait impl	src/nn/norm.rs	717	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::BatchNorm3d::forward	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::forward_with_state	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::is_training	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::momentum	method	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::named_buffers	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::named_parameters	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::new	method	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::parameters	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::track_running_stats	method	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::train	trait impl	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BatchNorm3d::with_momentum	method	src/nn/norm.rs	717	unmapped_nn	modules::batch3d
+xiyiml::nn::BceLoss::clone	trait impl	src/nn/criterion.rs	113	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::BceLoss::default	trait impl	src/nn/criterion.rs	113	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::BceLoss::fmt	trait impl	src/nn/criterion.rs	113	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::BceWithLogitsLoss::clone	trait impl	src/nn/criterion.rs	127	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::BceWithLogitsLoss::default	trait impl	src/nn/criterion.rs	127	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::BceWithLogitsLoss::fmt	trait impl	src/nn/criterion.rs	127	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Bilinear::fmt	trait impl	src/nn/research_layers.rs	46	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Celu::clone	trait impl	src/nn/activations.rs	205	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Celu::fmt	trait impl	src/nn/activations.rs	205	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::ChannelDropout::fmt	trait impl	src/nn/extra.rs	323	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::ChannelShuffle::clone	trait impl	src/nn/fractional.rs	382	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::ChannelShuffle::fmt	trait impl	src/nn/fractional.rs	382	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::CircularPad::clone	trait impl	src/nn/padding.rs	35	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::CircularPad::fmt	trait impl	src/nn/padding.rs	35	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::CircularPad::forward	trait impl	src/nn/padding.rs	35	unmapped_nn	modules::padding
+xiyiml::nn::CircularPad::forward_with_state	trait impl	src/nn/padding.rs	35	unmapped_nn	modules::padding
+xiyiml::nn::CircularPad::new	method	src/nn/padding.rs	35	unmapped_nn	modules::padding
+xiyiml::nn::CircularPad::parameters	trait impl	src/nn/padding.rs	35	unmapped_nn	modules::padding
+xiyiml::nn::ConfiguredConv::fmt	trait impl	src/nn/configured_conv.rs	221	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConfiguredConvOptions::clone	trait impl	src/nn/configured_conv.rs	25	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConfiguredConvOptions::eq	trait impl	src/nn/configured_conv.rs	25	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConfiguredConvOptions::fmt	trait impl	src/nn/configured_conv.rs	25	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConstantPad::clone	trait impl	src/nn/padding.rs	37	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConstantPad::fmt	trait impl	src/nn/padding.rs	37	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConstantPad::forward	trait impl	src/nn/padding.rs	37	unmapped_nn	modules::padding
+xiyiml::nn::ConstantPad::forward_with_state	trait impl	src/nn/padding.rs	37	unmapped_nn	modules::padding
+xiyiml::nn::ConstantPad::new	method	src/nn/padding.rs	37	unmapped_nn	modules::padding
+xiyiml::nn::ConstantPad::parameters	trait impl	src/nn/padding.rs	37	unmapped_nn	modules::padding
+xiyiml::nn::Conv2d::fmt	trait impl	src/nn/conv.rs	33	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::Conv2dConfig::clone	trait impl	src/nn/conv.rs	6	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::Conv2dConfig::fmt	trait impl	src/nn/conv.rs	6	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvNd::fmt	trait impl	src/nn/spatial.rs	72	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvNdConfig::clone	trait impl	src/nn/spatial.rs	5	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvNdConfig::fmt	trait impl	src/nn/spatial.rs	5	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvPadding::clone	trait impl	src/nn/configured_conv.rs	8	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvPadding::eq	trait impl	src/nn/configured_conv.rs	8	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvPadding::fmt	trait impl	src/nn/configured_conv.rs	8	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvPaddingMode::clone	trait impl	src/nn/configured_conv.rs	16	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvPaddingMode::default	trait impl	src/nn/configured_conv.rs	16	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvPaddingMode::eq	trait impl	src/nn/configured_conv.rs	16	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvPaddingMode::fmt	trait impl	src/nn/configured_conv.rs	16	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvTranspose1d::deref	trait impl	src/nn/spatial.rs	455	unmapped_nn	spatial::conv1d
+xiyiml::nn::ConvTranspose1d::fmt	trait impl	src/nn/spatial.rs	455	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvTranspose1d::forward	trait impl	src/nn/spatial.rs	455	unmapped_nn	spatial::conv1d
+xiyiml::nn::ConvTranspose1d::named_parameters	trait impl	src/nn/spatial.rs	455	unmapped_nn	spatial::conv1d
+xiyiml::nn::ConvTranspose1d::new	method	src/nn/spatial.rs	455	unmapped_nn	spatial::conv1d
+xiyiml::nn::ConvTranspose1d::parameters	trait impl	src/nn/spatial.rs	455	unmapped_nn	spatial::conv1d
+xiyiml::nn::ConvTranspose2d::deref	trait impl	src/nn/spatial.rs	456	unmapped_nn	spatial::conv2d
+xiyiml::nn::ConvTranspose2d::fmt	trait impl	src/nn/spatial.rs	456	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvTranspose2d::forward	trait impl	src/nn/spatial.rs	456	unmapped_nn	spatial::conv2d
+xiyiml::nn::ConvTranspose2d::named_parameters	trait impl	src/nn/spatial.rs	456	unmapped_nn	spatial::conv2d
+xiyiml::nn::ConvTranspose2d::new	method	src/nn/spatial.rs	456	unmapped_nn	spatial::conv2d
+xiyiml::nn::ConvTranspose2d::parameters	trait impl	src/nn/spatial.rs	456	unmapped_nn	spatial::conv2d
+xiyiml::nn::ConvTranspose3d::deref	trait impl	src/nn/spatial.rs	457	unmapped_nn	spatial::conv3d
+xiyiml::nn::ConvTranspose3d::fmt	trait impl	src/nn/spatial.rs	457	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ConvTranspose3d::forward	trait impl	src/nn/spatial.rs	457	unmapped_nn	spatial::conv3d
+xiyiml::nn::ConvTranspose3d::named_parameters	trait impl	src/nn/spatial.rs	457	unmapped_nn	spatial::conv3d
+xiyiml::nn::ConvTranspose3d::new	method	src/nn/spatial.rs	457	unmapped_nn	spatial::conv3d
+xiyiml::nn::ConvTranspose3d::parameters	trait impl	src/nn/spatial.rs	457	unmapped_nn	spatial::conv3d
+xiyiml::nn::CosineEmbeddingLoss::clone	trait impl	src/nn/criterion/structured.rs	61	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CosineEmbeddingLoss::default	trait impl	src/nn/criterion/structured.rs	61	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CosineEmbeddingLoss::fmt	trait impl	src/nn/criterion/structured.rs	61	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CosineSimilarity::clone	trait impl	src/nn/research_layers.rs	9	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CosineSimilarity::fmt	trait impl	src/nn/research_layers.rs	9	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CpuProcessGroup::clone	trait impl	src/nn/process_group.rs	17	unmapped_traits	nn_values::distributed_traits
+xiyiml::nn::CpuProcessGroup::fmt	trait impl	src/nn/process_group.rs	17	unmapped_traits	nn_values::distributed_traits
+xiyiml::nn::Criterion::forward	trait method	src/nn/criterion.rs	19	unmapped_nn	modules::trait_dispatch
+xiyiml::nn::CrossEntropyLoss::clone	trait impl	src/nn/criterion.rs	142	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CrossEntropyLoss::default	trait impl	src/nn/criterion.rs	142	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CrossEntropyLoss::fmt	trait impl	src/nn/criterion.rs	142	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CtcLoss::clone	trait impl	src/nn/criterion/structured.rs	197	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CtcLoss::default	trait impl	src/nn/criterion/structured.rs	197	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::CtcLoss::fmt	trait impl	src/nn/criterion/structured.rs	197	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::DecoderMasks::clone	trait impl	src/nn/transformer.rs	1036	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::DecoderMasks::default	trait impl	src/nn/transformer.rs	1036	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::DecoderMasks::fmt	trait impl	src/nn/transformer.rs	1036	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::DistributedDataParallel::fmt	trait impl	src/nn/distributed.rs	109	unmapped_traits	nn_values::distributed_traits
+xiyiml::nn::Dropout::fmt	trait impl	src/nn/layers.rs	316	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::Elu::clone	trait impl	src/nn/extra.rs	75	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Elu::fmt	trait impl	src/nn/extra.rs	75	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Embedding::fmt	trait impl	src/nn/layers.rs	380	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::EmbeddingBag::fmt	trait impl	src/nn/embedding_bag.rs	69	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::EmbeddingBagMode::clone	trait impl	src/nn/embedding_bag.rs	6	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::EmbeddingBagMode::default	trait impl	src/nn/embedding_bag.rs	6	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::EmbeddingBagMode::eq	trait impl	src/nn/embedding_bag.rs	6	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::EmbeddingBagMode::fmt	trait impl	src/nn/embedding_bag.rs	6	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::EvalFusionKind::clone	trait impl	src/nn/sequence_fusion.rs	30	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::EvalFusionKind::eq	trait impl	src/nn/sequence_fusion.rs	30	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::EvalFusionKind::fmt	trait impl	src/nn/sequence_fusion.rs	30	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::FeatureAlphaDropout::fmt	trait impl	src/nn/regularization.rs	71	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::Flatten::clone	trait impl	src/nn/layers.rs	269	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Flatten::fmt	trait impl	src/nn/layers.rs	269	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Fold::clone	trait impl	src/nn/image.rs	624	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::Fold::fmt	trait impl	src/nn/image.rs	624	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::FractionalMaxPool2d::eval	trait impl	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::fmt	trait impl	src/nn/fractional.rs	361	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::FractionalMaxPool2d::forward	trait impl	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::forward_with_indices	method	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::forward_with_samples	method	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::is_training	trait impl	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::load_rng_states	trait impl	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::new	method	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::parameters	trait impl	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::rng_states	trait impl	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool2d::train	trait impl	src/nn/fractional.rs	361	unmapped_nn	spatial::fractional2d
+xiyiml::nn::FractionalMaxPool3d::eval	trait impl	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::fmt	trait impl	src/nn/fractional.rs	362	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::FractionalMaxPool3d::forward	trait impl	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::forward_with_indices	method	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::forward_with_samples	method	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::is_training	trait impl	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::load_rng_states	trait impl	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::new	method	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::parameters	trait impl	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::rng_states	trait impl	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalMaxPool3d::train	trait impl	src/nn/fractional.rs	362	unmapped_nn	spatial::fractional3d
+xiyiml::nn::FractionalPoolOutput::clone	trait impl	src/nn/fractional.rs	15	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::FractionalPoolOutput::eq	trait impl	src/nn/fractional.rs	15	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::FractionalPoolOutput::fmt	trait impl	src/nn/fractional.rs	15	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::FusedEvalPair::clone	trait impl	src/nn/sequence_fusion.rs	36	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::FusedEvalPair::eq	trait impl	src/nn/sequence_fusion.rs	36	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::FusedEvalPair::fmt	trait impl	src/nn/sequence_fusion.rs	36	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::GaussianNllLoss::clone	trait impl	src/nn/criterion/structured.rs	10	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::GaussianNllLoss::fmt	trait impl	src/nn/criterion/structured.rs	10	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Gelu::clone	trait impl	src/nn/layers.rs	231	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Gelu::default	trait impl	src/nn/layers.rs	231	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Gelu::fmt	trait impl	src/nn/layers.rs	231	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Gelu::forward	trait impl	src/nn/layers.rs	231	unmapped_nn	modules::activations
+xiyiml::nn::Gelu::forward_with_state	trait impl	src/nn/layers.rs	231	unmapped_nn	modules::activations
+xiyiml::nn::Gelu::parameters	trait impl	src/nn/layers.rs	231	unmapped_nn	modules::activations
+xiyiml::nn::GeluTanh::clone	trait impl	src/nn/layers.rs	236	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::GeluTanh::default	trait impl	src/nn/layers.rs	236	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::GeluTanh::fmt	trait impl	src/nn/layers.rs	236	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::GeluTanh::forward	trait impl	src/nn/layers.rs	236	unmapped_nn	modules::activations
+xiyiml::nn::GeluTanh::forward_with_state	trait impl	src/nn/layers.rs	236	unmapped_nn	modules::activations
+xiyiml::nn::GeluTanh::parameters	trait impl	src/nn/layers.rs	236	unmapped_nn	modules::activations
+xiyiml::nn::Glu::clone	trait impl	src/nn/extra.rs	228	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Glu::fmt	trait impl	src/nn/extra.rs	228	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::GridPaddingMode::clone	trait impl	src/nn/sampling.rs	13	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::GridPaddingMode::eq	trait impl	src/nn/sampling.rs	13	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::GridPaddingMode::fmt	trait impl	src/nn/sampling.rs	13	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::GridSampleMode::clone	trait impl	src/nn/sampling.rs	7	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::GridSampleMode::eq	trait impl	src/nn/sampling.rs	7	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::GridSampleMode::fmt	trait impl	src/nn/sampling.rs	7	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::GroupNorm::fmt	trait impl	src/nn/norm.rs	719	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::Gru::config	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::eval	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::fmt	trait impl	src/nn/sequence.rs	660	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::Gru::forward	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::forward_packed	method	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::forward_with_lengths	method	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::forward_with_state	method	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::is_training	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::load_rng_states	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::named_parameters	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::new	method	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::packed_sequence	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::parameters	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::rng_states	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::sequence	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::Gru::train	trait impl	src/nn/sequence.rs	660	unmapped_nn	modules::gru
+xiyiml::nn::GruCell::fmt	trait impl	src/nn/sequence.rs	12	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::Hardshrink::clone	trait impl	src/nn/activations.rs	278	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardshrink::fmt	trait impl	src/nn/activations.rs	278	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardsigmoid::clone	trait impl	src/nn/extra.rs	182	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardsigmoid::default	trait impl	src/nn/extra.rs	182	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardsigmoid::fmt	trait impl	src/nn/extra.rs	182	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardswish::clone	trait impl	src/nn/extra.rs	196	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardswish::default	trait impl	src/nn/extra.rs	196	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardswish::fmt	trait impl	src/nn/extra.rs	196	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardtanh::clone	trait impl	src/nn/extra.rs	146	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Hardtanh::fmt	trait impl	src/nn/extra.rs	146	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::HingeEmbeddingLoss::clone	trait impl	src/nn/criterion.rs	281	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::HingeEmbeddingLoss::fmt	trait impl	src/nn/criterion.rs	281	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::HuberLoss::clone	trait impl	src/nn/criterion.rs	71	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::HuberLoss::fmt	trait impl	src/nn/criterion.rs	71	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Identity::clone	trait impl	src/nn/extra.rs	34	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Identity::default	trait impl	src/nn/extra.rs	34	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Identity::fmt	trait impl	src/nn/extra.rs	34	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::IncompatibleKeys::clone	trait impl	src/nn/module_tools.rs	6	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::IncompatibleKeys::default	trait impl	src/nn/module_tools.rs	6	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::IncompatibleKeys::eq	trait impl	src/nn/module_tools.rs	6	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::IncompatibleKeys::fmt	trait impl	src/nn/module_tools.rs	6	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::InstanceNorm1d::affine	method	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::deref	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::eval	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::fmt	trait impl	src/nn/norm.rs	1078	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::InstanceNorm1d::forward	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::forward_with_state	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::is_training	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::momentum	method	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::named_buffers	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::named_parameters	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::new	method	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::parameters	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::track_running_stats	method	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm1d::train	trait impl	src/nn/norm.rs	1078	unmapped_nn	modules::instance1d
+xiyiml::nn::InstanceNorm2d::affine	method	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::deref	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::eval	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::fmt	trait impl	src/nn/norm.rs	1079	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::InstanceNorm2d::forward	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::forward_with_state	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::is_training	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::momentum	method	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::named_buffers	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::named_parameters	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::new	method	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::parameters	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::track_running_stats	method	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm2d::train	trait impl	src/nn/norm.rs	1079	unmapped_nn	modules::instance2d
+xiyiml::nn::InstanceNorm3d::affine	method	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::deref	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::eval	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::fmt	trait impl	src/nn/norm.rs	1080	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::InstanceNorm3d::forward	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::forward_with_state	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::is_training	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::momentum	method	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::named_buffers	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::named_parameters	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::new	method	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::parameters	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::track_running_stats	method	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm3d::train	trait impl	src/nn/norm.rs	1080	unmapped_nn	modules::instance3d
+xiyiml::nn::InstanceNorm::fmt	trait impl	src/nn/norm.rs	807	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::InterpolationMode::clone	trait impl	src/nn/image.rs	163	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::InterpolationMode::fmt	trait impl	src/nn/image.rs	163	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::KlDivLoss::clone	trait impl	src/nn/criterion.rs	223	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::KlDivLoss::default	trait impl	src/nn/criterion.rs	223	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::KlDivLoss::fmt	trait impl	src/nn/criterion.rs	223	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::KvCache::clone	trait impl	src/nn/transformer/cache.rs	5	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::KvCache::default	trait impl	src/nn/transformer/cache.rs	5	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::KvCache::fmt	trait impl	src/nn/transformer/cache.rs	5	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::KvCacheState::clone	trait impl	src/nn/transformer/cache.rs	14	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::KvCacheState::fmt	trait impl	src/nn/transformer/cache.rs	14	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::L1Loss::clone	trait impl	src/nn/criterion.rs	59	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::L1Loss::default	trait impl	src/nn/criterion.rs	59	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::L1Loss::fmt	trait impl	src/nn/criterion.rs	59	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::LayerNorm::fmt	trait impl	src/nn/norm.rs	219	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyBatchNorm1d::apply_dtype_preference	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::dtype	method	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::eval	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::fmt	trait impl	src/nn/lazy.rs	534	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyBatchNorm1d::forward	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::is_initialized	method	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::is_training	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::load_rng_states	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::materialize	method	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::named_buffers	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::named_parameters	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::new	method	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::num_features	method	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::parameters	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::rng_states	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::to_dtype	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::train	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::validate_initialized	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::validate_rng_states	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::validate_state_dict	trait impl	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm1d::with_config	method	src/nn/lazy.rs	534	unmapped_nn	lazy::batch1d
+xiyiml::nn::LazyBatchNorm2d::apply_dtype_preference	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::dtype	method	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::eval	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::fmt	trait impl	src/nn/lazy.rs	535	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyBatchNorm2d::forward	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::is_initialized	method	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::is_training	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::load_rng_states	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::materialize	method	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::named_buffers	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::named_parameters	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::new	method	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::num_features	method	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::parameters	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::rng_states	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::to_dtype	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::train	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::validate_initialized	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::validate_rng_states	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::validate_state_dict	trait impl	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm2d::with_config	method	src/nn/lazy.rs	535	unmapped_nn	lazy::batch2d
+xiyiml::nn::LazyBatchNorm3d::apply_dtype_preference	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::dtype	method	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::eval	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::fmt	trait impl	src/nn/lazy.rs	536	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyBatchNorm3d::forward	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::is_initialized	method	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::is_training	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::load_rng_states	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::materialize	method	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::named_buffers	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::named_parameters	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::new	method	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::num_features	method	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::parameters	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::rng_states	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::to_dtype	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::train	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::validate_initialized	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::validate_rng_states	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::validate_state_dict	trait impl	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNorm3d::with_config	method	src/nn/lazy.rs	536	unmapped_nn	lazy::batch3d
+xiyiml::nn::LazyBatchNormConfig::clone	trait impl	src/nn/lazy.rs	76	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyBatchNormConfig::fmt	trait impl	src/nn/lazy.rs	76	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyConv1d::apply_dtype_preference	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::dtype	method	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::eval	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::fmt	trait impl	src/nn/lazy.rs	509	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LazyConv1d::forward	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::in_channels	method	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::is_initialized	method	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::is_training	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::load_rng_states	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::materialize	method	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::named_buffers	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::named_parameters	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::new	method	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::parameters	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::rng_states	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::to_dtype	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::train	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::validate_initialized	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::validate_rng_states	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv1d::validate_state_dict	trait impl	src/nn/lazy.rs	509	unmapped_nn	lazy::conv1d
+xiyiml::nn::LazyConv2d::apply_dtype_preference	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::dtype	method	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::eval	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::fmt	trait impl	src/nn/lazy.rs	510	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LazyConv2d::forward	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::in_channels	method	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::is_initialized	method	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::is_training	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::load_rng_states	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::materialize	method	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::named_buffers	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::named_parameters	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::new	method	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::parameters	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::rng_states	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::to_dtype	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::train	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::validate_initialized	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::validate_rng_states	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv2d::validate_state_dict	trait impl	src/nn/lazy.rs	510	unmapped_nn	lazy::conv2d
+xiyiml::nn::LazyConv3d::apply_dtype_preference	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::dtype	method	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::eval	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::fmt	trait impl	src/nn/lazy.rs	511	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LazyConv3d::forward	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::in_channels	method	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::is_initialized	method	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::is_training	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::load_rng_states	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::materialize	method	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::named_buffers	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::named_parameters	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::new	method	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::parameters	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::rng_states	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::to_dtype	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::train	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::validate_initialized	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::validate_rng_states	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConv3d::validate_state_dict	trait impl	src/nn/lazy.rs	511	unmapped_nn	lazy::conv3d
+xiyiml::nn::LazyConvConfig::clone	trait impl	src/nn/lazy.rs	23	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LazyConvConfig::fmt	trait impl	src/nn/lazy.rs	23	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LazyConvTranspose1d::apply_dtype_preference	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::dtype	method	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::eval	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::fmt	trait impl	src/nn/lazy.rs	512	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LazyConvTranspose1d::forward	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::in_channels	method	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::is_initialized	method	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::is_training	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::load_rng_states	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::materialize	method	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::named_buffers	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::named_parameters	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::new	method	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::parameters	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::rng_states	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::to_dtype	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::train	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::validate_initialized	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::validate_rng_states	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose1d::validate_state_dict	trait impl	src/nn/lazy.rs	512	unmapped_nn	lazy::transpose1d
+xiyiml::nn::LazyConvTranspose2d::apply_dtype_preference	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::dtype	method	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::eval	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::fmt	trait impl	src/nn/lazy.rs	513	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LazyConvTranspose2d::forward	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::in_channels	method	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::is_initialized	method	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::is_training	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::load_rng_states	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::materialize	method	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::named_buffers	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::named_parameters	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::new	method	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::parameters	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::rng_states	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::to_dtype	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::train	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::validate_initialized	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::validate_rng_states	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose2d::validate_state_dict	trait impl	src/nn/lazy.rs	513	unmapped_nn	lazy::transpose2d
+xiyiml::nn::LazyConvTranspose3d::apply_dtype_preference	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::dtype	method	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::eval	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::fmt	trait impl	src/nn/lazy.rs	514	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LazyConvTranspose3d::forward	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::in_channels	method	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::is_initialized	method	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::is_training	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::load_rng_states	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::materialize	method	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::named_buffers	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::named_parameters	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::new	method	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::parameters	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::rng_states	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::to_dtype	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::train	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::validate_initialized	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::validate_rng_states	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyConvTranspose3d::validate_state_dict	trait impl	src/nn/lazy.rs	514	unmapped_nn	lazy::transpose3d
+xiyiml::nn::LazyInstanceNorm1d::apply_dtype_preference	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::dtype	method	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::eval	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::fmt	trait impl	src/nn/lazy.rs	537	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyInstanceNorm1d::forward	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::is_initialized	method	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::is_training	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::load_rng_states	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::materialize	method	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::named_buffers	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::named_parameters	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::new	method	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::num_features	method	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::parameters	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::rng_states	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::to_dtype	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::train	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::validate_initialized	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::validate_rng_states	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::validate_state_dict	trait impl	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm1d::with_config	method	src/nn/lazy.rs	537	unmapped_nn	lazy::instance1d
+xiyiml::nn::LazyInstanceNorm2d::apply_dtype_preference	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::dtype	method	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::eval	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::fmt	trait impl	src/nn/lazy.rs	538	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyInstanceNorm2d::forward	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::is_initialized	method	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::is_training	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::load_rng_states	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::materialize	method	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::named_buffers	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::named_parameters	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::new	method	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::num_features	method	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::parameters	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::rng_states	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::to_dtype	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::train	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::validate_initialized	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::validate_rng_states	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::validate_state_dict	trait impl	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm2d::with_config	method	src/nn/lazy.rs	538	unmapped_nn	lazy::instance2d
+xiyiml::nn::LazyInstanceNorm3d::apply_dtype_preference	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::dtype	method	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::eval	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::fmt	trait impl	src/nn/lazy.rs	539	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyInstanceNorm3d::forward	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::is_initialized	method	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::is_training	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::load_rng_states	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::materialize	method	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::named_buffers	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::named_parameters	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::new	method	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::num_features	method	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::parameters	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::rng_states	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::to_dtype	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::train	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::validate_initialized	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::validate_rng_states	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::validate_state_dict	trait impl	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNorm3d::with_config	method	src/nn/lazy.rs	539	unmapped_nn	lazy::instance3d
+xiyiml::nn::LazyInstanceNormConfig::clone	trait impl	src/nn/lazy.rs	93	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyInstanceNormConfig::fmt	trait impl	src/nn/lazy.rs	93	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyLinear::apply_dtype_preference	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::dtype	method	src/nn/lazy.rs	486	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::eval	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::fmt	trait impl	src/nn/lazy.rs	467	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LazyLinear::forward	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::is_initialized	method	src/nn/lazy.rs	486	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::is_training	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::load_rng_states	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::materialize	method	src/nn/lazy.rs	486	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::named_buffers	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::named_parameters	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::parameters	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::rng_states	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::to_dtype	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::train	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::validate_initialized	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::validate_rng_states	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LazyLinear::validate_state_dict	trait impl	src/nn/lazy.rs	488	unmapped_nn	lazy::lazy_linear
+xiyiml::nn::LeakyRelu::clone	trait impl	src/nn/extra.rs	51	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::LeakyRelu::fmt	trait impl	src/nn/extra.rs	51	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Linear::fmt	trait impl	src/nn/layers.rs	6	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::LinearCrossEntropyConfig::clone	trait impl	src/nn/linear_cross_entropy.rs	9	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::LinearCrossEntropyConfig::fmt	trait impl	src/nn/linear_cross_entropy.rs	9	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::LinearCrossEntropyLoss::fmt	trait impl	src/nn/linear_cross_entropy.rs	22	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::LinearRelu::fmt	trait impl	src/nn/layers.rs	161	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::LocalResponseNorm::clone	trait impl	src/nn/research_layers.rs	159	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LocalResponseNorm::fmt	trait impl	src/nn/research_layers.rs	159	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::LogSigmoid::clone	trait impl	src/nn/extra.rs	206	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::LogSigmoid::default	trait impl	src/nn/extra.rs	206	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::LogSigmoid::fmt	trait impl	src/nn/extra.rs	206	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::LogSoftmax::clone	trait impl	src/nn/extra.rs	216	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::LogSoftmax::fmt	trait impl	src/nn/extra.rs	216	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::LpPool1d::clone	trait impl	src/nn/sampling.rs	603	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LpPool1d::fmt	trait impl	src/nn/sampling.rs	603	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LpPool1d::forward	trait impl	src/nn/sampling.rs	603	unmapped_nn	spatial::pool1d
+xiyiml::nn::LpPool1d::new	method	src/nn/sampling.rs	603	unmapped_nn	spatial::pool1d
+xiyiml::nn::LpPool1d::parameters	trait impl	src/nn/sampling.rs	603	unmapped_nn	spatial::pool1d
+xiyiml::nn::LpPool2d::clone	trait impl	src/nn/sampling.rs	604	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LpPool2d::fmt	trait impl	src/nn/sampling.rs	604	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LpPool2d::forward	trait impl	src/nn/sampling.rs	604	unmapped_nn	spatial::pool2d
+xiyiml::nn::LpPool2d::new	method	src/nn/sampling.rs	604	unmapped_nn	spatial::pool2d
+xiyiml::nn::LpPool2d::parameters	trait impl	src/nn/sampling.rs	604	unmapped_nn	spatial::pool2d
+xiyiml::nn::LpPool3d::clone	trait impl	src/nn/sampling.rs	605	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LpPool3d::fmt	trait impl	src/nn/sampling.rs	605	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LpPool3d::forward	trait impl	src/nn/sampling.rs	605	unmapped_nn	spatial::pool3d
+xiyiml::nn::LpPool3d::new	method	src/nn/sampling.rs	605	unmapped_nn	spatial::pool3d
+xiyiml::nn::LpPool3d::parameters	trait impl	src/nn/sampling.rs	605	unmapped_nn	spatial::pool3d
+xiyiml::nn::LpPoolNd::clone	trait impl	src/nn/sampling.rs	481	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::LpPoolNd::fmt	trait impl	src/nn/sampling.rs	481	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::Lstm::fmt	trait impl	src/nn/sequence.rs	667	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::LstmCell::fmt	trait impl	src/nn/recurrent.rs	157	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::MarginRankingLoss::clone	trait impl	src/nn/criterion/structured.rs	48	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MarginRankingLoss::default	trait impl	src/nn/criterion/structured.rs	48	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MarginRankingLoss::fmt	trait impl	src/nn/criterion/structured.rs	48	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MaxPool1d::fmt	trait impl	src/nn/spatial.rs	666	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::MaxPool1d::forward	trait impl	src/nn/spatial.rs	666	unmapped_nn	spatial::fixed1d
+xiyiml::nn::MaxPool1d::forward_with_indices	method	src/nn/spatial.rs	666	unmapped_nn	spatial::fixed1d
+xiyiml::nn::MaxPool1d::new	method	src/nn/spatial.rs	666	unmapped_nn	spatial::fixed1d
+xiyiml::nn::MaxPool1d::parameters	trait impl	src/nn/spatial.rs	666	unmapped_nn	spatial::fixed1d
+xiyiml::nn::MaxPool2d::clone	trait impl	src/nn/conv.rs	298	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::MaxPool2d::fmt	trait impl	src/nn/conv.rs	298	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::MaxPool3d::fmt	trait impl	src/nn/spatial.rs	667	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::MaxPool3d::forward	trait impl	src/nn/spatial.rs	667	unmapped_nn	spatial::fixed3d
+xiyiml::nn::MaxPool3d::forward_with_indices	method	src/nn/spatial.rs	667	unmapped_nn	spatial::fixed3d
+xiyiml::nn::MaxPool3d::new	method	src/nn/spatial.rs	667	unmapped_nn	spatial::fixed3d
+xiyiml::nn::MaxPool3d::parameters	trait impl	src/nn/spatial.rs	667	unmapped_nn	spatial::fixed3d
+xiyiml::nn::MaxUnpool1d::clone	trait impl	src/nn/sampling.rs	475	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::MaxUnpool1d::fmt	trait impl	src/nn/sampling.rs	475	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::MaxUnpool1d::forward	method	src/nn/sampling.rs	475	unmapped_nn	spatial::pool1d
+xiyiml::nn::MaxUnpool1d::forward_with_index_tensor	method	src/nn/sampling.rs	475	unmapped_nn	spatial::pool1d
+xiyiml::nn::MaxUnpool1d::new	method	src/nn/sampling.rs	475	unmapped_nn	spatial::pool1d
+xiyiml::nn::MaxUnpool2d::clone	trait impl	src/nn/sampling.rs	476	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::MaxUnpool2d::fmt	trait impl	src/nn/sampling.rs	476	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::MaxUnpool2d::forward	method	src/nn/sampling.rs	476	unmapped_nn	spatial::pool2d
+xiyiml::nn::MaxUnpool2d::forward_with_index_tensor	method	src/nn/sampling.rs	476	unmapped_nn	spatial::pool2d
+xiyiml::nn::MaxUnpool2d::new	method	src/nn/sampling.rs	476	unmapped_nn	spatial::pool2d
+xiyiml::nn::MaxUnpool3d::clone	trait impl	src/nn/sampling.rs	477	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::MaxUnpool3d::fmt	trait impl	src/nn/sampling.rs	477	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::MaxUnpool3d::forward	method	src/nn/sampling.rs	477	unmapped_nn	spatial::pool3d
+xiyiml::nn::MaxUnpool3d::forward_with_index_tensor	method	src/nn/sampling.rs	477	unmapped_nn	spatial::pool3d
+xiyiml::nn::MaxUnpool3d::new	method	src/nn/sampling.rs	477	unmapped_nn	spatial::pool3d
+xiyiml::nn::MaxUnpoolNd::clone	trait impl	src/nn/sampling.rs	313	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::MaxUnpoolNd::fmt	trait impl	src/nn/sampling.rs	313	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Mish::clone	trait impl	src/nn/extra.rs	126	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Mish::default	trait impl	src/nn/extra.rs	126	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Mish::fmt	trait impl	src/nn/extra.rs	126	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Module::forward	trait method	src/nn/mod.rs	140	unmapped_nn	modules::trait_dispatch
+xiyiml::nn::Module::parameters	trait method	src/nn/mod.rs	180	unmapped_nn	modules::trait_dispatch
+xiyiml::nn::ModuleDict::fmt	trait impl	src/nn/containers.rs	174	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::ModuleInfo::clone	trait impl	src/nn/traversal.rs	7	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::ModuleInfo::eq	trait impl	src/nn/traversal.rs	7	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::ModuleInfo::fmt	trait impl	src/nn/traversal.rs	7	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::ModuleList::fmt	trait impl	src/nn/containers.rs	5	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MseLoss::clone	trait impl	src/nn/criterion.rs	47	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MseLoss::default	trait impl	src/nn/criterion.rs	47	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MseLoss::fmt	trait impl	src/nn/criterion.rs	47	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiLabelMarginLoss::clone	trait impl	src/nn/criterion/structured.rs	168	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiLabelMarginLoss::default	trait impl	src/nn/criterion/structured.rs	168	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiLabelMarginLoss::fmt	trait impl	src/nn/criterion/structured.rs	168	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiLabelSoftMarginLoss::clone	trait impl	src/nn/criterion.rs	303	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiLabelSoftMarginLoss::default	trait impl	src/nn/criterion.rs	303	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiLabelSoftMarginLoss::fmt	trait impl	src/nn/criterion.rs	303	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiMarginLoss::clone	trait impl	src/nn/criterion/structured.rs	118	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiMarginLoss::fmt	trait impl	src/nn/criterion/structured.rs	118	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::MultiheadAttention::fmt	trait impl	src/nn/transformer.rs	280	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::MultiheadAttentionConfig::clone	trait impl	src/nn/transformer.rs	242	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::MultiheadAttentionConfig::fmt	trait impl	src/nn/transformer.rs	242	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::NllLoss::clone	trait impl	src/nn/criterion.rs	196	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::NllLoss::default	trait impl	src/nn/criterion.rs	196	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::NllLoss::fmt	trait impl	src/nn/criterion.rs	196	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::PRelu::fmt	trait impl	src/nn/extra.rs	258	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::PackedSequence::clone	trait impl	src/nn/packed.rs	9	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::PackedSequence::fmt	trait impl	src/nn/packed.rs	9	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::PaddingMode::clone	trait impl	src/nn/image.rs	49	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PaddingMode::fmt	trait impl	src/nn/image.rs	49	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PaddingSide::clone	trait impl	src/nn/packed.rs	520	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PaddingSide::default	trait impl	src/nn/packed.rs	520	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PaddingSide::eq	trait impl	src/nn/packed.rs	520	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PaddingSide::fmt	trait impl	src/nn/packed.rs	520	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PairwiseDistance::clone	trait impl	src/nn/research_layers.rs	25	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::PairwiseDistance::fmt	trait impl	src/nn/research_layers.rs	25	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::ParameterDict::fmt	trait impl	src/nn/parameters.rs	116	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::ParameterList::fmt	trait impl	src/nn/parameters.rs	28	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::ParameterSummary::clone	trait impl	src/nn/module_tools.rs	13	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::ParameterSummary::default	trait impl	src/nn/module_tools.rs	13	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::ParameterSummary::eq	trait impl	src/nn/module_tools.rs	13	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::ParameterSummary::fmt	trait impl	src/nn/module_tools.rs	13	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::PixelShuffle::clone	trait impl	src/nn/image.rs	432	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::PixelShuffle::fmt	trait impl	src/nn/image.rs	432	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::PixelUnshuffle::clone	trait impl	src/nn/image.rs	485	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::PixelUnshuffle::fmt	trait impl	src/nn/image.rs	485	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::PoissonNllLoss::clone	trait impl	src/nn/criterion.rs	237	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::PoissonNllLoss::fmt	trait impl	src/nn/criterion.rs	237	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::PoolConfig::clone	trait impl	src/nn/spatial.rs	459	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PoolConfig::fmt	trait impl	src/nn/spatial.rs	459	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PoolNd::clone	trait impl	src/nn/spatial.rs	484	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::PoolNd::fmt	trait impl	src/nn/spatial.rs	484	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::RRelu::fmt	trait impl	src/nn/research_layers.rs	220	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::RaggedBatch::clone	trait impl	src/nn/packed/ragged.rs	11	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RaggedBatch::fmt	trait impl	src/nn/packed/ragged.rs	11	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RecurrentConfig::clone	trait impl	src/nn/sequence.rs	98	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RecurrentConfig::fmt	trait impl	src/nn/sequence.rs	98	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::ReflectionPad::clone	trait impl	src/nn/padding.rs	33	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ReflectionPad::fmt	trait impl	src/nn/padding.rs	33	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ReflectionPad::forward	trait impl	src/nn/padding.rs	33	unmapped_nn	modules::padding
+xiyiml::nn::ReflectionPad::forward_with_state	trait impl	src/nn/padding.rs	33	unmapped_nn	modules::padding
+xiyiml::nn::ReflectionPad::new	method	src/nn/padding.rs	33	unmapped_nn	modules::padding
+xiyiml::nn::ReflectionPad::parameters	trait impl	src/nn/padding.rs	33	unmapped_nn	modules::padding
+xiyiml::nn::Relu6::clone	trait impl	src/nn/extra.rs	136	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Relu6::default	trait impl	src/nn/extra.rs	136	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Relu6::fmt	trait impl	src/nn/extra.rs	136	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Relu::clone	trait impl	src/nn/layers.rs	224	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Relu::default	trait impl	src/nn/layers.rs	224	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Relu::fmt	trait impl	src/nn/layers.rs	224	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Relu::forward	trait impl	src/nn/layers.rs	224	unmapped_nn	modules::activations
+xiyiml::nn::Relu::forward_with_state	trait impl	src/nn/layers.rs	224	unmapped_nn	modules::activations
+xiyiml::nn::Relu::parameters	trait impl	src/nn/layers.rs	224	unmapped_nn	modules::activations
+xiyiml::nn::ReplicationPad::clone	trait impl	src/nn/padding.rs	34	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ReplicationPad::fmt	trait impl	src/nn/padding.rs	34	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ReplicationPad::forward	trait impl	src/nn/padding.rs	34	unmapped_nn	modules::padding
+xiyiml::nn::ReplicationPad::forward_with_state	trait impl	src/nn/padding.rs	34	unmapped_nn	modules::padding
+xiyiml::nn::ReplicationPad::new	method	src/nn/padding.rs	34	unmapped_nn	modules::padding
+xiyiml::nn::ReplicationPad::parameters	trait impl	src/nn/padding.rs	34	unmapped_nn	modules::padding
+xiyiml::nn::Residual::fmt	trait impl	src/nn/extra.rs	391	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::RmsNorm::fmt	trait impl	src/nn/norm.rs	309	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::Rnn::config	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::eval	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::fmt	trait impl	src/nn/sequence.rs	649	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::Rnn::forward	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::forward_packed	method	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::forward_with_lengths	method	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::forward_with_state	method	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::is_training	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::load_rng_states	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::named_parameters	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::new	method	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::packed_sequence	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::parameters	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::rng_states	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::sequence	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::Rnn::train	trait impl	src/nn/sequence.rs	649	unmapped_nn	modules::rnn
+xiyiml::nn::RnnBase::config	trait method	src/nn/sequence.rs	127	unmapped_nn	modules::rnn
+xiyiml::nn::RnnBase::packed_sequence	trait method	src/nn/sequence.rs	133	unmapped_nn	modules::rnn
+xiyiml::nn::RnnBase::sequence	trait method	src/nn/sequence.rs	128	unmapped_nn	modules::rnn
+xiyiml::nn::RnnCell::fmt	trait impl	src/nn/recurrent.rs	75	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RnnNonlinearity::clone	trait impl	src/nn/recurrent.rs	55	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RnnNonlinearity::default	trait impl	src/nn/recurrent.rs	55	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RnnNonlinearity::eq	trait impl	src/nn/recurrent.rs	55	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RnnNonlinearity::fmt	trait impl	src/nn/recurrent.rs	55	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RnnOptions::clone	trait impl	src/nn/recurrent.rs	61	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RnnOptions::eq	trait impl	src/nn/recurrent.rs	61	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::RnnOptions::fmt	trait impl	src/nn/recurrent.rs	61	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::SdpaBackend::clone	trait impl	src/nn/attention.rs	5	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SdpaBackend::default	trait impl	src/nn/attention.rs	5	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SdpaBackend::eq	trait impl	src/nn/attention.rs	5	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SdpaBackend::fmt	trait impl	src/nn/attention.rs	5	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Selu::clone	trait impl	src/nn/extra.rs	95	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Selu::default	trait impl	src/nn/extra.rs	95	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Selu::fmt	trait impl	src/nn/extra.rs	95	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Sequential::fmt	trait impl	src/nn/mod.rs	345	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SequentialFusionConfig::clone	trait impl	src/nn/sequence_fusion.rs	10	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SequentialFusionConfig::default	trait impl	src/nn/sequence_fusion.rs	10	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SequentialFusionConfig::fmt	trait impl	src/nn/sequence_fusion.rs	10	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SequentialFusionReport::clone	trait impl	src/nn/sequence_fusion.rs	43	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SequentialFusionReport::default	trait impl	src/nn/sequence_fusion.rs	43	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SequentialFusionReport::eq	trait impl	src/nn/sequence_fusion.rs	43	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SequentialFusionReport::fmt	trait impl	src/nn/sequence_fusion.rs	43	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Sigmoid::clone	trait impl	src/nn/layers.rs	230	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Sigmoid::default	trait impl	src/nn/layers.rs	230	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Sigmoid::fmt	trait impl	src/nn/layers.rs	230	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Sigmoid::forward	trait impl	src/nn/layers.rs	230	unmapped_nn	modules::activations
+xiyiml::nn::Sigmoid::forward_with_state	trait impl	src/nn/layers.rs	230	unmapped_nn	modules::activations
+xiyiml::nn::Sigmoid::parameters	trait impl	src/nn/layers.rs	230	unmapped_nn	modules::activations
+xiyiml::nn::Silu::clone	trait impl	src/nn/layers.rs	241	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Silu::default	trait impl	src/nn/layers.rs	241	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Silu::fmt	trait impl	src/nn/layers.rs	241	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Silu::forward	trait impl	src/nn/layers.rs	241	unmapped_nn	modules::activations
+xiyiml::nn::Silu::forward_with_state	trait impl	src/nn/layers.rs	241	unmapped_nn	modules::activations
+xiyiml::nn::Silu::parameters	trait impl	src/nn/layers.rs	241	unmapped_nn	modules::activations
+xiyiml::nn::SmoothL1Loss::clone	trait impl	src/nn/criterion.rs	92	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SmoothL1Loss::fmt	trait impl	src/nn/criterion.rs	92	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SoftMarginLoss::clone	trait impl	src/nn/criterion.rs	269	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SoftMarginLoss::default	trait impl	src/nn/criterion.rs	269	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SoftMarginLoss::fmt	trait impl	src/nn/criterion.rs	269	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softmax2d::clone	trait impl	src/nn/activations.rs	303	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softmax2d::default	trait impl	src/nn/activations.rs	303	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softmax2d::fmt	trait impl	src/nn/activations.rs	303	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softmax::clone	trait impl	src/nn/layers.rs	243	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Softmax::fmt	trait impl	src/nn/layers.rs	243	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Softmin::clone	trait impl	src/nn/research_layers.rs	302	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Softmin::fmt	trait impl	src/nn/research_layers.rs	302	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Softplus::clone	trait impl	src/nn/extra.rs	105	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softplus::fmt	trait impl	src/nn/extra.rs	105	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softshrink::clone	trait impl	src/nn/activations.rs	253	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softshrink::fmt	trait impl	src/nn/activations.rs	253	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softsign::clone	trait impl	src/nn/research_layers.rs	282	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softsign::default	trait impl	src/nn/research_layers.rs	282	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Softsign::fmt	trait impl	src/nn/research_layers.rs	282	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::SwiGlu::fmt	trait impl	src/nn/extra.rs	454	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::SyncBatchNorm::fmt	trait impl	src/nn/sync_batch_norm.rs	12	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::Tanh::clone	trait impl	src/nn/layers.rs	229	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Tanh::default	trait impl	src/nn/layers.rs	229	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Tanh::fmt	trait impl	src/nn/layers.rs	229	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Tanh::forward	trait impl	src/nn/layers.rs	229	unmapped_nn	modules::activations
+xiyiml::nn::Tanh::forward_with_state	trait impl	src/nn/layers.rs	229	unmapped_nn	modules::activations
+xiyiml::nn::Tanh::parameters	trait impl	src/nn/layers.rs	229	unmapped_nn	modules::activations
+xiyiml::nn::Tanhshrink::clone	trait impl	src/nn/research_layers.rs	292	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Tanhshrink::default	trait impl	src/nn/research_layers.rs	292	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Tanhshrink::fmt	trait impl	src/nn/research_layers.rs	292	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Threshold::clone	trait impl	src/nn/activations.rs	230	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Threshold::fmt	trait impl	src/nn/activations.rs	230	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Transformer::fmt	trait impl	src/nn/transformer/encoder_decoder.rs	4	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerActivation::clone	trait impl	src/nn/transformer.rs	784	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerActivation::default	trait impl	src/nn/transformer.rs	784	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerActivation::fmt	trait impl	src/nn/transformer.rs	784	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerCache::clone	trait impl	src/nn/transformer/cache.rs	152	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerCache::default	trait impl	src/nn/transformer/cache.rs	152	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerCache::fmt	trait impl	src/nn/transformer/cache.rs	152	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerConfig::clone	trait impl	src/nn/transformer.rs	790	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerConfig::fmt	trait impl	src/nn/transformer.rs	790	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerDecoder::fmt	trait impl	src/nn/transformer.rs	1483	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerDecoderLayer::fmt	trait impl	src/nn/transformer.rs	1021	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerEncoder::fmt	trait impl	src/nn/transformer.rs	1307	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TransformerEncoderLayer::fmt	trait impl	src/nn/transformer.rs	813	unmapped_traits	nn_values::sequence_traits
+xiyiml::nn::TripletMarginLoss::clone	trait impl	src/nn/criterion/structured.rs	80	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::TripletMarginLoss::default	trait impl	src/nn/criterion/structured.rs	80	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::TripletMarginLoss::fmt	trait impl	src/nn/criterion/structured.rs	80	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::TripletMarginWithDistanceLoss::clone	trait impl	src/nn/criterion/structured.rs	91	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::TripletMarginWithDistanceLoss::default	trait impl	src/nn/criterion/structured.rs	91	unmapped_traits	nn_values::layer_defaults_traits
+xiyiml::nn::Unflatten::clone	trait impl	src/nn/activations.rs	320	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Unflatten::fmt	trait impl	src/nn/activations.rs	320	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::Unfold::clone	trait impl	src/nn/image.rs	530	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::Unfold::fmt	trait impl	src/nn/image.rs	530	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::Upsample::clone	trait impl	src/nn/image.rs	386	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::Upsample::fmt	trait impl	src/nn/image.rs	386	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::UpsamplingBilinear2d::clone	trait impl	src/nn/image.rs	430	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::UpsamplingBilinear2d::fmt	trait impl	src/nn/image.rs	430	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::UpsamplingBilinear2d::forward	trait impl	src/nn/image.rs	430	unmapped_nn	modules::upsampling
+xiyiml::nn::UpsamplingBilinear2d::forward_with_state	trait impl	src/nn/image.rs	430	unmapped_nn	modules::upsampling
+xiyiml::nn::UpsamplingBilinear2d::new	method	src/nn/image.rs	430	unmapped_nn	modules::upsampling
+xiyiml::nn::UpsamplingBilinear2d::parameters	trait impl	src/nn/image.rs	430	unmapped_nn	modules::upsampling
+xiyiml::nn::UpsamplingNearest2d::clone	trait impl	src/nn/image.rs	429	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::UpsamplingNearest2d::fmt	trait impl	src/nn/image.rs	429	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::UpsamplingNearest2d::forward	trait impl	src/nn/image.rs	429	unmapped_nn	modules::upsampling
+xiyiml::nn::UpsamplingNearest2d::forward_with_state	trait impl	src/nn/image.rs	429	unmapped_nn	modules::upsampling
+xiyiml::nn::UpsamplingNearest2d::new	method	src/nn/image.rs	429	unmapped_nn	modules::upsampling
+xiyiml::nn::UpsamplingNearest2d::parameters	trait impl	src/nn/image.rs	429	unmapped_nn	modules::upsampling
+xiyiml::nn::ZeroPad::clone	trait impl	src/nn/padding.rs	36	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ZeroPad::fmt	trait impl	src/nn/padding.rs	36	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::ZeroPad::forward	trait impl	src/nn/padding.rs	36	unmapped_nn	modules::padding
+xiyiml::nn::ZeroPad::forward_with_state	trait impl	src/nn/padding.rs	36	unmapped_nn	modules::padding
+xiyiml::nn::ZeroPad::new	method	src/nn/padding.rs	36	unmapped_nn	modules::padding
+xiyiml::nn::ZeroPad::parameters	trait impl	src/nn/padding.rs	36	unmapped_nn	modules::padding
+xiyiml::nn::detection::BoxFormat::clone	trait impl	src/nn/detection.rs	59	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::detection::BoxFormat::eq	trait impl	src/nn/detection.rs	59	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::detection::BoxFormat::fmt	trait impl	src/nn/detection.rs	59	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::functional::ChannelNormOptions::clone	trait impl	src/nn/norm.rs	23	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::functional::ChannelNormOptions::fmt	trait impl	src/nn/norm.rs	23	unmapped_traits	nn_values::normalization_traits
+xiyiml::nn::functional::ConvOptions::clone	trait impl	src/nn/functional_layers.rs	10	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::functional::ConvOptions::eq	trait impl	src/nn/functional_layers.rs	10	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::functional::ConvOptions::fmt	trait impl	src/nn/functional_layers.rs	10	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::functional::ConvTransposeOptions::clone	trait impl	src/nn/functional_layers.rs	29	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::functional::ConvTransposeOptions::eq	trait impl	src/nn/functional_layers.rs	29	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::functional::ConvTransposeOptions::fmt	trait impl	src/nn/functional_layers.rs	29	unmapped_traits	nn_values::spatial_traits
+xiyiml::nn::functional::EmbeddingBagOptions::clone	trait impl	src/nn/embedding_bag.rs	14	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::EmbeddingBagOptions::default	trait impl	src/nn/embedding_bag.rs	14	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::EmbeddingBagOptions::fmt	trait impl	src/nn/embedding_bag.rs	14	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::EmbeddingOptions::clone	trait impl	src/nn/functional_layers.rs	295	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::EmbeddingOptions::default	trait impl	src/nn/functional_layers.rs	295	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::EmbeddingOptions::eq	trait impl	src/nn/functional_layers.rs	295	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::EmbeddingOptions::fmt	trait impl	src/nn/functional_layers.rs	295	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::LowPrecisionFormat::clone	trait impl	src/nn/functional/scaled.rs	5	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::LowPrecisionFormat::eq	trait impl	src/nn/functional/scaled.rs	5	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::LowPrecisionFormat::fmt	trait impl	src/nn/functional/scaled.rs	5	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::RotaryLayout::clone	trait impl	src/nn/functional/rotary.rs	3	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::RotaryLayout::eq	trait impl	src/nn/functional/rotary.rs	3	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::RotaryLayout::fmt	trait impl	src/nn/functional/rotary.rs	3	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::Scale::clone	trait impl	src/nn/functional/scaled.rs	66	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::Scale::fmt	trait impl	src/nn/functional/scaled.rs	66	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::ScaleValues::clone	trait impl	src/nn/functional/scaled.rs	33	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::ScaleValues::fmt	trait impl	src/nn/functional/scaled.rs	33	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::ScaledOperand::clone	trait impl	src/nn/functional/scaled.rs	127	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::ScaledOperand::fmt	trait impl	src/nn/functional/scaled.rs	127	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::ScalingType::clone	trait impl	src/nn/functional/scaled.rs	13	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::ScalingType::eq	trait impl	src/nn/functional/scaled.rs	13	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::ScalingType::fmt	trait impl	src/nn/functional/scaled.rs	13	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::SwizzleType::clone	trait impl	src/nn/functional/scaled.rs	24	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::SwizzleType::default	trait impl	src/nn/functional/scaled.rs	24	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::SwizzleType::eq	trait impl	src/nn/functional/scaled.rs	24	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::SwizzleType::fmt	trait impl	src/nn/functional/scaled.rs	24	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::functional::adaptive_avg_pool1d	fn	src/nn/functional/operators.rs	127	unmapped_nn	spatial::pool1d
+xiyiml::nn::functional::adaptive_avg_pool2d	fn	src/nn/functional/operators.rs	136	unmapped_nn	spatial::pool2d
+xiyiml::nn::functional::adaptive_avg_pool3d	fn	src/nn/functional/operators.rs	145	unmapped_nn	spatial::pool3d
+xiyiml::nn::functional::adaptive_max_pool1d	fn	src/nn/functional/operators.rs	127	unmapped_nn	spatial::pool1d
+xiyiml::nn::functional::adaptive_max_pool2d	fn	src/nn/functional/operators.rs	136	unmapped_nn	spatial::pool2d
+xiyiml::nn::functional::adaptive_max_pool3d	fn	src/nn/functional/operators.rs	145	unmapped_nn	spatial::pool3d
+xiyiml::nn::functional::avg_pool1d	fn	src/nn/functional/operators.rs	127	unmapped_nn	spatial::pool1d
+xiyiml::nn::functional::avg_pool2d	fn	src/nn/functional/operators.rs	136	unmapped_nn	spatial::pool2d
+xiyiml::nn::functional::avg_pool3d	fn	src/nn/functional/operators.rs	145	unmapped_nn	spatial::pool3d
+xiyiml::nn::functional::conv1d	fn	src/nn/functional_layers.rs	143	unmapped_nn	spatial::conv1d
+xiyiml::nn::functional::conv1d_configured	fn	src/nn/configured_conv.rs	214	unmapped_nn	spatial::conv1d
+xiyiml::nn::functional::conv2d	fn	src/nn/functional_layers.rs	144	unmapped_nn	spatial::conv2d
+xiyiml::nn::functional::conv2d_configured	fn	src/nn/configured_conv.rs	215	unmapped_nn	spatial::conv2d
+xiyiml::nn::functional::conv3d	fn	src/nn/functional_layers.rs	145	unmapped_nn	spatial::conv3d
+xiyiml::nn::functional::conv3d_configured	fn	src/nn/configured_conv.rs	216	unmapped_nn	spatial::conv3d
+xiyiml::nn::functional::conv_transpose1d	fn	src/nn/functional_layers.rs	143	unmapped_nn	spatial::conv1d
+xiyiml::nn::functional::conv_transpose2d	fn	src/nn/functional_layers.rs	144	unmapped_nn	spatial::conv2d
+xiyiml::nn::functional::conv_transpose3d	fn	src/nn/functional_layers.rs	145	unmapped_nn	spatial::conv3d
+xiyiml::nn::functional::hardsigmoid	fn	src/nn/functional/operators.rs	23	unmapped_nn	modules::activations
+xiyiml::nn::functional::hardswish	fn	src/nn/functional/operators.rs	22	unmapped_nn	modules::activations
+xiyiml::nn::functional::logsigmoid	fn	src/nn/functional/operators.rs	24	unmapped_nn	modules::activations
+xiyiml::nn::functional::lp_pool1d	fn	src/nn/functional/operators.rs	127	unmapped_nn	spatial::pool1d
+xiyiml::nn::functional::lp_pool2d	fn	src/nn/functional/operators.rs	136	unmapped_nn	spatial::pool2d
+xiyiml::nn::functional::lp_pool3d	fn	src/nn/functional/operators.rs	145	unmapped_nn	spatial::pool3d
+xiyiml::nn::functional::max_pool1d	fn	src/nn/functional/operators.rs	127	unmapped_nn	spatial::pool1d
+xiyiml::nn::functional::max_pool2d	fn	src/nn/functional/operators.rs	136	unmapped_nn	spatial::pool2d
+xiyiml::nn::functional::max_pool3d	fn	src/nn/functional/operators.rs	145	unmapped_nn	spatial::pool3d
+xiyiml::nn::functional::max_unpool1d	fn	src/nn/functional/operators.rs	127	unmapped_nn	spatial::pool1d
+xiyiml::nn::functional::max_unpool2d	fn	src/nn/functional/operators.rs	136	unmapped_nn	spatial::pool2d
+xiyiml::nn::functional::max_unpool3d	fn	src/nn/functional/operators.rs	145	unmapped_nn	spatial::pool3d
+xiyiml::nn::functional::mish	fn	src/nn/functional/operators.rs	27	unmapped_nn	modules::activations
+xiyiml::nn::functional::relu	fn	src/nn/functional/operators.rs	20	unmapped_nn	modules::activations
+xiyiml::nn::functional::relu6	fn	src/nn/functional/operators.rs	21	unmapped_nn	modules::activations
+xiyiml::nn::functional::selu	fn	src/nn/functional/operators.rs	26	unmapped_nn	modules::activations
+xiyiml::nn::functional::sigmoid	fn	src/nn/functional/operators.rs	25	unmapped_nn	modules::activations
+xiyiml::nn::functional::silu	fn	src/nn/functional/operators.rs	28	unmapped_nn	modules::activations
+xiyiml::nn::functional::tanh	fn	src/nn/functional/operators.rs	29	unmapped_nn	modules::activations
+xiyiml::nn::init::FanMode::clone	trait impl	src/nn/init.rs	14	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::init::FanMode::fmt	trait impl	src/nn/init.rs	14	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::init::Nonlinearity::clone	trait impl	src/nn/init.rs	5	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::init::Nonlinearity::fmt	trait impl	src/nn/init.rs	5	unmapped_traits	nn_values::layer_construction_traits
+xiyiml::nn::parametrize::CayleyOrthogonal::clone	trait impl	src/nn/parametrize.rs	680	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::CayleyOrthogonal::default	trait impl	src/nn/parametrize.rs	680	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::CayleyOrthogonal::fmt	trait impl	src/nn/parametrize.rs	680	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::Parametrization::candidate_value	trait method	src/nn/parametrize.rs	32	unmapped_nn	modules::trait_dispatch
+xiyiml::nn::parametrize::ParametrizedLinear::fmt	trait impl	src/nn/parametrize.rs	206	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::ParametrizedTensor::fmt	trait impl	src/nn/parametrize.rs	37	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::Positive::clone	trait impl	src/nn/parametrize.rs	596	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::Positive::fmt	trait impl	src/nn/parametrize.rs	596	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::PruningMask::fmt	trait impl	src/nn/parametrize.rs	703	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::SpectralNorm::fmt	trait impl	src/nn/parametrize.rs	453	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::Symmetric::clone	trait impl	src/nn/parametrize.rs	659	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::Symmetric::default	trait impl	src/nn/parametrize.rs	659	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::Symmetric::fmt	trait impl	src/nn/parametrize.rs	659	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::UnitNorm::clone	trait impl	src/nn/parametrize.rs	633	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::UnitNorm::fmt	trait impl	src/nn/parametrize.rs	633	unmapped_traits	nn_values::functional_options_traits
+xiyiml::nn::parametrize::WeightNorm::fmt	trait impl	src/nn/parametrize.rs	360	unmapped_traits	nn_values::functional_options_traits
+xiyiml::optim::Adafactor::add_param_group	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::apply_group_hyperparameters	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::fmt	trait impl	src/optim/matrix.rs	605	unmapped_traits	workflows::optim_values
+xiyiml::optim::Adafactor::learning_rate	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::load_state_dict	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::parameter_groups	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::parameters	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::set_group_learning_rate	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::set_learning_rate	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::state_dict	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::step	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::Adafactor::validate_group_hyperparameters	trait impl	src/optim/matrix.rs	690	unmapped_workflows	adafactor_group_roundtrip
+xiyiml::optim::AdafactorConfig::clone	trait impl	src/optim/matrix.rs	60	unmapped_traits	workflows::optim_values
+xiyiml::optim::AdafactorConfig::fmt	trait impl	src/optim/matrix.rs	60	unmapped_traits	workflows::optim_values
+xiyiml::optim::Adam::add_param_group	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::apply_group_hyperparameters	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::fmt	trait impl	src/optim.rs	1177	unmapped_traits	workflows::optim_values
+xiyiml::optim::Adam::group_momentums	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::learning_rate	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::load_state_dict	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::parameter_groups	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::parameters	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::set_group_learning_rate	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::set_learning_rate	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::state_dict	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::step	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::Adam::validate_group_hyperparameters	trait impl	src/optim.rs	1219	unmapped_workflows	adam_group_roundtrip
+xiyiml::optim::AdamConfig::clone	trait impl	src/optim.rs	1142	unmapped_traits	workflows::optim_values
+xiyiml::optim::AdamConfig::fmt	trait impl	src/optim.rs	1142	unmapped_traits	workflows::optim_values
+xiyiml::optim::GradientStats::clone	trait impl	src/optim/gradients.rs	11	unmapped_traits	workflows::optim_values
+xiyiml::optim::GradientStats::default	trait impl	src/optim/gradients.rs	11	unmapped_traits	workflows::optim_values
+xiyiml::optim::GradientStats::eq	trait impl	src/optim/gradients.rs	11	unmapped_traits	workflows::optim_values
+xiyiml::optim::GradientStats::fmt	trait impl	src/optim/gradients.rs	11	unmapped_traits	workflows::optim_values
+xiyiml::optim::Lbfgs::fmt	trait impl	src/optim/lbfgs.rs	48	unmapped_traits	workflows::optim_values
+xiyiml::optim::LbfgsConfig::clone	trait impl	src/optim/lbfgs.rs	5	unmapped_traits	workflows::optim_values
+xiyiml::optim::LbfgsConfig::eq	trait impl	src/optim/lbfgs.rs	5	unmapped_traits	workflows::optim_values
+xiyiml::optim::LbfgsConfig::fmt	trait impl	src/optim/lbfgs.rs	5	unmapped_traits	workflows::optim_values
+xiyiml::optim::LbfgsState::clone	trait impl	src/optim/lbfgs.rs	37	unmapped_traits	workflows::optim_values
+xiyiml::optim::LbfgsState::eq	trait impl	src/optim/lbfgs.rs	37	unmapped_traits	workflows::optim_values
+xiyiml::optim::LbfgsState::fmt	trait impl	src/optim/lbfgs.rs	37	unmapped_traits	workflows::optim_values
+xiyiml::optim::Muon::add_param_group	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::apply_group_hyperparameters	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::fmt	trait impl	src/optim/matrix.rs	575	unmapped_traits	workflows::optim_values
+xiyiml::optim::Muon::learning_rate	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::load_state_dict	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::parameter_groups	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::parameters	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::set_group_learning_rate	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::set_learning_rate	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::state_dict	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::step	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::Muon::validate_group_hyperparameters	trait impl	src/optim/matrix.rs	689	unmapped_workflows	muon_group_roundtrip
+xiyiml::optim::MuonConfig::clone	trait impl	src/optim/matrix.rs	17	unmapped_traits	workflows::optim_values
+xiyiml::optim::MuonConfig::fmt	trait impl	src/optim/matrix.rs	17	unmapped_traits	workflows::optim_values
+xiyiml::optim::MuonLrAdjustment::clone	trait impl	src/optim/matrix.rs	10	unmapped_traits	workflows::optim_values
+xiyiml::optim::MuonLrAdjustment::default	trait impl	src/optim/matrix.rs	10	unmapped_traits	workflows::optim_values
+xiyiml::optim::MuonLrAdjustment::eq	trait impl	src/optim/matrix.rs	10	unmapped_traits	workflows::optim_values
+xiyiml::optim::MuonLrAdjustment::fmt	trait impl	src/optim/matrix.rs	10	unmapped_traits	workflows::optim_values
+xiyiml::optim::Optimizer::add_param_group	trait method	src/optim.rs	136	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Optimizer::learning_rate	trait method	src/optim.rs	128	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Optimizer::load_state_dict	trait method	src/optim.rs	131	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Optimizer::parameters	trait method	src/optim.rs	126	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Optimizer::set_group_learning_rate	trait method	src/optim.rs	135	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Optimizer::set_learning_rate	trait method	src/optim.rs	129	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Optimizer::state_dict	trait method	src/optim.rs	130	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Optimizer::step	trait method	src/optim.rs	127	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::OptimizerKind::clone	trait impl	src/optim.rs	19	unmapped_traits	workflows::optim_values
+xiyiml::optim::OptimizerKind::eq	trait impl	src/optim.rs	19	unmapped_traits	workflows::optim_values
+xiyiml::optim::OptimizerKind::fmt	trait impl	src/optim.rs	19	unmapped_traits	workflows::optim_values
+xiyiml::optim::OptimizerState::clone	trait impl	src/optim.rs	105	unmapped_traits	workflows::optim_values
+xiyiml::optim::OptimizerState::eq	trait impl	src/optim.rs	105	unmapped_traits	workflows::optim_values
+xiyiml::optim::OptimizerState::fmt	trait impl	src/optim.rs	105	unmapped_traits	workflows::optim_values
+xiyiml::optim::ParameterGroup::clone	trait impl	src/optim.rs	42	unmapped_traits	workflows::optim_values
+xiyiml::optim::ParameterGroup::fmt	trait impl	src/optim.rs	42	unmapped_traits	workflows::optim_values
+xiyiml::optim::ParameterGroupState::clone	trait impl	src/optim.rs	36	unmapped_traits	workflows::optim_values
+xiyiml::optim::ParameterGroupState::eq	trait impl	src/optim.rs	36	unmapped_traits	workflows::optim_values
+xiyiml::optim::ParameterGroupState::fmt	trait impl	src/optim.rs	36	unmapped_traits	workflows::optim_values
+xiyiml::optim::Sgd::add_param_group	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::apply_group_hyperparameters	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::fmt	trait impl	src/optim.rs	1110	unmapped_traits	workflows::optim_values
+xiyiml::optim::Sgd::group_momentums	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::learning_rate	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::load_state_dict	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::parameter_groups	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::parameters	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::set_group_learning_rate	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::set_learning_rate	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::state_dict	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::step	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::Sgd::validate_group_hyperparameters	trait impl	src/optim.rs	1141	unmapped_workflows	sgd_group_roundtrip
+xiyiml::optim::SgdConfig::clone	trait impl	src/optim.rs	1081	unmapped_traits	workflows::optim_values
+xiyiml::optim::SgdConfig::fmt	trait impl	src/optim.rs	1081	unmapped_traits	workflows::optim_values
+xiyiml::optim::StepHookHandle::clone	trait impl	src/optim/hooks.rs	10	unmapped_traits	workflows::optim_values
+xiyiml::optim::StepHookHandle::fmt	trait impl	src/optim/hooks.rs	10	unmapped_traits	workflows::optim_values
+xiyiml::optim::functional::AdadeltaOptions::clone	trait impl	src/optim/functional/adaptive.rs	108	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdadeltaOptions::fmt	trait impl	src/optim/functional/adaptive.rs	108	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdadeltaState::clone	trait impl	src/optim/functional/adaptive.rs	128	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdadeltaState::fmt	trait impl	src/optim/functional/adaptive.rs	128	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdagradOptions::clone	trait impl	src/optim/functional/adaptive.rs	28	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdagradOptions::fmt	trait impl	src/optim/functional/adaptive.rs	28	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdagradState::clone	trait impl	src/optim/functional/adaptive.rs	48	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdagradState::fmt	trait impl	src/optim/functional/adaptive.rs	48	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdamOptions::clone	trait impl	src/optim/functional.rs	218	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdamOptions::fmt	trait impl	src/optim/functional.rs	218	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdamState::clone	trait impl	src/optim/functional.rs	250	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::AdamState::fmt	trait impl	src/optim/functional.rs	250	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::HyperParameter::clone	trait impl	src/optim/functional.rs	22	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::HyperParameter::fmt	trait impl	src/optim/functional.rs	22	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::RmspropOptions::clone	trait impl	src/optim/functional/adaptive.rs	200	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::RmspropOptions::fmt	trait impl	src/optim/functional/adaptive.rs	200	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::RmspropState::clone	trait impl	src/optim/functional/adaptive.rs	225	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::RmspropState::fmt	trait impl	src/optim/functional/adaptive.rs	225	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::SgdMomentum::clone	trait impl	src/optim/functional.rs	95	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::SgdMomentum::fmt	trait impl	src/optim/functional.rs	95	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::SgdOptions::clone	trait impl	src/optim/functional.rs	110	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::SgdOptions::fmt	trait impl	src/optim/functional.rs	110	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::SgdState::clone	trait impl	src/optim/functional.rs	129	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::SgdState::default	trait impl	src/optim/functional.rs	129	unmapped_traits	workflows::functional_values
+xiyiml::optim::functional::SgdState::fmt	trait impl	src/optim/functional.rs	129	unmapped_traits	workflows::functional_values
+xiyiml::prelude::Criterion::forward	trait method	src/nn/criterion.rs	19	unmapped_nn	modules::trait_dispatch
+xiyiml::prelude::Distribution::batch_shape	trait method	src/distributions.rs	158	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::prelude::Distribution::entropy	trait method	src/distributions.rs	170	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::prelude::Distribution::log_prob	trait method	src/distributions.rs	171	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::prelude::Distribution::mean	trait method	src/distributions.rs	165	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::prelude::Distribution::variance	trait method	src/distributions.rs	166	unmapped_numerics	normal_distribution_dispatch_and_expansion
+xiyiml::prelude::Error::fmt	trait impl	src/error.rs	4	unmapped_traits	core_values::prelude_traits
+xiyiml::prelude::KlDivergence::kl_divergence	trait method	src/distributions.rs	197	unmapped_numerics	analytic_kl_trait_extreme_scales
+xiyiml::prelude::Module::forward	trait method	src/nn/mod.rs	140	unmapped_nn	modules::trait_dispatch
+xiyiml::prelude::Module::parameters	trait method	src/nn/mod.rs	180	unmapped_nn	modules::trait_dispatch
+xiyiml::prelude::Optimizer::add_param_group	trait method	src/optim.rs	136	unmapped_workflows	sgd_group_roundtrip
+xiyiml::prelude::Optimizer::learning_rate	trait method	src/optim.rs	128	unmapped_workflows	sgd_group_roundtrip
+xiyiml::prelude::Optimizer::load_state_dict	trait method	src/optim.rs	131	unmapped_workflows	sgd_group_roundtrip
+xiyiml::prelude::Optimizer::parameters	trait method	src/optim.rs	126	unmapped_workflows	sgd_group_roundtrip
+xiyiml::prelude::Optimizer::set_group_learning_rate	trait method	src/optim.rs	135	unmapped_workflows	sgd_group_roundtrip
+xiyiml::prelude::Optimizer::set_learning_rate	trait method	src/optim.rs	129	unmapped_workflows	sgd_group_roundtrip
+xiyiml::prelude::Optimizer::state_dict	trait method	src/optim.rs	130	unmapped_workflows	sgd_group_roundtrip
+xiyiml::prelude::Optimizer::step	trait method	src/optim.rs	127	unmapped_workflows	sgd_group_roundtrip
+xiyiml::prelude::Sequential::fmt	trait impl	src/nn/mod.rs	345	unmapped_traits	core_values::prelude_traits
+xiyiml::prelude::Tensor::clone	trait impl	src/tensor.rs	184	unmapped_traits	core_values::prelude_traits
+xiyiml::prelude::TensorIndex::clone	trait impl	src/tensor/indexing.rs	7	unmapped_traits	core_values::prelude_traits
+xiyiml::prelude::TensorIndex::fmt	trait impl	src/tensor/indexing.rs	7	unmapped_traits	core_values::prelude_traits
+xiyiml::profiler::CpuSort::clone	trait impl	src/profiler.rs	122	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::CpuSort::default	trait impl	src/profiler.rs	122	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::CpuSort::eq	trait impl	src/profiler.rs	122	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::CpuSort::fmt	trait impl	src/profiler.rs	122	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::MemoryAction::clone	trait impl	src/profiler.rs	67	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::MemoryAction::eq	trait impl	src/profiler.rs	67	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::MemoryAction::fmt	trait impl	src/profiler.rs	67	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::MemoryEvent::clone	trait impl	src/profiler.rs	73	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::MemoryEvent::fmt	trait impl	src/profiler.rs	73	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::MemorySummary::clone	trait impl	src/profiler.rs	88	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::MemorySummary::default	trait impl	src/profiler.rs	88	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::MemorySummary::fmt	trait impl	src/profiler.rs	88	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::OperationStats::clone	trait impl	src/profiler.rs	100	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::OperationStats::fmt	trait impl	src/profiler.rs	100	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::ProfileEvent::clone	trait impl	src/profiler.rs	51	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::ProfileEvent::fmt	trait impl	src/profiler.rs	51	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::ProfileReport::clone	trait impl	src/profiler.rs	111	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::ProfileReport::fmt	trait impl	src/profiler.rs	111	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::Profiler::fmt	trait impl	src/profiler.rs	238	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::ProfilerOptions::clone	trait impl	src/profiler.rs	22	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::ProfilerOptions::fmt	trait impl	src/profiler.rs	22	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::RecordGuard::default	trait impl	src/profiler.rs	337	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::RecordGuard::fmt	trait impl	src/profiler.rs	337	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::SourceLocation::clone	trait impl	src/profiler.rs	45	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::SourceLocation::fmt	trait impl	src/profiler.rs	45	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TableOptions::clone	trait impl	src/profiler.rs	130	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TableOptions::default	trait impl	src/profiler.rs	130	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TableOptions::fmt	trait impl	src/profiler.rs	130	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TensorMetadata::clone	trait impl	src/profiler.rs	40	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TensorMetadata::cmp	trait impl	src/profiler.rs	40	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TensorMetadata::eq	trait impl	src/profiler.rs	40	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TensorMetadata::fmt	trait impl	src/profiler.rs	40	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TensorMetadata::partial_cmp	trait impl	src/profiler.rs	40	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TraceEvent::clone	trait impl	src/profiler.rs	83	unmapped_traits	workflows::profiler_values
+xiyiml::profiler::TraceEvent::fmt	trait impl	src/profiler.rs	83	unmapped_traits	workflows::profiler_values
+xiyiml::quantization::ActivationQuantization::clone	trait impl	src/quantization/linear.rs	6	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::ActivationQuantization::fmt	trait impl	src/quantization/linear.rs	6	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::ConvertedLinear::clone	trait impl	src/nn/dynamic_quantization.rs	39	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::ConvertedLinear::eq	trait impl	src/nn/dynamic_quantization.rs	39	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::ConvertedLinear::fmt	trait impl	src/nn/dynamic_quantization.rs	39	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::DynamicLinearConfig::clone	trait impl	src/nn/dynamic_quantization.rs	13	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::DynamicLinearConfig::fmt	trait impl	src/nn/dynamic_quantization.rs	13	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::DynamicQuantizationReport::clone	trait impl	src/nn/dynamic_quantization.rs	46	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::DynamicQuantizationReport::default	trait impl	src/nn/dynamic_quantization.rs	46	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::DynamicQuantizationReport::eq	trait impl	src/nn/dynamic_quantization.rs	46	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::DynamicQuantizationReport::fmt	trait impl	src/nn/dynamic_quantization.rs	46	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::FakeQuantize::fmt	trait impl	src/quantization/observer.rs	357	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::MinMaxObserver::fmt	trait impl	src/quantization/observer.rs	82	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QatConvNd::fmt	trait impl	src/quantization/conv.rs	502	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QatLinear::fmt	trait impl	src/quantization/qat.rs	9	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizationParams::clone	trait impl	src/quantization.rs	31	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizationParams::eq	trait impl	src/quantization.rs	31	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizationParams::fmt	trait impl	src/quantization.rs	31	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizationScheme::clone	trait impl	src/quantization/observer.rs	4	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizationScheme::eq	trait impl	src/quantization/observer.rs	4	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizationScheme::fmt	trait impl	src/quantization/observer.rs	4	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizedConvNd::fmt	trait impl	src/quantization/conv.rs	169	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizedDType::clone	trait impl	src/quantization.rs	18	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizedDType::eq	trait impl	src/quantization.rs	18	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizedDType::fmt	trait impl	src/quantization.rs	18	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizedLinear::fmt	trait impl	src/quantization/linear.rs	27	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizedLinearRelu::fmt	trait impl	src/quantization/linear.rs	550	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizedTensor::clone	trait impl	src/quantization.rs	202	unmapped_traits	external_values::quantization_values
+xiyiml::quantization::QuantizedTensor::fmt	trait impl	src/quantization.rs	202	unmapped_traits	external_values::quantization_values
+xiyiml::random::Rng::clone	trait impl	src/random.rs	22	unmapped_traits	core_values::random_traits
+xiyiml::random::Rng::fmt	trait impl	src/random.rs	22	unmapped_traits	core_values::random_traits
+xiyiml::random::RngState::clone	trait impl	src/random.rs	5	unmapped_traits	core_values::random_traits
+xiyiml::random::RngState::eq	trait impl	src/random.rs	5	unmapped_traits	core_values::random_traits
+xiyiml::random::RngState::fmt	trait impl	src/random.rs	5	unmapped_traits	core_values::random_traits
+xiyiml::safetensors::SafeTensorFile::fmt	trait impl	src/safetensors/file.rs	27	unmapped_traits	external_values::safetensors_values
+xiyiml::safetensors::SafeTensorLimits::clone	trait impl	src/safetensors.rs	26	unmapped_traits	external_values::safetensors_values
+xiyiml::safetensors::SafeTensorLimits::fmt	trait impl	src/safetensors.rs	26	unmapped_traits	external_values::safetensors_values
+xiyiml::safetensors::SafeTensors::clone	trait impl	src/safetensors.rs	66	unmapped_traits	external_values::safetensors_values
+xiyiml::safetensors::SafeTensors::default	trait impl	src/safetensors.rs	66	unmapped_traits	external_values::safetensors_values
+xiyiml::safetensors::SafeTensors::fmt	trait impl	src/safetensors.rs	66	unmapped_traits	external_values::safetensors_values
+xiyiml::safetensors::TensorInfo::clone	trait impl	src/safetensors/file.rs	12	unmapped_traits	external_values::safetensors_values
+xiyiml::safetensors::TensorInfo::eq	trait impl	src/safetensors/file.rs	12	unmapped_traits	external_values::safetensors_values
+xiyiml::safetensors::TensorInfo::fmt	trait impl	src/safetensors/file.rs	12	unmapped_traits	external_values::safetensors_values
+xiyiml::scheduler::AnnealStrategy::clone	trait impl	src/scheduler/extended.rs	5	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::AnnealStrategy::eq	trait impl	src/scheduler/extended.rs	5	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::AnnealStrategy::fmt	trait impl	src/scheduler/extended.rs	5	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::CyclicConfig::clone	trait impl	src/scheduler/extended.rs	42	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::CyclicConfig::fmt	trait impl	src/scheduler/extended.rs	42	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::CyclicMode::clone	trait impl	src/scheduler/extended.rs	35	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::CyclicMode::fmt	trait impl	src/scheduler/extended.rs	35	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::LrScheduler::clone	trait impl	src/scheduler.rs	51	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::LrScheduler::fmt	trait impl	src/scheduler.rs	51	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::OneCycleConfig::clone	trait impl	src/scheduler/extended.rs	13	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::OneCycleConfig::fmt	trait impl	src/scheduler/extended.rs	13	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::Scheduler::load_state_dict	trait method	src/scheduler.rs	48	unmapped_workflows	scheduler_trait_replays_step_after_restoring_state
+xiyiml::scheduler::Scheduler::state_dict	trait method	src/scheduler.rs	47	unmapped_workflows	scheduler_trait_replays_step_after_restoring_state
+xiyiml::scheduler::Scheduler::step	trait method	src/scheduler.rs	46	unmapped_workflows	scheduler_trait_replays_step_after_restoring_state
+xiyiml::scheduler::SchedulerKind::clone	trait impl	src/scheduler.rs	7	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::SchedulerKind::eq	trait impl	src/scheduler.rs	7	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::SchedulerKind::fmt	trait impl	src/scheduler.rs	7	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::SchedulerState::clone	trait impl	src/scheduler.rs	26	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::SchedulerState::eq	trait impl	src/scheduler.rs	26	unmapped_traits	workflows::scheduler_values
+xiyiml::scheduler::SchedulerState::fmt	trait impl	src/scheduler.rs	26	unmapped_traits	workflows::scheduler_values
+xiyiml::signal::StftOptions::clone	trait impl	src/signal.rs	11	unmapped_traits	core_values::signal_traits
+xiyiml::signal::StftOptions::fmt	trait impl	src/signal.rs	11	unmapped_traits	core_values::signal_traits
+xiyiml::sparse::BscMatrix::block_shape	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::clone	trait impl	src/sparse/blocks.rs	357	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::BscMatrix::coalesce	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::dtype	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::fmt	trait impl	src/sparse/blocks.rs	357	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::BscMatrix::from_coo	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::from_dense	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::is_canonical	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::matmul	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::new	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::nnzb	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::shape	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::to_coo	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::to_csc	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::to_csr	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::to_dense	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BscMatrix::values	method	src/sparse/blocks.rs	426	unmapped_workflows	compressed_columns_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::block_shape	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::clone	trait impl	src/sparse/blocks.rs	352	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::BsrMatrix::coalesce	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::dtype	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::fmt	trait impl	src/sparse/blocks.rs	352	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::BsrMatrix::from_coo	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::from_dense	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::is_canonical	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::matmul	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::new	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::nnzb	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::shape	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::to_coo	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::to_csc	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::to_csr	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::to_dense	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::BsrMatrix::values	method	src/sparse/blocks.rs	425	unmapped_workflows	compressed_rows_preserve_values_and_gradient
+xiyiml::sparse::CooTensor::clone	trait impl	src/sparse.rs	51	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::CooTensor::fmt	trait impl	src/sparse.rs	51	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::CscMatrix::clone	trait impl	src/sparse/ops.rs	237	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::CscMatrix::fmt	trait impl	src/sparse/ops.rs	237	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::CsrMatrix::clone	trait impl	src/sparse.rs	268	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::CsrMatrix::fmt	trait impl	src/sparse.rs	268	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::RowSparseGradient::clone	trait impl	src/sparse/embedding.rs	12	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::RowSparseGradient::fmt	trait impl	src/sparse/embedding.rs	12	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdam::fmt	trait impl	src/sparse/embedding.rs	390	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamConfig::clone	trait impl	src/sparse/embedding.rs	335	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamConfig::eq	trait impl	src/sparse/embedding.rs	335	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamConfig::fmt	trait impl	src/sparse/embedding.rs	335	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamRowState::clone	trait impl	src/sparse/embedding.rs	372	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamRowState::eq	trait impl	src/sparse/embedding.rs	372	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamRowState::fmt	trait impl	src/sparse/embedding.rs	372	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamState::clone	trait impl	src/sparse/embedding.rs	378	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamState::eq	trait impl	src/sparse/embedding.rs	378	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseAdamState::fmt	trait impl	src/sparse/embedding.rs	378	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseEmbedding::clone	trait impl	src/sparse/embedding.rs	93	unmapped_traits	external_values::sparse_values
+xiyiml::sparse::SparseEmbedding::fmt	trait impl	src/sparse/embedding.rs	93	unmapped_traits	external_values::sparse_values
+xiyiml::tensor::DType::clone	trait impl	src/dtype.rs	4	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::DType::eq	trait impl	src/dtype.rs	4	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::DType::fmt	trait impl	src/dtype.rs	4	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::GradHookHandle::clone	trait impl	src/tensor.rs	188	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::GradientSpacing::clone	trait impl	src/tensor/calculus.rs	5	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::GradientSpacing::fmt	trait impl	src/tensor/calculus.rs	5	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::QuantileInterpolation::clone	trait impl	src/tensor/statistics.rs	5	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::QuantileInterpolation::eq	trait impl	src/tensor/statistics.rs	5	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::QuantileInterpolation::fmt	trait impl	src/tensor/statistics.rs	5	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::ScatterReduction::clone	trait impl	src/tensor/extensions.rs	5	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::ScatterReduction::eq	trait impl	src/tensor/extensions.rs	5	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::ScatterReduction::fmt	trait impl	src/tensor/extensions.rs	5	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::Tensor::clone	trait impl	src/tensor.rs	184	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::TensorIndex::clone	trait impl	src/tensor/indexing.rs	7	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::TensorIndex::fmt	trait impl	src/tensor/indexing.rs	7	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::UniqueResult::clone	trait impl	src/tensor/statistics.rs	13	unmapped_traits	core_values::tensor_traits
+xiyiml::tensor::UniqueResult::fmt	trait impl	src/tensor/statistics.rs	13	unmapped_traits	core_values::tensor_traits
+xiyiml::train::AveragingStrategy::clone	trait impl	src/train/averaging.rs	5	unmapped_traits	workflows::train_values
+xiyiml::train::AveragingStrategy::eq	trait impl	src/train/averaging.rs	5	unmapped_traits	workflows::train_values
+xiyiml::train::AveragingStrategy::fmt	trait impl	src/train/averaging.rs	5	unmapped_traits	workflows::train_values
+xiyiml::train::BatchSource::epoch	trait method	src/train/input.rs	191	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::train::BatchSource::schema	trait method	src/train/input.rs	190	unmapped_workflows	data_traits_preserve_order_and_replay_minibatches
+xiyiml::train::BatchSourceState::clone	trait impl	src/train/input.rs	15	unmapped_traits	workflows::train_values
+xiyiml::train::BatchSourceState::eq	trait impl	src/train/input.rs	15	unmapped_traits	workflows::train_values
+xiyiml::train::BatchSourceState::fmt	trait impl	src/train/input.rs	15	unmapped_traits	workflows::train_values
+xiyiml::train::BestSnapshot::clone	trait impl	src/train.rs	149	unmapped_traits	workflows::train_values
+xiyiml::train::BestSnapshot::eq	trait impl	src/train.rs	149	unmapped_traits	workflows::train_values
+xiyiml::train::EpochMetrics::clone	trait impl	src/train.rs	120	unmapped_traits	workflows::train_values
+xiyiml::train::EpochMetrics::fmt	trait impl	src/train.rs	120	unmapped_traits	workflows::train_values
+xiyiml::train::FitOptions::fmt	trait impl	src/train.rs	562	unmapped_traits	workflows::train_values
+xiyiml::train::History::clone	trait impl	src/train.rs	129	unmapped_traits	workflows::train_values
+xiyiml::train::History::default	trait impl	src/train.rs	129	unmapped_traits	workflows::train_values
+xiyiml::train::History::fmt	trait impl	src/train.rs	129	unmapped_traits	workflows::train_values
+xiyiml::train::MapBatchSource::fmt	trait impl	src/train/input.rs	293	unmapped_traits	workflows::train_values
+xiyiml::train::Metrics::clone	trait impl	src/train.rs	34	unmapped_traits	workflows::train_values
+xiyiml::train::Metrics::fmt	trait impl	src/train.rs	34	unmapped_traits	workflows::train_values
+xiyiml::train::ModelAverager::fmt	trait impl	src/train/averaging.rs	10	unmapped_traits	workflows::train_values
+xiyiml::train::ParallelBatchSource::fmt	trait impl	src/train/input.rs	355	unmapped_traits	workflows::train_values
+xiyiml::train::ReplayableIterableSource::fmt	trait impl	src/train/input.rs	422	unmapped_traits	workflows::train_values
+xiyiml::train::SchedulerInterval::clone	trait impl	src/train.rs	547	unmapped_traits	workflows::train_values
+xiyiml::train::SchedulerInterval::default	trait impl	src/train.rs	547	unmapped_traits	workflows::train_values
+xiyiml::train::SchedulerInterval::eq	trait impl	src/train.rs	547	unmapped_traits	workflows::train_values
+xiyiml::train::SchedulerInterval::fmt	trait impl	src/train.rs	547	unmapped_traits	workflows::train_values
+xiyiml::train::StepLr::clone	trait impl	src/train.rs	41	unmapped_traits	workflows::train_values
+xiyiml::train::StepLr::fmt	trait impl	src/train.rs	41	unmapped_traits	workflows::train_values
+xiyiml::train::Task::clone	trait impl	src/train.rs	27	unmapped_traits	workflows::train_values
+xiyiml::train::Task::eq	trait impl	src/train.rs	27	unmapped_traits	workflows::train_values
+xiyiml::train::Task::fmt	trait impl	src/train.rs	27	unmapped_traits	workflows::train_values
+xiyiml::train::TrainConfig::clone	trait impl	src/train.rs	57	unmapped_traits	workflows::train_values
+xiyiml::train::TrainConfig::fmt	trait impl	src/train.rs	57	unmapped_traits	workflows::train_values
+xiyiml::train::TrainerAmp::fmt	trait impl	src/train/amp.rs	93	unmapped_traits	workflows::train_values
+xiyiml::train::TrainerAmpState::clone	trait impl	src/train/amp.rs	17	unmapped_traits	workflows::train_values
+xiyiml::train::TrainerAmpState::eq	trait impl	src/train/amp.rs	17	unmapped_traits	workflows::train_values
+xiyiml::train::TrainerAmpState::fmt	trait impl	src/train/amp.rs	17	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingCallback::call	trait method	src/train.rs	555	weight_workflow	trainer_exports_successful_step_epoch_and_best_validation_weights
+xiyiml::train::TrainingControl::clone	trait impl	src/train.rs	522	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingControl::eq	trait impl	src/train.rs	522	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingControl::fmt	trait impl	src/train.rs	522	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingEvent::clone	trait impl	src/train.rs	534	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingEvent::fmt	trait impl	src/train.rs	534	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingEventKind::clone	trait impl	src/train.rs	527	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingEventKind::fmt	trait impl	src/train.rs	527	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingState::clone	trait impl	src/train.rs	137	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingState::default	trait impl	src/train.rs	137	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingState::eq	trait impl	src/train.rs	137	unmapped_traits	workflows::train_values
+xiyiml::train::TrainingState::fmt	trait impl	src/train.rs	137	unmapped_traits	workflows::train_values
+xiyiml::train::WeightCheckpoint::fmt	trait impl	src/train/weights.rs	15	unmapped_traits	workflows::train_values

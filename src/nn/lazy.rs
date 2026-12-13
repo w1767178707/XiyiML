@@ -5,7 +5,9 @@ use super::{
     InstanceNorm3d, Linear, Module, checked_elements, validate_rng_schema,
 };
 use crate::{
-    DType, Error, Result, Tensor, no_grad,
+    DType, Error, Result, Tensor,
+    func::FunctionalState,
+    no_grad,
     random::{Rng, RngState},
 };
 use std::{
@@ -235,14 +237,6 @@ impl Spec {
             }
         })
     }
-    fn run(&self, module: &dyn Module, input: &Tensor) -> Result<Tensor> {
-        if let Self::Conv(config) = self
-            && input.ndim() == config.kernel_size.len() + 1
-        {
-            return module.forward(&input.unsqueeze(0)?)?.squeeze(Some(0));
-        }
-        module.forward(input)
-    }
 }
 
 #[derive(Debug)]
@@ -295,27 +289,33 @@ impl LazyCore {
             .into_iter()
             .map(|(n, t)| (n, t.copy()))
             .collect();
-        no_grad(|| self.spec.run(module.as_ref(), input))?;
+        no_grad(|| module.forward(input))?;
         // Validation is local: materialize does not count a training minibatch
         // or move running statistics. First forward updates them normally.
         module.load_state_dict(&initial)?;
         self.commit(module, rng, features);
         Ok(())
     }
-    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+    fn forward(&self, input: &Tensor, state: Option<&FunctionalState<'_>>) -> Result<Tensor> {
         if self.initialized() {
             let features = self.spec.inferred(input)?;
             if Some(features) != self.inferred.get() {
                 return Err(invalid("lazy layer input feature/channel count changed"));
             }
             let borrow = self.inner.borrow();
-            return self.spec.run(
-                borrow.as_ref().expect("materialized module").as_ref(),
-                input,
-            );
+            let module = borrow.as_ref().expect("materialized module");
+            return match state {
+                Some(state) => module.forward_with_state(input, state),
+                None => module.forward(input),
+            };
+        }
+        if state.is_some() {
+            return Err(invalid(
+                "materialize the lazy layer before functional forward",
+            ));
         }
         let (module, rng, features) = self.candidate(input)?;
-        let output = self.spec.run(module.as_ref(), input)?;
+        let output = module.forward(input)?;
         self.commit(module, rng, features);
         Ok(output)
     }
@@ -416,7 +416,14 @@ macro_rules! module {
     ($name:ident) => {
         impl Module for $name {
             fn forward(&self, input: &Tensor) -> Result<Tensor> {
-                self.0.forward(input)
+                self.0.forward(input, None)
+            }
+            fn forward_with_state(
+                &self,
+                input: &Tensor,
+                state: &FunctionalState<'_>,
+            ) -> Result<Tensor> {
+                self.0.forward(input, Some(state))
             }
             fn parameters(&self) -> Vec<Tensor> {
                 self.0.parameters()

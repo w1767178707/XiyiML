@@ -292,6 +292,14 @@ pub struct MultiheadAttention {
     training: bool,
 }
 impl MultiheadAttention {
+    pub fn num_heads(&self) -> usize {
+        self.heads
+    }
+
+    pub fn num_kv_heads(&self) -> usize {
+        self.kv_heads
+    }
+
     pub fn new(embed_dim: usize, heads: usize, dropout: f64, rng: &mut Rng) -> Result<Self> {
         Self::with_config(
             MultiheadAttentionConfig {
@@ -824,6 +832,10 @@ pub struct TransformerEncoderLayer {
     training: bool,
 }
 impl TransformerEncoderLayer {
+    pub fn config(&self) -> &TransformerConfig {
+        &self.config
+    }
+
     pub fn new(config: TransformerConfig, rng: &mut Rng) -> Result<Self> {
         let c = &config;
         Ok(Self {
@@ -1042,6 +1054,10 @@ pub struct DecoderMasks<'a> {
     pub causal: bool,
 }
 impl TransformerDecoderLayer {
+    pub fn config(&self) -> &TransformerConfig {
+        &self.config
+    }
+
     pub fn new(config: TransformerConfig, rng: &mut Rng) -> Result<Self> {
         let c = &config;
         Ok(Self {

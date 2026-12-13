@@ -1,6 +1,6 @@
 [package]
 name = "xiyiml-core"
-version = "0.1.2-alpha"
+version = "0.1.3-alpha"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
