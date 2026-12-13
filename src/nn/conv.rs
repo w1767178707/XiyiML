@@ -386,7 +386,12 @@ pub struct AvgPool2d {
 }
 impl AvgPool2d {
     pub fn pool_config(&self) -> ([usize; 2], [usize; 2], [usize; 2], bool) {
-        (self.kernel, self.stride, self.padding, self.count_include_pad)
+        (
+            self.kernel,
+            self.stride,
+            self.padding,
+            self.count_include_pad,
+        )
     }
 
     pub fn new(kernel: [usize; 2], stride: [usize; 2], padding: [usize; 2]) -> Result<Self> {
