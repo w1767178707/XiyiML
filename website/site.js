@@ -2,11 +2,11 @@
   "use strict";
   const root = document.documentElement;
   const repository = "https://github.com/w1767178707/XiyiML";
-  const version = "0.1.3-alpha";
+  const version = root.querySelector('meta[name="version"]').content;
   const prefix = `xiyiml-${version}`;
   const win = `${prefix}-windows-x86_64`;
   const linux = `${prefix}-linux-x86_64`;
-  const deb = "xiyiml_0.1.3.alpha-1_amd64.deb";
+  const deb = `xiyiml_${version.replace("-", ".")}-1_amd64.deb`;
   const source = `${prefix}-source.zip`;
   const power = '& $xiyi ';
   const shell = '"$xiyi" ';
@@ -40,7 +40,7 @@
   };
   const sourceRecipe = {
     file: source, label: ["下载源码 ZIP", "Download source ZIP"],
-    prompt: ["安装 Rust 1.100.1 和系统链接器。解压源码 ZIP，在含 Cargo.toml 的根目录运行。", "Install Rust 1.100.1 and a system linker. Extract the source ZIP and run these commands beside its Cargo.toml."],
+    prompt: ["安装 Rust 和系统链接器。解压源码 ZIP，在含 Cargo.toml 的根目录运行。", "Install Rust and a system linker. Extract the source ZIP and run these commands beside its Cargo.toml."],
     commands: demo(cargo)
   };
   const select = selector => document.querySelector(selector);
@@ -59,6 +59,8 @@
     const recipe = route === "source" ? sourceRecipe : build[route][os];
     select("#instructions").textContent = pick(recipe.prompt);
     select("#commands").textContent = recipe.commands.join("\n");
+    const cli = route === "source" ? cargo : os === "windows" ? power : route === "portable" ? shell : "xiyiml ";
+    select("#project-commands").textContent = cli + "new my-model\ncd my-model\ncargo run --offline";
     const file = select("#route-file");
     file.textContent = pick(recipe.label);
     file.href = repository + "/releases/download/v" + version + "/" + recipe.file;
@@ -105,7 +107,9 @@
     if (target?.classList.contains("experiment")) target.open = true;
   };
   window.addEventListener("hashchange", reveal);
-  select("#denoise-link").addEventListener("click", () => { select("#run-denoise").open = true; });
+  for (const link of document.querySelectorAll('a[href^="#run-"]')) {
+    link.addEventListener("click", () => { document.querySelector(link.hash).open = true; });
+  }
   reveal();
   for (const button of document.querySelectorAll(".copy")) {
     const block = button.closest(".command-pane, .recipe");

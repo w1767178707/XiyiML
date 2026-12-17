@@ -42,6 +42,11 @@ impl ImageDataset {
         self.labels.is_empty()
     }
 
+    /// Borrow unnormalized grayscale pixels in sample order and their class labels.
+    pub fn as_bytes(&self) -> (&[u8], &[u8]) {
+        (&self.pixels, &self.labels)
+    }
+
     /// Image dimensions in (height, width) order.
     pub fn dimensions(&self) -> (usize, usize) {
         (self.height, self.width)

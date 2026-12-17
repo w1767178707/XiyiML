@@ -8,6 +8,22 @@ use xiyiml::{
     },
 };
 #[test]
+fn monitored_frame_layers_share_parameters_but_never_reuse_replicas() -> Result<()> {
+    let linear = nn::Linear::new(2, 1, true, &mut xiyiml::random::Rng::new(7))?;
+    let weight = linear.weight.id();
+    let frames = xiyiml::snn::layer::SeqToAnn::new(linear);
+    assert!(frames.reusable_inference_replica());
+    let monitor = Monitor::new(2)?;
+    let observed = monitor.wrap("linear", frames);
+    assert!(!observed.reusable_inference_replica());
+    assert_eq!(observed.named_parameters()[0].1.id(), weight);
+    let x = Tensor::ones(&[1, 2, 2])?;
+    no_grad(|| observed.forward(&x))?;
+    assert_eq!(monitor.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn statistics_only_capture_records_time_major_counts_without_taps() -> Result<()> {
     let m = Monitor::with_capture(2, Capture::STATISTICS_ONLY)?;
     let x = Tensor::parameter(vec![1., 2., 0., 1., 0., 0.], [3, 2])?;

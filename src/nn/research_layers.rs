@@ -120,6 +120,44 @@ impl Bilinear {
                 "bilinear inputs/parameters have incompatible shapes or dtypes".into(),
             ));
         }
+        if matches!(x.dtype(), crate::DType::F32 | crate::DType::F64)
+            && self.in1 != 0
+            && self.in2 != 0
+            && self.out != 0
+            && x.numel() != 0
+        {
+            let (a, b, o) = (self.in1, self.in2, self.out);
+            let rows = x.numel() / a;
+            let mut shape = xs;
+            *shape.last_mut().unwrap() = o;
+            let left = x.reshape(&[rows, a, 1])?;
+            // Contract the larger axis with GEMM. The remaining batched product
+            // keeps the temporary at rows * in1 * min(in2, out) elements.
+            let result = if b <= o {
+                let xy = crate::amp::disabled(|| left.matmul(&y.reshape(&[rows, 1, b])?))?;
+                crate::cpu::linear::affine(
+                    &xy.reshape(&[rows, a * b])?,
+                    &self.weight.reshape(&[o, a * b])?,
+                    self.bias.as_ref(),
+                    None,
+                )?
+            } else {
+                let projected = crate::cpu::linear::affine(
+                    &y.reshape(&[rows, b])?,
+                    &self.weight.reshape(&[o * a, b])?,
+                    None,
+                    None,
+                )?;
+                let result =
+                    crate::amp::disabled(|| projected.reshape(&[rows, o, a])?.matmul(&left))?
+                        .reshape(&[rows, o])?;
+                match &self.bias {
+                    Some(bias) => result.add(bias)?,
+                    None => result,
+                }
+            };
+            return result.reshape(&shape);
+        }
         let output = Tensor::einsum(
             "...i,oij,...j->...o",
             &[x.clone(), self.weight.clone(), y.clone()],
@@ -164,6 +202,10 @@ pub struct LocalResponseNorm {
     k: f64,
 }
 impl LocalResponseNorm {
+    pub fn config(&self) -> (usize, f64, f64, f64) {
+        (self.size, self.alpha, self.beta, self.k)
+    }
+
     pub fn new(size: usize, alpha: f64, beta: f64, k: f64) -> Result<Self> {
         if size == 0
             || !alpha.is_finite()
@@ -225,6 +267,10 @@ pub struct RRelu {
     training: bool,
 }
 impl RRelu {
+    pub fn bounds(&self) -> (f64, f64) {
+        (self.lower, self.upper)
+    }
+
     pub fn new(lower: f64, upper: f64, seed: u64) -> Result<Self> {
         if !lower.is_finite() || !upper.is_finite() || lower < 0.0 || lower > upper {
             return Err(Error::InvalidArgument(

@@ -1,4 +1,6 @@
 /target/
+/crates/xiyiml-gpu/target/
+/digits-gpu.safetensors
 /artifacts/
 /data/
 /runs/

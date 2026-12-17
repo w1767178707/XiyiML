@@ -87,6 +87,10 @@ impl DsrNeuron {
         result.leak = Some((tau, delta_t));
         Ok(result)
     }
+    /// Static dynamics, with optional LIF (tau, delta_t). The threshold lives in the parameter tensor.
+    pub fn dynamics(&self) -> (DsrConfig, Option<(f64, f64)>) {
+        (self.config, self.leak)
+    }
     fn weights(&self) -> Vec<f64> {
         let steps = self.config.steps;
         (0..steps)

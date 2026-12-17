@@ -8,13 +8,24 @@ pub(crate) enum ContiguousUpdate {
 }
 
 impl Tensor {
+    pub(crate) fn can_swap_update(&self) -> bool {
+        self.0.offset == 0
+            && self.is_contiguous()
+            && match &*self.0.storage.data.borrow() {
+                Buffer::F32(v) => v.len() == self.numel(),
+                Buffer::F64(v) => v.len() == self.numel(),
+                _ => false,
+            }
+    }
+
     /// Stage a plain SGD update directly from contiguous storage and its gradient.
     /// The optimizer has checked that the dtype is F32 or F64.
     pub(crate) fn stage_contiguous_sgd(
         &self,
         rate: f64,
         decay: f64,
-    ) -> Result<Option<ContiguousUpdate>> {
+        candidate: &mut ContiguousUpdate,
+    ) -> Result<bool> {
         if !self.is_leaf() || !self.requires_grad() {
             return Err(Error::InvalidArgument(
                 "parameter is not a finite trainable leaf".into(),
@@ -23,7 +34,7 @@ impl Tensor {
         let gradient = self.0.grad.borrow();
         let Some(gradient) = gradient.as_deref() else {
             return if self.all_finite() {
-                Ok(None)
+                Ok(false)
             } else {
                 Err(Error::InvalidArgument(
                     "parameter is not a finite trainable leaf".into(),
@@ -39,24 +50,20 @@ impl Tensor {
         let span = start..start + gradient.len();
         let storage = self.0.storage.data.borrow();
         let update = |v: f64, g: f64| v - rate * (g + decay * v);
-        let (candidate, finite) = match &*storage {
+        let finite = match &*storage {
             Buffer::F32(values) => {
-                let out: Vec<f32> = values[span]
-                    .iter()
-                    .zip(gradient)
-                    .map(|(&v, &g)| update(f64::from(v), g) as f32)
-                    .collect();
-                let finite = out.iter().fold(true, |valid, x| valid & x.is_finite());
-                (ContiguousUpdate::F32(out), finite)
+                let out = candidate.f32_buffer(gradient.len());
+                for ((dst, &v), &g) in out.iter_mut().zip(&values[span]).zip(gradient) {
+                    *dst = update(f64::from(v), g) as f32;
+                }
+                out.iter().fold(true, |valid, x| valid & x.is_finite())
             }
             Buffer::F64(values) => {
-                let out: Vec<f64> = values[span]
-                    .iter()
-                    .zip(gradient)
-                    .map(|(&v, &g)| update(v, g))
-                    .collect();
-                let finite = out.iter().fold(true, |valid, x| valid & x.is_finite());
-                (ContiguousUpdate::F64(out), finite)
+                let out = candidate.f64_buffer(gradient.len());
+                for ((dst, &v), &g) in out.iter_mut().zip(&values[span]).zip(gradient) {
+                    *dst = update(v, g);
+                }
+                out.iter().fold(true, |valid, x| valid & x.is_finite())
             }
             _ => unreachable!("contiguous SGD requires F32 or F64"),
         };
@@ -73,18 +80,46 @@ impl Tensor {
             };
             return Err(Error::InvalidArgument(message.into()));
         }
-        Ok(Some(candidate))
+        Ok(true)
+    }
+}
+
+impl Default for ContiguousUpdate {
+    fn default() -> Self {
+        Self::F64(Vec::new())
     }
 }
 
 impl ContiguousUpdate {
+    pub(crate) fn f32_buffer(&mut self, len: usize) -> &mut [f32] {
+        if !matches!(self, Self::F32(_)) {
+            *self = Self::F32(Vec::new());
+        }
+        let Self::F32(values) = self else {
+            unreachable!()
+        };
+        values.resize(len, 0.);
+        values
+    }
+
+    pub(crate) fn f64_buffer(&mut self, len: usize) -> &mut [f64] {
+        if !matches!(self, Self::F64(_)) {
+            *self = Self::F64(Vec::new());
+        }
+        let Self::F64(values) = self else {
+            unreachable!()
+        };
+        values.resize(len, 0.);
+        values
+    }
+
     /// The caller commits in parameter order, including overlapping aliases.
-    pub(crate) fn commit(self, tensor: &Tensor) {
-        fn write<T: Copy>(target: &mut Vec<T>, start: usize, values: Vec<T>) {
+    pub(crate) fn commit(&mut self, tensor: &Tensor) {
+        fn write<T: Copy>(target: &mut Vec<T>, start: usize, values: &mut Vec<T>) {
             if start == 0 && target.len() == values.len() {
-                *target = values;
+                std::mem::swap(target, values);
             } else if !values.is_empty() {
-                target[start..start + values.len()].copy_from_slice(&values);
+                target[start..start + values.len()].copy_from_slice(values);
             }
         }
         let mut target = tensor.0.storage.data.borrow_mut();

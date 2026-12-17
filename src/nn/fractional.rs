@@ -30,14 +30,33 @@ impl<const D: usize> FractionalPoolOutput<D> {
         }
         Ok(())
     }
-    fn dimensions(&self, input: &[usize; D]) -> Result<[usize; D]> {
+    /// Resolve the spatial output size and check the native 2D/3D window limit.
+    pub fn dimensions(&self, input: &[usize; D], kernel: &[usize; D]) -> Result<[usize; D]> {
         self.validate()?;
-        Ok(match self {
+        if !matches!(D, 2 | 3) || kernel.contains(&0) {
+            return Err(invalid(
+                "fractional pooling requires a positive 2D or 3D kernel",
+            ));
+        }
+        let output = match self {
             Self::Size(size) => *size,
             Self::Ratio(ratios) => {
                 std::array::from_fn(|i| (input[i] as f64 * ratios[i]).floor() as usize)
             }
-        })
+        };
+        for i in 0..D {
+            // PyTorch CPU's 3D kernel uses strict <, whereas its 2D kernel uses <=.
+            let extent = output[i] as u128 + kernel[i] as u128 - 1;
+            if kernel[i] > input[i]
+                || extent > input[i] as u128
+                || D == 3 && extent == input[i] as u128
+            {
+                return Err(invalid(
+                    "fractional pooling output plus kernel exceeds the native spatial limit",
+                ));
+            }
+        }
+        Ok(output)
     }
 }
 
@@ -73,19 +92,7 @@ fn geometry<const D: usize>(
     let channels = shape[offset];
     let batch = if unbatched { 1 } else { shape[0] };
     let spatial = std::array::from_fn(|i| shape[offset + 1 + i]);
-    let output = output.dimensions(&spatial)?;
-    for i in 0..D {
-        // PyTorch CPU's 3D kernel uses strict <, whereas its 2D kernel uses <=.
-        let extent = output[i] as u128 + kernel[i] as u128 - 1;
-        if kernel[i] > spatial[i]
-            || extent > spatial[i] as u128
-            || D == 3 && extent == spatial[i] as u128
-        {
-            return Err(invalid(
-                "fractional pooling output plus kernel exceeds the native spatial limit",
-            ));
-        }
-    }
+    let output = output.dimensions(&spatial, kernel)?;
     let mut output_shape = shape[..offset + 1].to_vec();
     output_shape.extend(output);
     Ok(Geometry {
@@ -324,6 +331,12 @@ macro_rules! fractional_layer {
             pub fn forward_with_indices(&self, input: &Tensor) -> Result<(Tensor, Tensor)> {
                 self.inner.forward_with_indices(input)
             }
+            pub fn kernel_size(&self) -> [usize; $d] {
+                self.inner.kernel
+            }
+            pub fn output_spec(&self) -> FractionalPoolOutput<$d> {
+                self.inner.output
+            }
             pub fn forward_with_samples(
                 &self,
                 input: &Tensor,
@@ -384,6 +397,10 @@ pub struct ChannelShuffle {
     groups: usize,
 }
 impl ChannelShuffle {
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+
     pub fn new(groups: usize) -> Result<Self> {
         if groups == 0 {
             return Err(invalid("channel shuffle groups must be positive"));

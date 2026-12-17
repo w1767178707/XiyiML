@@ -433,6 +433,13 @@ impl EventBatches<'_> {
         Some(first..self.next)
     }
     fn load(&mut self, range: Range<usize>) -> Result<(Tensor, Tensor)> {
+        if self.dtype == DType::F32 {
+            self.load_counts::<f32>(range)
+        } else {
+            self.load_counts::<f64>(range)
+        }
+    }
+    fn load_counts<T: FrameValue>(&mut self, range: Range<usize>) -> Result<(Tensor, Tensor)> {
         let n = range.len();
         let mut shape = [0; 4];
         let mut labels = Vec::with_capacity(n);
@@ -452,11 +459,11 @@ impl EventBatches<'_> {
                         .into(),
                 ));
             }
-            bins.accumulate(&mut data[i * len..(i + 1) * len], dtype)?;
+            T::accumulate(&bins, &mut data[i * len..(i + 1) * len], dtype)?;
         }
         let [t, c, h, w] = shape;
         Ok((
-            Tensor::new_with_dtype(data, [n, t, c, h, w], self.dtype)?,
+            T::tensor(data, [n, t, c, h, w], self.dtype)?,
             Tensor::from_i64(labels, [n])?,
         ))
     }
@@ -479,15 +486,25 @@ impl std::iter::FusedIterator for EventBatches<'_> {}
 pub struct PaddedEventBatches<'a>(EventBatches<'a>);
 impl PaddedEventBatches<'_> {
     fn load(&mut self, range: Range<usize>) -> Result<(Tensor, Tensor, Tensor)> {
+        if self.0.dtype == DType::F32 {
+            self.load_counts::<f32>(range)
+        } else {
+            self.load_counts::<f64>(range)
+        }
+    }
+    fn load_counts<T: FrameValue>(
+        &mut self,
+        range: Range<usize>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let n = range.len();
         let dtype = self.0.dtype;
         let mut labels = Vec::with_capacity(n);
         let mut lengths = Vec::with_capacity(n);
         let mut data = Vec::new();
         let mut shape = [0; 4];
-        let grow = |v: &mut Vec<f64>, extra: usize| -> Result<()> {
+        let grow = |v: &mut Vec<T>, extra: usize| -> Result<()> {
             v.try_reserve(extra).map_err(|_| invalid())?;
-            v.resize(v.len() + extra, 0.);
+            v.resize(v.len() + extra, T::default());
             Ok(())
         };
         for j in range {
@@ -501,7 +518,7 @@ impl PaddedEventBatches<'_> {
             lengths.push(bins.shape[0] as i64);
             let at = data.len();
             grow(&mut data, len)?;
-            bins.accumulate(&mut data[at..], dtype)?;
+            T::accumulate(&bins, &mut data[at..], dtype)?;
         }
         // Move packed samples backwards once so overlapping source regions remain valid.
         let [t, c, h, w] = shape;
@@ -520,12 +537,12 @@ impl PaddedEventBatches<'_> {
                 if end - len != at {
                     data.copy_within(end - len..end, at);
                 }
-                data[at + len..at + stride].fill(0.);
+                data[at + len..at + stride].fill(T::default());
                 end -= len;
             }
         }
         Ok((
-            Tensor::new_with_dtype(data, [n, t, c, h, w], dtype)?,
+            T::tensor(data, [n, t, c, h, w], dtype)?,
             Tensor::from_i64(labels, [n])?,
             Tensor::from_i64(lengths, [n])?,
         ))

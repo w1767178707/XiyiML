@@ -1,14 +1,14 @@
 //! CPU affine map over the final dimension. Each lane accumulates one output in
 //! input-feature order, so vectorization across lanes preserves dot-product order.
-use crate::{DType, Error, Result, Tensor, is_grad_enabled};
+use crate::{DType, Error, Result, Tensor, is_grad_enabled, tensor::JoinGradients};
 use std::{
     array,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt,
     sync::{Arc, OnceLock},
 };
 mod single;
-mod workers;
+pub(crate) mod workers;
 
 const LANES: usize = 8;
 // An AVX vector holds four doubles. A wider row tile can stay in registers
@@ -36,15 +36,122 @@ fn panel_product<const R: usize, const EXACT_FMA: bool>(
     left: &[[f64; R]],
     panel: &[[f64; LANES]],
 ) -> [[f64; LANES]; R] {
-    let mut sums = [[0.0; LANES]; R];
-    for (values, weights) in left.iter().zip(panel) {
-        for (sum, &v) in sums.iter_mut().zip(values) {
-            for (cell, &w) in sum.iter_mut().zip(weights) {
-                *cell = accumulate::<EXACT_FMA>(*cell, v, w);
+    panel_accumulate::<R, EXACT_FMA>(left, panel, [[0.0; LANES]; R])
+}
+
+#[inline(always)]
+fn panel_accumulate<const R: usize, const EXACT_FMA: bool>(
+    left: &[[f64; R]],
+    panel: &[[f64; LANES]],
+    mut sums: [[f64; LANES]; R],
+) -> [[f64; LANES]; R] {
+    // Keep fixed array extents visible to LLVM even with LTO disabled.
+    for p in 0..left.len().min(panel.len()) {
+        for i in 0..R {
+            for j in 0..LANES {
+                sums[i][j] = accumulate::<EXACT_FMA>(sums[i][j], left[p][i], panel[p][j]);
             }
         }
     }
     sums
+}
+
+// A 64-byte panel row streams through the cache once for several register
+// tiles. Keep the full K dimension intact so every dot retains its order.
+fn block_panels(k: usize, n: usize) -> bool {
+    cfg!(target_feature = "fma") && (256..=2048).contains(&k) && n >= 256 && k * n >= 131_072
+}
+
+fn blocked<T: Copy + Default + From<f32>, U, const R: usize, const L: usize>(
+    x: &[f32],
+    panels: (&[[T; L]], &[[T; L]]),
+    out: &mut [U],
+    [k, n]: [usize; 2],
+    transposed: Option<(usize, usize)>,
+    product: impl Fn(&[[T; R]], &[[T; L]]) -> [[T; L]; R],
+    store: impl Fn(&mut [U], [T; L], usize),
+) {
+    if out.is_empty() {
+        return;
+    }
+    let (bytes, limit) = if size_of::<T>() == 4 {
+        (512 * 1024, 12)
+    } else {
+        (256 * 1024, 8)
+    };
+    let block = (bytes / (size_of::<T>() * R * k))
+        .clamp(1, limit)
+        .min((out.len() / n).div_ceil(R));
+    let mut left = vec![[T::default(); R]; block * k];
+    for (part, dest) in out.chunks_mut(block * R * n).enumerate() {
+        let rows = dest.len() / n;
+        let tiles = &mut left[..rows.div_ceil(R) * k];
+        for (i, tile) in tiles.chunks_exact_mut(k).enumerate() {
+            let first = (part * block + i) * R;
+            let count = R.min(rows - i * R);
+            if let Some((offset, stride)) = transposed {
+                let start = offset + first;
+                for (dst, src) in tile.iter_mut().zip(x.chunks_exact(stride)) {
+                    for (a, &v) in dst.iter_mut().zip(&src[start..start + count]) {
+                        *a = T::from(v);
+                    }
+                }
+            } else {
+                for (i, row) in x[first * k..(first + count) * k]
+                    .chunks_exact(k)
+                    .enumerate()
+                {
+                    for (value, &v) in tile.iter_mut().zip(row) {
+                        value[i] = T::from(v);
+                    }
+                }
+            }
+        }
+        let (full, tail) = panels;
+        for (j, panel) in full.chunks_exact(k).chain(tail.chunks_exact(k)).enumerate() {
+            let start = j * L;
+            let end = (start + L).min(n);
+            for (tile, rows) in tiles.chunks_exact(k).zip(dest.chunks_mut(R * n)) {
+                let sums = product(tile, panel);
+                for (row, sum) in rows.chunks_exact_mut(n).zip(sums) {
+                    store(&mut row[start..end], sum, start);
+                }
+            }
+        }
+    }
+}
+
+pub(super) enum MatmulPanel {
+    Wide(Packed),
+    Single(single::Packed),
+}
+
+impl MatmulPanel {
+    pub(super) fn new(rhs: &[f32], k: usize, n: usize, single: bool) -> Self {
+        if single {
+            Self::Single(single::Packed::pack::<false>(rhs, k, n))
+        } else {
+            Self::Wide(Packed::from_rows(rhs, k, n))
+        }
+    }
+
+    pub(super) fn refill(&mut self, rhs: &[f32]) {
+        match self {
+            Self::Single(p) => p.refill::<false>(rhs),
+            Self::Wide(p) => p.refill_rows(rhs),
+        }
+    }
+
+    pub(super) fn apply(&self, x: &[f32], out: &mut [f32]) {
+        match self {
+            Self::Single(p) => p.run(x, out),
+            Self::Wide(p) => p.run_f32_output(x, out, None),
+        }
+    }
+
+    pub(super) fn uncached_single(rhs: &[f32], k: usize, n: usize, x: &[f32], out: &mut [f32]) {
+        single::Packed::with_rows(rhs, k, n, |p| p.run(x, out));
+    }
 }
 
 pub(super) struct Packed {
@@ -55,6 +162,10 @@ pub(super) struct Packed {
     inputs: usize,
     outputs: usize,
     finite: OnceLock<bool>,
+}
+
+thread_local! {
+    static GRAD_PANEL: Cell<Vec<[f64; LANES]>> = const { Cell::new(Vec::new()) };
 }
 
 // Copy contiguous lane groups for a row-major RHS, or transpose a small
@@ -69,7 +180,7 @@ fn pack_row_panels<T: Copy + Into<U>, U: Copy, const L: usize>(
     for column in (0..full).step_by(L) {
         packed.extend(rhs.chunks_exact(outputs).map(|row| {
             let values: &[T; L] = row[column..column + L].try_into().expect("full panel");
-            values.map(Into::into)
+            array::from_fn(|i| values[i].into())
         }));
     }
 }
@@ -83,8 +194,11 @@ fn pack_weight_panels<T: Copy + Into<U>, U: Copy, const L: usize>(
     for block in weights[..full * inputs].chunks_exact(L * inputs) {
         let rows: [&[T]; L] = array::from_fn(|r| &block[r * inputs..(r + 1) * inputs]);
         for start in (0..inputs / BLOCK * BLOCK).step_by(BLOCK) {
-            let chunk: [&[T; BLOCK]; L] =
-                rows.map(|row| row[start..start + BLOCK].try_into().expect("full block"));
+            let chunk: [&[T; BLOCK]; L] = array::from_fn(|r| {
+                rows[r][start..start + BLOCK]
+                    .try_into()
+                    .expect("full block")
+            });
             packed.extend((0..BLOCK).map(|p| array::from_fn(|r| chunk[r][p].into())));
         }
         let tail = inputs / BLOCK * BLOCK;
@@ -128,33 +242,50 @@ impl Packed {
     // Pack a conventional [inputs, outputs] right operand. The forward pass
     // instead receives a Linear weight in [outputs, inputs] order.
     pub(super) fn from_rows<T: Copy + Into<f64>>(rhs: &[T], inputs: usize, outputs: usize) -> Self {
+        let mut p = Self::empty(inputs, outputs);
+        p.refill_rows(rhs);
+        p
+    }
+
+    pub(super) fn refill_rows<T: Copy + Into<f64>>(&mut self, rhs: &[T]) {
+        self.finite.take();
+        self.panels.clear();
+        self.tail.clear();
+        let (inputs, outputs) = (self.inputs, self.outputs);
         let full = outputs / LANES * LANES;
-        let mut panels = Vec::with_capacity(full / LANES * inputs);
-        pack_row_panels(rhs, outputs, full, &mut panels);
-        let width = outputs - full;
-        let mut tail = Vec::new();
-        if width != 0 {
-            if outputs < LANES {
-                for c in 0..outputs {
-                    tail.extend(rhs.chunks_exact(outputs).map(|row| row[c].into()));
+        pack_row_panels(rhs, outputs, full, &mut self.panels);
+        if outputs < LANES {
+            for c in 0..outputs {
+                self.tail
+                    .extend(rhs.chunks_exact(outputs).map(|row| row[c].into()));
+            }
+        } else if full < outputs {
+            self.tail.reserve(inputs * LANES);
+            for row in rhs.chunks_exact(outputs) {
+                let mut lanes = [0.; LANES];
+                for (dst, &v) in lanes.iter_mut().zip(&row[full..]) {
+                    *dst = v.into();
                 }
-            } else {
-                tail.reserve(inputs * LANES);
-                for row in rhs.chunks_exact(outputs) {
-                    let mut lanes = [0.; LANES];
-                    for (dst, &v) in lanes.iter_mut().zip(&row[full..]) {
-                        *dst = v.into();
-                    }
-                    tail.extend(lanes);
-                }
+                self.tail.extend(lanes);
             }
         }
-        Self {
-            panels,
-            tail,
-            inputs,
-            outputs,
-            finite: OnceLock::new(),
+    }
+
+    // Reuse storage only. A new contraction must refill every panel.
+    pub(super) fn scratch(inputs: usize, outputs: usize) -> Self {
+        Self::with_panels(inputs, outputs, GRAD_PANEL.take())
+    }
+
+    fn gradient<T: Copy + Into<f64>>(rhs: &[T], inputs: usize, outputs: usize) -> Self {
+        let mut packed = Self::scratch(inputs, outputs);
+        packed.refill_rows(rhs);
+        packed
+    }
+
+    pub(super) fn recycle_gradient(mut self) {
+        if self.panels.capacity() <= (4 << 20) / size_of::<[f64; LANES]>() {
+            self.panels.clear();
+            GRAD_PANEL.set(self.panels);
         }
     }
     fn weight(weight: &Tensor, inputs: usize, outputs: usize) -> Self {
@@ -163,15 +294,23 @@ impl Packed {
             .unwrap_or_else(|| weight.with_f64_data(|raw| Self::new(raw, inputs, outputs)))
     }
 
-    pub(super) fn new<T: Copy + Into<f64>>(raw: &[T], inputs: usize, outputs: usize) -> Self {
-        let full = outputs / LANES * LANES;
-        let mut packed = Self {
-            panels: Vec::with_capacity(full / LANES * inputs),
+    fn empty(inputs: usize, outputs: usize) -> Self {
+        Self::with_panels(inputs, outputs, Vec::new())
+    }
+
+    fn with_panels(inputs: usize, outputs: usize, mut panels: Vec<[f64; LANES]>) -> Self {
+        panels.reserve_exact(outputs / LANES * inputs);
+        Self {
+            panels,
             tail: Vec::new(),
             inputs,
             outputs,
             finite: OnceLock::new(),
-        };
+        }
+    }
+
+    pub(super) fn new<T: Copy + Into<f64>>(raw: &[T], inputs: usize, outputs: usize) -> Self {
+        let mut packed = Self::empty(inputs, outputs);
         packed.refill(raw);
         packed
     }
@@ -186,7 +325,7 @@ impl Packed {
         })
     }
 
-    fn refill<T: Copy + Into<f64>>(&mut self, raw: &[T]) {
+    pub(super) fn refill<T: Copy + Into<f64>>(&mut self, raw: &[T]) {
         self.finite.take();
         self.panels.clear();
         self.tail.clear();
@@ -212,10 +351,10 @@ impl Packed {
         let product = |panel: &[[f64; LANES]]| {
             let mut sums = [[0.0; LANES]; ROWS];
             for (p, weights) in panel.iter().enumerate() {
-                for (sum, row) in sums.iter_mut().zip(&inputs) {
-                    let a = row[p];
-                    for (cell, &w) in sum.iter_mut().zip(weights) {
-                        *cell = accumulate::<EXACT_FMA>(*cell, a, w);
+                for i in 0..ROWS {
+                    let a = inputs[i][p];
+                    for j in 0..LANES {
+                        sums[i][j] = accumulate::<EXACT_FMA>(sums[i][j], a, weights[j]);
                     }
                 }
             }
@@ -241,7 +380,7 @@ impl Packed {
     }
 
     fn rows<const R: usize, const EXACT_FMA: bool>(&self, x: &[f64], y: &mut [f64]) {
-        let pack_left = R >= 4 && self.outputs >= 64 && y.len() / self.outputs >= R;
+        let pack_left = R >= 2 && self.outputs >= 64 && y.len() / self.outputs >= R;
         let mut left = if pack_left {
             vec![[0.0; R]; self.inputs]
         } else {
@@ -258,7 +397,7 @@ impl Packed {
                             values[r] = v;
                         }
                     }
-                    self.packed_tile::<R, EXACT_FMA>(&left, output);
+                    self.packed_tile::<R, EXACT_FMA, false>(&left, output);
                 } else {
                     self.tile::<R, EXACT_FMA>(input, output);
                 }
@@ -287,22 +426,29 @@ impl Packed {
         }
     }
 
-    fn packed_tile<const R: usize, const EXACT_FMA: bool>(
+    fn packed_tile<const R: usize, const EXACT_FMA: bool, const ADD: bool>(
         &self,
         left: &[[f64; R]],
         output: &mut [f64],
     ) {
-        for (j, panel) in self.panels.chunks_exact(self.inputs).enumerate() {
-            let sums = panel_product::<R, EXACT_FMA>(left, panel);
-            for (row, sum) in output.chunks_exact_mut(self.outputs).zip(sums) {
-                row[j * LANES..(j + 1) * LANES].copy_from_slice(&sum);
+        for (j, panel) in self
+            .panels
+            .chunks_exact(self.inputs)
+            .chain(self.tail.as_chunks::<LANES>().0.chunks_exact(self.inputs))
+            .enumerate()
+        {
+            let start = j * LANES;
+            let width = LANES.min(self.outputs - start);
+            let mut sums = [[0.; LANES]; R];
+            // Shared gradients continue the previous batch's ordered sum.
+            if ADD {
+                for (sum, row) in sums.iter_mut().zip(output.chunks_exact(self.outputs)) {
+                    sum[..width].copy_from_slice(&row[start..start + width]);
+                }
             }
-        }
-        let full = self.outputs / LANES * LANES;
-        if !self.tail.is_empty() {
-            let sums = panel_product::<R, EXACT_FMA>(left, self.tail.as_chunks::<LANES>().0);
+            let sums = panel_accumulate::<R, EXACT_FMA>(left, panel, sums);
             for (row, sum) in output.chunks_exact_mut(self.outputs).zip(sums) {
-                row[full..].copy_from_slice(&sum[..self.outputs - full]);
+                row[start..start + width].copy_from_slice(&sum[..width]);
             }
         }
     }
@@ -370,7 +516,7 @@ impl Packed {
 
     // For a batch of F32 inputs, widen each row tile just once and finish each
     // dot directly in its F32 destination. Bias is added after the F32 cast.
-    fn run_f32_output(&self, x: &[f32], out: &mut [f32], bias: Option<&[f32]>) {
+    pub(super) fn run_f32_output(&self, x: &[f32], out: &mut [f32], bias: Option<&[f32]>) {
         debug_assert!(self.outputs >= LANES);
         let (mut x, mut out) = (x, out);
         if x.len() / self.inputs >= 8 && self.outputs >= 32 {
@@ -420,7 +566,7 @@ impl Packed {
     fn use_sparse_rows<T: Copy + Into<f64>>(&self, x: &[T]) -> bool {
         // The native dense FMA tile amortizes its weight loads across more
         // rows and remains faster until substantially more inputs are zero.
-        let threshold = if cfg!(target_feature = "avx") { 88 } else { 44 };
+        let threshold = if cfg!(target_feature = "avx") { 88 } else { 72 };
         use_panels(x.len() / self.inputs, self.inputs, self.outputs)
             && sampled_zero_percent(x) >= threshold
             && self.finite()
@@ -448,8 +594,8 @@ impl Packed {
             for (j, panel) in self.panels.chunks_exact(self.inputs).enumerate() {
                 let mut sums = [0.; LANES];
                 for &(v, i) in active {
-                    for (sum, &weight) in sums.iter_mut().zip(&panel[i]) {
-                        *sum += v * weight;
+                    for j in 0..LANES {
+                        sums[j] += v * panel[i][j];
                     }
                 }
                 let start = j * LANES;
@@ -471,19 +617,120 @@ impl Packed {
         }
     }
 
+    // For long reductions, reuse each 8 KiB panel segment across four
+    // six-row register tiles, carrying unrounded sums between segments.
+    fn wide_fma(&self, x: &[f32], out: &mut [f32], bias: Option<&[f32]>) {
+        let (k, n) = (self.inputs, self.outputs);
+        panel_groups(out, k, n, 6, 4_194_304, |first, group| {
+            const B: usize = 4;
+            const STEP: usize = 128;
+            let mut left = vec![[0.; 6]; k * B];
+            for (input, output) in x[first * k..]
+                .chunks(k * B * 6)
+                .zip(group.chunks_mut(n * B * 6))
+            {
+                let count = (output.len() / n).div_ceil(6);
+                let left = &mut left[..k * count];
+                for (tile, rows) in left.chunks_exact_mut(k).zip(input.chunks(6 * k)) {
+                    for (j, row) in rows.chunks_exact(k).enumerate() {
+                        for (dst, &v) in tile.iter_mut().zip(row) {
+                            dst[j] = f64::from(v);
+                        }
+                    }
+                }
+                for (j, panel) in self
+                    .panels
+                    .chunks_exact(k)
+                    .chain(self.tail.as_chunks::<LANES>().0.chunks_exact(k))
+                    .enumerate()
+                {
+                    let mut sums = [[[0.; LANES]; 6]; B];
+                    for (z, weights) in panel.chunks(STEP).enumerate() {
+                        for (tile, buf) in left.chunks_exact(k).zip(&mut sums) {
+                            let start = z * STEP;
+                            let tile = &tile[start..start + weights.len()];
+                            let mut sum = *buf;
+                            for p in 0..weights.len().min(tile.len()) {
+                                for a in 0..6 {
+                                    for b in 0..LANES {
+                                        sum[a][b] = tile[p][a].mul_add(weights[p][b], sum[a][b]);
+                                    }
+                                }
+                            }
+                            *buf = sum;
+                        }
+                    }
+                    for (sum, rows) in sums.into_iter().zip(output.chunks_mut(n * 6)) {
+                        for (row, sum) in rows.chunks_exact_mut(n).zip(sum) {
+                            let start = j * LANES;
+                            let rounded = sum.map(|s| s as f32);
+                            let dst = &mut row[start..(start + LANES).min(n)];
+                            if let Some(b) = bias {
+                                for ((v, a), &offset) in
+                                    dst.iter_mut().zip(rounded).zip(&b[start..])
+                                {
+                                    *v = a + offset;
+                                }
+                            } else {
+                                dst.copy_from_slice(&rounded[..dst.len()]);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     fn f32_output_rows<const R: usize, const EXACT_FMA: bool>(
         &self,
         x: &[f32],
         out: &mut [f32],
         bias: Option<&[f32]>,
     ) {
-        row_groups(
+        if EXACT_FMA
+            && (768..=2048).contains(&self.inputs)
+            && self.outputs >= 256
+            && self.inputs * self.outputs >= 524_288
+            && super::num_threads() >= 4
+        {
+            return self.wide_fma(x, out, bias);
+        }
+        // Balance medium panels dynamically. Extra splits on larger weights
+        // force workers to stream the full RHS too often.
+        let schedule = if (262_144..524_288).contains(&(self.inputs * self.outputs)) {
+            panel_groups
+        } else {
+            row_groups
+        };
+        schedule(
             out,
             self.inputs,
             self.outputs,
             R,
             4_194_304,
-            |first, group| {
+            |first, group: &mut [f32]| {
+                if block_panels(self.inputs, self.outputs) {
+                    return blocked(
+                        &x[first * self.inputs..],
+                        (&self.panels, self.tail.as_chunks::<LANES>().0),
+                        group,
+                        [self.inputs, self.outputs],
+                        None,
+                        panel_product::<R, EXACT_FMA>,
+                        |dst, sum, start| {
+                            let rounded = sum.map(|v| v as f32);
+                            if let Some(b) = bias {
+                                for ((v, a), &offset) in
+                                    dst.iter_mut().zip(rounded).zip(&b[start..])
+                                {
+                                    *v = a + offset;
+                                }
+                            } else {
+                                dst.copy_from_slice(&rounded[..dst.len()]);
+                            }
+                        },
+                    );
+                }
                 let mut left = vec![[0.; R]; self.inputs];
                 let x = &x[first * self.inputs..];
                 for (rows, dest) in x
@@ -499,7 +746,7 @@ impl Packed {
                         let sums = panel_product::<R, EXACT_FMA>(&left, panel);
                         let start = j * LANES;
                         for (row, sum) in dest.chunks_exact_mut(self.outputs).zip(sums) {
-                            let rounded = sum.map(|v| v as f32);
+                            let rounded: [f32; LANES] = array::from_fn(|j| sum[j] as f32);
                             let dst = &mut row[start..start + LANES];
                             if let Some(b) = bias {
                                 for ((v, a), &b) in dst.iter_mut().zip(rounded).zip(&b[start..]) {
@@ -528,24 +775,74 @@ impl Packed {
 
     // Weight VJP uses gᵀ as its left operand. Read neighbouring columns
     // together into one reusable tile, avoiding the full gᵀ allocation.
-    pub(super) fn run_transposed(&self, g: &[f64], out: &mut [f64]) {
+    pub(super) fn run_transposed<T: Copy + Into<f64> + Sync>(
+        &self,
+        g: &[T],
+        out: &mut [f64],
+        exact_fma: bool,
+    ) {
         let stride = out.len() / self.outputs;
-        self.row_groups(out, |first, out| {
-            self.transposed_rows(g, stride, first, out);
-        });
+        if exact_fma {
+            row_groups(
+                out,
+                self.inputs,
+                self.outputs,
+                6,
+                4_194_304,
+                |first, out| {
+                    self.gather_rows::<_, 6, true, false>(g, Some(stride), first, out);
+                },
+            );
+        } else {
+            self.row_groups(out, |first, out| {
+                self.gather_rows::<_, TILE_ROWS, false, false>(g, Some(stride), first, out);
+            });
+        }
     }
 
-    fn transposed_rows(&self, g: &[f64], stride: usize, first: usize, out: &mut [f64]) {
+    fn gather_rows<T: Copy + Into<f64>, const R: usize, const EXACT_FMA: bool, const ADD: bool>(
+        &self,
+        x: &[T],
+        transposed_stride: Option<usize>,
+        first: usize,
+        out: &mut [f64],
+    ) {
         debug_assert!(self.outputs >= LANES);
-        let mut left = vec![[0.0; TILE_ROWS]; self.inputs];
-        for (tile, result) in out.chunks_mut(TILE_ROWS * self.outputs).enumerate() {
-            let column = first + tile * TILE_ROWS;
-            let width = result.len() / self.outputs;
-            for (values, row) in left.iter_mut().zip(g.chunks_exact(stride)) {
-                values[..width].copy_from_slice(&row[column..column + width]);
+        let k = self.inputs;
+        let mut left = vec![[0.; R]; k];
+        for (i, rows) in out.chunks_mut(R * self.outputs).enumerate() {
+            let start = first + i * R;
+            let count = rows.len() / self.outputs;
+            if let Some(stride) = transposed_stride {
+                for (a, row) in left.iter_mut().zip(x.chunks_exact(stride)) {
+                    for (dst, &v) in a[..count].iter_mut().zip(&row[start..start + count]) {
+                        *dst = v.into();
+                    }
+                }
+            } else {
+                for (r, row) in x[start * k..(start + count) * k]
+                    .chunks_exact(k)
+                    .enumerate()
+                {
+                    for (a, &v) in left.iter_mut().zip(row) {
+                        a[r] = v.into();
+                    }
+                }
             }
-            self.packed_tile::<TILE_ROWS, false>(&left, result);
+            self.packed_tile::<R, EXACT_FMA, ADD>(&left, rows);
         }
+    }
+
+    pub(super) fn add_product<T: Copy + Into<f64> + Sync>(
+        &self,
+        x: &[T],
+        out: &mut [f64],
+        transpose: bool,
+    ) {
+        let stride = transpose.then_some(out.len() / self.outputs);
+        self.row_groups(out, |first, group| {
+            self.gather_rows::<_, TILE_ROWS, false, true>(x, stride, first, group);
+        });
     }
 
     fn row_groups(&self, out: &mut [f64], compute: impl Fn(usize, &mut [f64]) + Sync) {
@@ -558,6 +855,54 @@ impl Packed {
             compute,
         )
     }
+}
+
+// CPU cores may complete panels at very different rates. Only the work queue
+// is shared. A worker owns complete rows and the full reduction dimension.
+pub(super) fn panel_groups<T: Send>(
+    out: &mut [T],
+    inputs: usize,
+    outputs: usize,
+    tile: usize,
+    per_worker: usize,
+    compute: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let work = out.len().saturating_mul(inputs);
+    let rows = out.len() / outputs;
+    if work < 32 * 1024 * 1024 {
+        return row_groups(out, inputs, outputs, tile, per_worker, compute);
+    }
+    let workers = (work / per_worker).min(32).min(super::num_threads());
+    if workers < 2 || rows < workers * 3 * tile {
+        return row_groups(out, inputs, outputs, tile, per_worker, compute);
+    }
+    let jobs_per_worker = if inputs >= 1024 && outputs >= 1024 {
+        2
+    } else if inputs.saturating_mul(outputs) < 131_072 {
+        // Smaller matrices stay cache-resident as more workers share a batch.
+        6
+    } else {
+        4
+    };
+    let block = rows
+        .div_ceil(workers * jobs_per_worker)
+        .next_multiple_of(tile);
+    let jobs = std::sync::Mutex::new(out.chunks_mut(block * outputs).enumerate());
+    let run = || {
+        super::with_thread_budget(1, || {
+            loop {
+                let job = jobs.lock().unwrap().next();
+                let Some((i, chunk)) = job else { break };
+                compute(i * block, chunk);
+            }
+        })
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(run);
+        }
+        run();
+    });
 }
 
 pub(crate) fn row_groups<T: Send>(
@@ -779,7 +1124,9 @@ fn backward_input<T: Copy + Into<f64>>(
 ) -> Vec<f64> {
     let mut dx = vec![0.; rows * k];
     if use_gradient_panels::<T>(rows, k, n) {
-        Packed::from_rows(w, n, k).run(g, &mut dx, false);
+        let weights = Packed::gradient(w, n, k);
+        weights.run(g, &mut dx, exact_f32_gradient::<T>(g, k));
+        weights.recycle_gradient();
         return dx;
     }
     for (row, upstream) in dx.chunks_exact_mut(k).zip(g.chunks_exact(n)) {
@@ -792,7 +1139,84 @@ fn backward_input<T: Copy + Into<f64>>(
     dx
 }
 
-fn backward_weight<T: Copy + Into<f64>>(g: &[f64], x: &[T], k: usize, n: usize) -> Vec<f64> {
+// User-supplied gradients are F64 even for F32 tensors. Fuse only when
+// every product is exact in F64, retaining the original summation order.
+pub(super) fn exact_f32_gradient<T>(g: &[f64], width: usize) -> bool {
+    if !cfg!(target_feature = "fma")
+        || size_of::<T>() != size_of::<f32>()
+        || width < 96
+        || g.len().saturating_mul(width) < 1_048_576
+    {
+        return false;
+    }
+    let exact = |&v: &f64| v.is_finite() & (f64::from(v as f32) == v);
+    let (chunks, tail) = g.as_chunks::<8>();
+    chunks
+        .iter()
+        .all(|chunk| chunk.iter().fold(true, |ok, v| ok & exact(v)))
+        && tail.iter().all(exact)
+}
+
+struct Frame {
+    identity: u64,
+    version: u64,
+    packed: Option<Arc<Packed>>,
+    values: Option<Arc<Vec<f32>>>,
+}
+
+thread_local! {
+    static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+}
+
+impl Frame {
+    fn matches(&self, t: &Tensor) -> bool {
+        self.identity == t.cache_identity() && self.version == t.version()
+    }
+}
+
+fn worker_input(input: &Tensor) -> Arc<Vec<f32>> {
+    let copy = || Arc::new(input.with_f32_data(<[f32]>::to_vec));
+    FRAME.with_borrow_mut(|frame| match frame {
+        Some(f) if f.matches(input) => Arc::clone(f.values.get_or_insert_with(copy)),
+        _ => copy(),
+    })
+}
+
+// Train and probe reuse the same immutable input, while weights change.
+#[doc(hidden)]
+pub fn cache_online_input(input: &Tensor) -> impl Drop + '_ {
+    struct Restore<'a> {
+        saved: Option<Frame>,
+        _input: &'a Tensor,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            if let Some(frame) = FRAME.replace(self.saved.take())
+                && let Some(packed) = frame.packed.and_then(Arc::into_inner)
+            {
+                packed.recycle_gradient();
+            }
+        }
+    }
+    let frame = Frame {
+        identity: input.cache_identity(),
+        version: input.version(),
+        packed: None,
+        values: None,
+    };
+    Restore {
+        saved: FRAME.replace(Some(frame)),
+        _input: input,
+    }
+}
+
+fn backward_weight<T: Copy + Into<f64> + Sync>(
+    g: &[f64],
+    x: &[T],
+    k: usize,
+    n: usize,
+    source: &Tensor,
+) -> Vec<f64> {
     if x.len() == k {
         let mut dw = Vec::with_capacity(n * k);
         for &a in g {
@@ -824,27 +1248,28 @@ fn backward_weight<T: Copy + Into<f64>>(g: &[f64], x: &[T], k: usize, n: usize) 
         }
     }
     let rows = x.len() / k;
-    // ReLU and masks often remove half of the upstream contributions. Compact
-    // each channel in batch order, then update each output vector with four
-    // active rows per memory pass. Nonfinite inputs require the dense product
-    // because zero times infinity or NaN is observable.
+    // Half-active ReLU gradients still benefit from vectorized dense tiles.
+    // Skip signed zeros only for finite inputs, preserving 0 * NaN and 0 * inf.
     let packed = use_gradient_panels::<T>(rows, k, n);
     let zero_percent = if packed { sampled_zero_percent(g) } else { 0 };
-    if zero_percent >= 44 && x.iter().all(|&v| v.into().is_finite()) {
+    if zero_percent >= 72 && all_finite(x) {
         let mut dw = vec![0.; n * k];
         if zero_percent >= 80 {
             // With very few active rows, branching directly costs less than
             // writing a compacted index for every sample.
-            for (j, dst) in dw.chunks_exact_mut(k).enumerate() {
-                for (up, input) in g.chunks_exact(n).zip(x.chunks_exact(k)) {
-                    let v = up[j];
-                    if v != 0.0 {
-                        for (sum, &a) in dst.iter_mut().zip(input) {
-                            *sum += v * a.into();
+            let active_rows = rows.saturating_mul(100 - zero_percent).div_ceil(100);
+            row_groups(&mut dw, active_rows, k, 1, 4_194_304, |first, block| {
+                for (j, dst) in block.chunks_exact_mut(k).enumerate() {
+                    for (up, input) in g.chunks_exact(n).zip(x.chunks_exact(k)) {
+                        let v = up[first + j];
+                        if v != 0.0 {
+                            for (sum, &a) in dst.iter_mut().zip(input) {
+                                *sum += v * a.into();
+                            }
                         }
                     }
                 }
-            }
+            });
             return dw;
         }
         let mut active = vec![(0.0, &x[..k]); rows];
@@ -879,15 +1304,54 @@ fn backward_weight<T: Copy + Into<f64>>(g: &[f64], x: &[T], k: usize, n: usize) 
         let g = g.to_vec();
         return workers::collect(n, k, TILE_ROWS, team, move |range| {
             let mut dw = vec![0.; range.len() * k];
-            packed.transposed_rows(&g, n, range.start, &mut dw);
+            packed.gather_rows::<_, TILE_ROWS, false, false>(&g, Some(n), range.start, &mut dw);
             dw
         });
     }
-    let mut dw = vec![0.; k * n];
     if packed {
-        Packed::from_rows(x, rows, k).run_transposed(g, &mut dw);
+        let exact = exact_f32_gradient::<T>(g, k);
+        let cached = FRAME.with_borrow_mut(|frame| {
+            let f = frame.as_mut()?;
+            if source.numel() != x.len() || !f.matches(source) {
+                return None;
+            }
+            let panel = f
+                .packed
+                .get_or_insert_with(|| Arc::new(Packed::gradient(x, rows, k)));
+            Some(Arc::clone(panel))
+        });
+        if exact
+            && team > 1
+            && let Some(panel) = &cached
+        {
+            // Share the frame across workers. Each owns complete dW rows and
+            // traverses every sample in order, just like run_transposed.
+            let panel = Arc::clone(panel);
+            let g = g.to_vec();
+            return workers::collect(n, k, 6, team, move |range| {
+                let len = range.len() * k;
+                let mut block = if range.start == 0 {
+                    let mut full = JoinGradients::weight(n * k);
+                    full.truncate(len);
+                    full
+                } else {
+                    vec![0.; len]
+                };
+                panel.gather_rows::<_, 6, true, false>(&g, Some(n), range.start, &mut block);
+                block
+            });
+        }
+        let mut dw = JoinGradients::weight(k * n);
+        if let Some(panel) = cached {
+            panel.run_transposed(g, &mut dw, exact);
+        } else {
+            let panel = Packed::gradient(x, rows, k);
+            panel.run_transposed(g, &mut dw, exact);
+            panel.recycle_gradient();
+        }
         return dw;
     }
+    let mut dw = vec![0.; k * n];
     for (input, upstream) in x.chunks_exact(k).zip(g.chunks_exact(n)) {
         for (&v, weights) in upstream.iter().zip(dw.chunks_exact_mut(k)) {
             for (out, &a) in weights.iter_mut().zip(input) {
@@ -917,7 +1381,7 @@ pub(super) fn use_panels(rows: usize, k: usize, n: usize) -> bool {
 
 // For moderate affine maps the F32 output kernel avoids widening the entire
 // input and re-reading an intermediate F64 result just to apply the bias.
-fn use_affine_panels(rows: usize, k: usize, n: usize) -> bool {
+pub(super) fn use_affine_panels(rows: usize, k: usize, n: usize) -> bool {
     use_panels(rows, k, n)
         || (rows >= 16 && k >= 16 && n >= 16 && rows.saturating_mul(k).saturating_mul(n) >= 32_768)
 }
@@ -1020,7 +1484,13 @@ pub(crate) fn affine(
     let cache = cache.filter(|_| weight.is_leaf() && (!tracked || rows > 1));
     let single =
         input.dtype() == DType::F32 && super::linear_precision() == super::LinearPrecision::Float32;
-    let result = if single {
+    // A proven exact forward does not change the user's VJP precision policy.
+    let exact = !single
+        && input.dtype() == DType::F32
+        && rows.min(n) >= 64
+        && k >= 32
+        && super::exact::product(input, weight, k);
+    let result = if single || exact {
         Tensor::from_f32_values(
             single::forward(input, weight, bias, cache, k, n, count),
             shape,
@@ -1041,11 +1511,18 @@ pub(crate) fn affine(
         } else {
             baseline
         };
-        let out = if team > 1 {
-            let input = input.with_f32_data(<[f32]>::to_vec);
+        // Expanding a medium projection packs a larger result than its input.
+        // On native FMA targets avoid the pool's input copy and result gather.
+        let expand_locally = cfg!(target_feature = "fma")
+            && n / 2 >= k
+            && (3_145_728..=4_194_304).contains(&count.saturating_mul(k));
+        let out = if team > 1 && !expand_locally {
+            let input = worker_input(input);
             let bias = bias.map(|b| b.with_f32_data(<[f32]>::to_vec));
             workers::collect(rows, n, F32_TILE_ROWS, team, move |range| {
-                let mut out = vec![0.; range.len() * n];
+                let len = range.len() * n;
+                let mut out = Vec::with_capacity(if range.start == 0 { count } else { len });
+                out.resize(len, 0.);
                 packed.run_f32_output(
                     &input[range.start * k..range.end * k],
                     &mut out,
@@ -1133,8 +1610,8 @@ pub(crate) fn affine(
                 _ => w.with_f64_data(|v| backward_input(g, v, rows, k, n)),
             });
             let dw = w.requires_grad().then(|| match x.dtype() {
-                DType::F32 => x.with_f32_data(|v| backward_weight(g, v, k, n)),
-                _ => x.with_f64_data(|v| backward_weight(g, v, k, n)),
+                DType::F32 => x.with_f32_data(|v| backward_weight(g, v, k, n, &x)),
+                _ => x.with_f64_data(|v| backward_weight(g, v, k, n, &x)),
             });
             let mut v = vec![dx, dw];
             if let Some(b) = &b {

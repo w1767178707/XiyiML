@@ -86,6 +86,31 @@ fn safe_sqrt(input: &Tensor) -> Result<Tensor> {
         })
     })
 }
+// In inference only the values escape. Stream contiguous lanes without an
+// index tensor, keeping the first signed zero and the first NaN on ties.
+fn extreme_values<const MAX: bool, T: Copy + PartialOrd>(
+    values: &[T],
+    dim: usize,
+    inner: usize,
+    nan: impl Fn(T) -> bool,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(values.len() / dim);
+    for block in values.chunks_exact(dim * inner) {
+        let first = out.len();
+        out.extend_from_slice(&block[..inner]);
+        let lane = &mut out[first..];
+        for row in block[inner..].chunks_exact(inner) {
+            for (best, &x) in lane.iter_mut().zip(row) {
+                let better = if MAX { x > *best } else { x < *best };
+                if better | (nan(x) & !nan(*best)) {
+                    *best = x;
+                }
+            }
+        }
+    }
+    out
+}
+
 fn lane_shape(shape: &[usize], a: usize, keepdim: bool) -> Vec<usize> {
     let mut result = shape.to_vec();
     if keepdim {
@@ -300,6 +325,45 @@ impl Tensor {
     pub fn std_dims(&self, dims: &[isize], correction: usize, keepdim: bool) -> Result<Self> {
         Ok(self.std_mean(dims, correction, keepdim)?.0)
     }
+    fn detached_scan(&self) -> bool {
+        matches!(self.dtype(), DType::F32 | DType::F64)
+            && (!is_grad_enabled() || !self.requires_grad())
+            && !crate::amp::is_autocast_enabled()
+    }
+
+    // Round every intermediate as in the two-element tensor reduction.
+    fn scan_pairs(&self, axis: usize, log_sum: bool) -> Result<Self> {
+        let shape = self.shape_ref();
+        let inner = shape[axis + 1..].iter().product::<usize>();
+        let block = shape[axis] * inner;
+        macro_rules! kernel {
+            ($ty:ty) => {
+                |values: &mut [$ty]| {
+                    for rows in values.chunks_exact_mut(block) {
+                        for i in (inner..block).step_by(inner) {
+                            let (before, rest) = rows.split_at_mut(i);
+                            let pairs = rest[..inner].iter_mut().zip(&before[i - inner..]);
+                            if log_sum {
+                                for (value, &last) in pairs {
+                                    let max = last.max(*value);
+                                    let shift = if max.is_finite() { max } else { 0. };
+                                    let left = f64::from(last - shift).exp() as $ty;
+                                    let right = f64::from(*value - shift).exp() as $ty;
+                                    *value = f64::from(left + right).ln() as $ty + shift;
+                                }
+                            } else {
+                                for (value, &last) in pairs {
+                                    *value *= last;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            };
+        }
+        self.cpu_map_detached(kernel!(f32), kernel!(f64))
+    }
     pub fn cumprod(&self, dim: isize) -> Result<Self> {
         if self.dtype() == DType::Bool {
             return self.to_dtype(DType::I64)?.cumprod(dim);
@@ -307,6 +371,9 @@ impl Tensor {
         let a = axis(dim, self.ndim())?;
         if self.ndim() == 0 || self.numel() == 0 {
             return Ok(self.copy());
+        }
+        if self.detached_scan() {
+            return self.scan_pairs(a, false);
         }
         let mut values = Vec::with_capacity(self.shape()[a]);
         let mut value = self.select(a as isize, 0)?;
@@ -322,6 +389,9 @@ impl Tensor {
         let a = axis(dim, self.ndim())?;
         if self.ndim() == 0 || self.numel() == 0 {
             return Ok(self.copy());
+        }
+        if self.detached_scan() {
+            return self.scan_pairs(a, true);
         }
         let mut values = Vec::with_capacity(self.shape()[a]);
         let mut value = self.select(a as isize, 0)?;
@@ -366,6 +436,42 @@ impl Tensor {
     }
     pub fn argsort(&self, dim: isize, descending: bool) -> Result<Self> {
         Ok(self.sort(dim, descending)?.1)
+    }
+    /// Select the first maximum, including its gradient when several values tie.
+    pub fn max_first(&self, dim: isize, keepdim: bool) -> Result<Self> {
+        self.first_extreme::<true>(dim, keepdim)
+    }
+    pub fn min_first(&self, dim: isize, keepdim: bool) -> Result<Self> {
+        self.first_extreme::<false>(dim, keepdim)
+    }
+    fn first_extreme<const MAX: bool>(&self, dim: isize, keep: bool) -> Result<Self> {
+        if self.ndim() > 0 && self.numel() > 0 && self.detached_scan() {
+            let a = axis(dim, self.ndim())?;
+            let shape = self.shape_ref();
+            let inner = shape[a + 1..].iter().product();
+            if inner > 1 {
+                let output = lane_shape(shape, a, keep);
+                if self.dtype() == DType::F32 {
+                    let data = self.with_f32_data(|x| {
+                        extreme_values::<MAX, _>(x, shape[a], inner, f32::is_nan)
+                    });
+                    return Self::from_f32_values(data, output);
+                }
+                let data = self
+                    .with_f64_data(|x| extreme_values::<MAX, _>(x, shape[a], inner, f64::is_nan));
+                return Self::new(data, output);
+            }
+        }
+        let indices = self.extreme_dim::<MAX>(dim, true)?;
+        if self.ndim() == 0 {
+            return Ok(self.copy());
+        }
+        let result = self.gather(dim, &indices)?;
+        if keep {
+            Ok(result)
+        } else {
+            result.squeeze(Some(dim))
+        }
     }
     /// Return first-maximum class indices in an I64 tensor, with optional axis retention.
     pub fn argmax_dim(&self, dim: isize, keepdim: bool) -> Result<Self> {

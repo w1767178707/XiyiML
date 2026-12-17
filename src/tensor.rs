@@ -11,7 +11,7 @@ use std::{
     rc::{Rc, Weak},
 };
 mod activation;
-pub(crate) use activation::{positive_part, positive_part_f32};
+pub(crate) use activation::{gate_block, positive_part, positive_part_f32};
 mod calculus;
 mod contractions;
 mod dense_binary;
@@ -24,6 +24,16 @@ mod inplace;
 mod number_ops;
 mod numeric_utils;
 mod ops;
+mod reindex;
+
+fn axis(dim: isize, rank: usize) -> Result<usize> {
+    let d = if dim < 0 { rank as isize + dim } else { dim };
+    if d < 0 || d as usize >= rank {
+        return Err(Error::InvalidShape("axis outside tensor rank".into()));
+    }
+    Ok(d as usize)
+}
+
 mod research_ops;
 mod search_hist;
 mod selection;
@@ -165,7 +175,7 @@ thread_local! {
 const REUSE_BYTES: std::ops::RangeInclusive<usize> = (256 << 10)..=(8 << 20);
 
 // Keep up to 4 MiB of equal-size gradient buffers between backward passes.
-struct JoinGradients {
+pub(crate) struct JoinGradients {
     width: usize,
     limit: usize,
     buffers: Vec<Vec<f64>>,
@@ -173,6 +183,31 @@ struct JoinGradients {
 impl JoinGradients {
     const MIN: usize = 2048;
     const MAX: usize = (4 << 20) / size_of::<f64>();
+    const LARGE: usize = (128 << 10) / size_of::<f64>();
+
+    // Dense weight VJPs also return an owned F64 buffer. Share the existing
+    // bounded pool with concatenation, without evicting a set of join buffers.
+    pub(crate) fn weight(width: usize) -> Vec<f64> {
+        if (Self::LARGE..=Self::MAX).contains(&width) {
+            let owned = JOIN_GRADS.with_borrow_mut(|pool| {
+                if pool.width == width {
+                    pool.buffers.pop()
+                } else {
+                    if pool.limit <= 1 {
+                        pool.buffers.clear();
+                        pool.width = width;
+                        pool.limit = 1;
+                    }
+                    None
+                }
+            });
+            if let Some(mut values) = owned {
+                values.resize(width, 0.);
+                return values;
+            }
+        }
+        vec![0.; width]
+    }
 
     fn acquire(width: usize, count: usize) -> Vec<Vec<f64>> {
         let mut rows = JOIN_GRADS
@@ -796,6 +831,22 @@ impl Tensor {
             read(&self.collect_values(values, |x| x))
         }
     }
+    /// Run a read-only CPU kernel in logical order, borrowing contiguous storage.
+    /// The callback must not mutate this tensor or any alias.
+    #[doc(hidden)]
+    pub fn cpu_read<U>(
+        &self,
+        f32_kernel: impl FnOnce(&[f32]) -> U,
+        f64_kernel: impl FnOnce(&[f64]) -> U,
+    ) -> Result<U> {
+        match self.dtype() {
+            DType::F32 => Ok(self.with_f32_data(f32_kernel)),
+            DType::F64 => Ok(self.with_f64_data(f64_kernel)),
+            _ => Err(Error::InvalidArgument(
+                "CPU kernel requires F32 or F64".into(),
+            )),
+        }
+    }
     /// Run a CPU inference kernel on a private, detached copy in logical order.
     #[doc(hidden)]
     pub fn cpu_map_detached(
@@ -837,6 +888,41 @@ impl Tensor {
             }
         };
         Self::from_owned_buffer(output, self.shape(), recycle)
+    }
+    // The kernel writes every element of a detached output, including borders.
+    pub(crate) fn cpu_f32_destination(
+        shape: Vec<usize>,
+        write: impl FnOnce(&mut [f32]),
+    ) -> Result<Self> {
+        let count = elements(&shape)?;
+        let (cached, recycle) = Buffer::destination(DType::F32, count);
+        let mut values = match cached {
+            Some(Buffer::F32(v)) if v.len() == count => v,
+            _ => vec![0.; count],
+        };
+        write(&mut values);
+        Self::from_owned_buffer(Buffer::F32(values), shape, recycle)
+    }
+    /// Fill an empty, preallocated F32 vector for a detached CPU result.
+    #[doc(hidden)]
+    pub fn cpu_collect_f32(shape: Vec<usize>, fill: impl FnOnce(&mut Vec<f32>)) -> Result<Self> {
+        let count = elements(&shape)?;
+        let (cached, recycle) = Buffer::destination(DType::F32, count);
+        let mut values = match cached {
+            Some(Buffer::F32(mut v)) => {
+                v.clear();
+                v
+            }
+            _ => Vec::new(),
+        };
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| Error::InvalidShape("F32 output too large".into()))?;
+        fill(&mut values);
+        if values.len() != count {
+            return Err(Error::InvalidShape("F32 output length mismatch".into()));
+        }
+        Self::from_owned_buffer(Buffer::F32(values), shape, recycle)
     }
     /// Construct a contiguous F32 tensor without converting through F64.
     pub fn from_f32_values(data: Vec<f32>, shape: Vec<usize>) -> Result<Self> {
@@ -1370,6 +1456,18 @@ impl Tensor {
         Self::operation(data, shape, parents, backward)
             .map(|out| out.with_graph_backward(graph_backward))
     }
+    /// Attach numerical and differentiable VJPs directly to a native F32 result.
+    pub fn operation_f32_with_graph(
+        data: Vec<f32>,
+        shape: Vec<usize>,
+        parents: Vec<Tensor>,
+        backward: impl Fn(&[f64]) -> Result<Vec<Vec<f64>>> + 'static,
+        graph_backward: impl Fn(&Tensor) -> Result<Vec<Tensor>> + 'static,
+    ) -> Result<Self> {
+        Ok(Self::from_f32_values(data, shape)?
+            .with_backward(parents, backward)
+            .with_graph_backward(graph_backward))
+    }
     pub fn operation_with_dtype(
         data: Vec<f64>,
         shape: Vec<usize>,
@@ -1794,28 +1892,15 @@ impl Tensor {
     }
     pub fn tanh(&self) -> Result<Self> {
         let x = self.clone();
-        self.unary("tensor::tanh", f64::tanh, |_, y| 1.0 - y * y)
-            .map(|out| {
-                out.with_graph_backward(move |g| {
-                    Ok(vec![g.mul(&x.tanh()?.square()?.neg()?.add_scalar(1.0)?)?])
-                })
+        self.gate::<false>().map(|out| {
+            out.with_graph_backward(move |g| {
+                Ok(vec![g.mul(&x.tanh()?.square()?.neg()?.add_scalar(1.0)?)?])
             })
+        })
     }
     pub fn sigmoid(&self) -> Result<Self> {
         let x = self.clone();
-        self.unary(
-            "tensor::sigmoid",
-            |x| {
-                if x >= 0.0 {
-                    1.0 / (1.0 + (-x).exp())
-                } else {
-                    let e = x.exp();
-                    e / (1.0 + e)
-                }
-            },
-            |_, y| y * (1.0 - y),
-        )
-        .map(|out| {
+        self.gate::<true>().map(|out| {
             out.with_graph_backward(move |g| {
                 let y = x.sigmoid()?;
                 Ok(vec![g.mul(&y)?.mul(&y.neg()?.add_scalar(1.0)?)?])
@@ -2280,11 +2365,16 @@ impl Tensor {
         let mut shape = batch;
         shape.extend([m, n]);
         let count = elements(&shape)?;
-        let (am, bm) = if count == 0 || k == 0 {
-            (Vec::new(), Vec::new())
+        let (m, am, bm) = if count == 0 || k == 0 {
+            (m, Vec::new(), Vec::new())
+        } else if b_shape[..b_shape.len() - 2].iter().all(|&d| d == 1) {
+            // One shared RHS lets all batch rows use one GEMM. The weight
+            // gradient still accumulates in the original batch/row order.
+            (count / n, vec![0], vec![0])
         } else {
             let batches = &shape[..shape.len() - 2];
             (
+                m,
                 broadcast_map(batches, &a_shape[..a_shape.len() - 2]),
                 broadcast_map(batches, &b_shape[..b_shape.len() - 2]),
             )
@@ -2312,7 +2402,6 @@ impl Tensor {
                 "boolean matmul is unsupported".into(),
             ));
         }
-        let mut out = vec![0.0; count];
         let kernel = crate::cpu::Matmul {
             batches_a: am,
             batches_b: bm,
@@ -2320,29 +2409,66 @@ impl Tensor {
             k,
             n,
         };
-        if !is_grad_enabled() || !(self.requires_grad() || other.requires_grad()) {
+        let f32_panels = self.dtype() == DType::F32 && count != 0 && kernel.packed_f32();
+        let result = if f32_panels {
+            Self::cpu_f32_destination(shape, |out| {
+                out.fill(0.);
+                self.with_f32_data(|a| kernel.run_f32(self, a, other, out));
+            })?
+        } else {
+            let mut out = vec![0.; count];
             self.with_f64_data(|a| other.with_f64_data(|b| kernel.run(a, b, &mut out)));
-            return Self::new_with_dtype(out, shape, self.dtype());
+            Self::new_with_dtype(out, shape, self.dtype())?
+        };
+        if !is_grad_enabled() || !(self.requires_grad() || other.requires_grad()) {
+            return Ok(result);
         }
-        let (a, b) = (self.data(), other.data());
-        kernel.run(&a, &b, &mut out);
         let ga_input = self.clone();
         let gb_input = other.clone();
-        Self::operation(out, shape, vec![self.clone(), other.clone()], move |g| {
-            Ok(kernel.backward(&a, &b, g))
-        })
-        .map(|out| {
-            out.with_graph_backward(move |g| {
-                Ok(vec![
-                    g.matmul(&gb_input.transpose_dim(-2, -1)?)?
-                        .unbroadcast(&ga_input.shape())?,
-                    ga_input
-                        .transpose_dim(-2, -1)?
-                        .matmul(g)?
-                        .unbroadcast(&gb_input.shape())?,
-                ])
-            })
-        })
+        let lengths = [self.numel(), other.numel()];
+        let (a, b) = (self.clone(), other.clone());
+        let (needs_a, needs_b) = (other.requires_grad(), self.requires_grad());
+        // Parent storage versions are checked by autograd before dispatch.
+        Ok(result.with_optional_vjp(
+            vec![self.clone(), other.clone()],
+            move |g| {
+                let dx = if f32_panels {
+                    a.with_f32_data(|x| {
+                        b.with_f32_data(|y| {
+                            kernel.backward(needs_a.then_some(x), needs_b.then_some(y), g, lengths)
+                        })
+                    })
+                } else {
+                    a.with_f64_data(|x| {
+                        b.with_f64_data(|y| {
+                            kernel.backward(needs_a.then_some(x), needs_b.then_some(y), g, lengths)
+                        })
+                    })
+                };
+                Ok(dx)
+            },
+            move |g| {
+                let da = if ga_input.requires_grad() {
+                    Some(
+                        g.matmul(&gb_input.transpose_dim(-2, -1)?)?
+                            .unbroadcast(ga_input.shape_ref())?,
+                    )
+                } else {
+                    None
+                };
+                let db = if gb_input.requires_grad() {
+                    Some(
+                        ga_input
+                            .transpose_dim(-2, -1)?
+                            .matmul(g)?
+                            .unbroadcast(gb_input.shape_ref())?,
+                    )
+                } else {
+                    None
+                };
+                Ok(vec![da, db])
+            },
+        ))
     }
     pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
         let mut shape = self.shape();

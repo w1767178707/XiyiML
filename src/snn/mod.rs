@@ -171,8 +171,10 @@ impl Default for NeuronConfig {
     }
 }
 
+use NeuronDynamics as Dynamics;
+
 #[derive(Debug)]
-enum Dynamics {
+pub enum NeuronDynamics {
     Integrate,
     ParametricIf {
         w: Tensor,
@@ -208,6 +210,14 @@ pub struct Neuron {
 }
 
 impl Neuron {
+    pub fn config(&self) -> NeuronConfig {
+        self.config
+    }
+
+    pub fn dynamics(&self) -> &NeuronDynamics {
+        &self.dynamics
+    }
+
     fn new(config: NeuronConfig, dynamics: Dynamics) -> Result<Self> {
         config.surrogate.validate()?;
         if !config.threshold.is_finite() || !config.reset.resting().is_finite() {

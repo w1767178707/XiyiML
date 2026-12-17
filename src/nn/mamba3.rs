@@ -1,4 +1,5 @@
 //! Mamba-3 mixer, using batch-first sequences and explicit per-stream state.
+mod packed;
 mod scan;
 use super::{
     Linear, Module, checked_elements,
@@ -47,18 +48,19 @@ pub fn heavy_tail_activation(x: &Tensor) -> Result<Tensor> {
     )
 }
 
-/// Integrate angular velocity `[B,T,H or 1,F]` using positive steps `[B,T,H]`.
+/// Integrate angular velocity `[B,T,G,F]` using steps `[B,T,H]`. Each group serves H/G consecutive heads.
 pub fn mamba3_angles(raw: &Tensor, dt: &Tensor, prior: Option<&Tensor>) -> Result<Tensor> {
     let [b, t, h] = dt.shape()[..] else {
         return Err(invalid("expected [B,T,H] steps"));
     };
     let [bb, tt, hh, f] = raw.shape()[..] else {
-        return Err(invalid("expected [B,T,H or 1,F] angles"));
+        return Err(invalid("expected [B,T,G,F] angles"));
     };
     if b != bb
         || t != tt
         || [b, t, h, f].contains(&0)
-        || (hh != 1 && hh != h)
+        || hh == 0
+        || !h.is_multiple_of(hh)
         || !dt.dtype().is_floating()
         || dt.dtype() != raw.dtype()
         || prior.is_some_and(|a| a.shape() != [b, h, f] || a.dtype() != raw.dtype())
@@ -66,10 +68,16 @@ pub fn mamba3_angles(raw: &Tensor, dt: &Tensor, prior: Option<&Tensor>) -> Resul
         return Err(invalid("incompatible angular state or input"));
     }
     checked_elements(&[b, t, h, f])?;
-    let increments = raw
-        .tanh()?
-        .mul(&dt.unsqueeze(-1)?)?
-        .scale(std::f64::consts::PI)?;
+    let velocity = raw.tanh()?;
+    let increments = if hh == 1 || hh == h {
+        velocity.mul(&dt.unsqueeze(-1)?)?
+    } else {
+        velocity
+            .unsqueeze(3)?
+            .mul(&dt.reshape(&[b, t, hh, h / hh, 1])?)?
+            .reshape(&[b, t, h, f])?
+    }
+    .scale(std::f64::consts::PI)?;
     match prior {
         Some(a) => Tensor::concat(&[a.unsqueeze(1)?, increments], 1)?
             .cumsum(1)?
@@ -339,33 +347,6 @@ impl Mamba3 {
         let (y, next) = self.forward_sequence(&x.unsqueeze(1)?, state)?;
         Ok((y.squeeze(Some(1))?, next))
     }
-    /// Each pair of successive offsets delimits an independent sequence in `[tokens,D]`.
-    pub fn forward_packed(
-        &self,
-        x: &Tensor,
-        offsets: &[usize],
-    ) -> Result<(Tensor, Vec<Mamba3State>)> {
-        if x.ndim() != 2
-            || offsets.len() < 2
-            || offsets[0] != 0
-            || offsets.last() != x.shape().first()
-            || offsets.windows(2).any(|w| w[0] >= w[1])
-        {
-            return Err(invalid(
-                "packed offsets must strictly increase from zero to token count",
-            ));
-        }
-        let mut ys = Vec::new();
-        let mut states = Vec::new();
-        for w in offsets.windows(2) {
-            let (y, state) =
-                self.forward_sequence(&x.narrow(0, w[0], w[1] - w[0])?.unsqueeze(0)?, None)?;
-            ys.push(y.squeeze(Some(0))?);
-            states.push(state);
-        }
-        Ok((Tensor::concat(&ys, 0)?, states))
-    }
-
     fn run(
         &self,
         x: &Tensor,
@@ -401,16 +382,8 @@ impl Mamba3 {
         checked_elements(&[b, t, h, r, n])?;
         checked_elements(&[b, t, h, r, p])?;
         checked_elements(&[b, h, p, n])?;
-        if let Some(s) = prior
-            && (s.angle.shape() != [b, h, f]
-                || s.ssm.shape() != [b, h, p, n]
-                || s.key.shape() != [b, h, r, n]
-                || s.value.shape() != [b, h, p]
-                || [&s.angle, &s.ssm, &s.key, &s.value]
-                    .iter()
-                    .any(|x| x.dtype() != dtype))
-        {
-            return Err(invalid("cache shape or dtype mismatch"));
+        if let Some(s) = prior {
+            self.validate_state(s, b, dtype)?;
         }
         if crate::amp::is_autocast_enabled() {
             return crate::amp::disabled(|| self.run(x, prior, external));

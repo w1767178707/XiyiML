@@ -1,5 +1,47 @@
 use super::{Buffer, Result, Tensor, half, is_grad_enabled};
 
+pub(super) fn sigmoid(x: f64) -> f64 {
+    if x >= 0. {
+        1. / (1. + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1. + e)
+    }
+}
+
+// For F32 activations, evaluate tanh(z) as the odd/even ratio of the
+// [13/13] Padé polynomials for exp(2z). Both polynomials in z² have
+// positive coefficients and |z| <= 2. Keep the unrounded slope for backward.
+#[inline]
+pub(crate) fn gate_block<const SIGMOID: bool, const N: usize>(input: [f64; N]) -> [f64; N] {
+    let scalar = if SIGMOID { sigmoid } else { f64::tanh };
+    let bound = if SIGMOID { 4. } else { 2. };
+    if N == 1 || !input.iter().fold(true, |ok, x| ok & (x.abs() <= bound)) {
+        return input.map(scalar);
+    }
+    let values = input.map(|x| {
+        let z = if SIGMOID { 0.5 * x } else { x };
+        let u = z * z;
+        let v = u * u;
+        let p = (7905853580625. + 1159525191825. * u)
+            + v * (41247931725. + 523783260. * u)
+            + v * v * (2552550. + 4095. * u + v);
+        let q = (7905853580625. + 3794809718700. * u)
+            + v * (252070693875. + 5237832600. * u)
+            + v * v * (41351310. + 120120. * u + 91. * v);
+        let y = z * p / q;
+        if SIGMOID { 0.5 + 0.5 * y } else { y }
+    });
+    // F32 rounding discards 29 bits of a normal double's significand.
+    // Re-evaluate a block near a rounding midpoint with the scalar kernel.
+    if values.iter().fold(false, |near, y| {
+        near | ((y.to_bits() & ((1 << 29) - 1)).abs_diff(1 << 28) < 1024)
+    }) {
+        return input.map(scalar);
+    }
+    values
+}
+
 pub(crate) fn positive_part(x: f64) -> f64 {
     if x.is_nan() { x } else { x.max(0.0) }
 }
@@ -14,6 +56,52 @@ pub(crate) fn positive_part_f32(x: f32) -> f32 {
 }
 
 impl Tensor {
+    pub(super) fn gate<const SIGMOID: bool>(&self) -> Result<Self> {
+        let name = if SIGMOID {
+            "tensor::sigmoid"
+        } else {
+            "tensor::tanh"
+        };
+        let scalar = if SIGMOID { sigmoid } else { f64::tanh };
+        let slope = |y: f64| if SIGMOID { y * (1. - y) } else { 1. - y * y };
+        if self.dtype() != super::DType::F32 || self.numel() < 8 {
+            return self.unary(name, scalar, move |_, y| slope(y));
+        }
+        let _profile = crate::profiler::record_operation(name, &[self]);
+        let track = is_grad_enabled() && self.requires_grad();
+        let mut saved = Vec::with_capacity(if track { self.numel() } else { 0 });
+        let mut out = Vec::with_capacity(self.numel());
+        self.with_f32_data(|x| {
+            let (blocks, tail) = x.as_chunks::<8>();
+            for block in blocks {
+                let y = gate_block::<SIGMOID, 8>(block.map(f64::from));
+                out.extend(y.map(|v| v as f32));
+                if track {
+                    saved.extend(y);
+                }
+            }
+            for &v in tail {
+                let y = scalar(v.into());
+                out.push(y as f32);
+                if track {
+                    saved.push(y);
+                }
+            }
+        });
+        let out = Self::from_f32_values(out, self.shape())?;
+        if !track {
+            return Ok(out);
+        }
+        Ok(out.with_backward(vec![self.clone()], move |grad| {
+            Ok(vec![
+                grad.iter()
+                    .zip(&saved)
+                    .map(|(&g, &y)| g * slope(y))
+                    .collect(),
+            ])
+        }))
+    }
+
     /// Apply ReLU to a freshly computed affine output before exposing it to
     /// the caller. Shared storage, views and tracked execution use the usual
     /// operation, including its differentiable backward rule.

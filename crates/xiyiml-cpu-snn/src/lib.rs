@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 use xiyiml_cpu_ann::{
-    DType, Error, Result, Tensor, amp, autograd, dtype, enable_grad, fft, func, is_grad_enabled,
-    loss, nn, no_grad, optim, profiler, quantization, random,
+    DType, Error, Result, Tensor, amp, autograd, cpu, dtype, enable_grad, fft, func,
+    is_grad_enabled, loss, nn, no_grad, optim, profiler, quantization, random,
 };
 #[path = "../../../src/snn/mod.rs"]
 mod snn;

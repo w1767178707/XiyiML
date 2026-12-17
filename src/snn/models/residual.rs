@@ -54,13 +54,7 @@ struct Block {
 }
 impl Block {
     fn run(&self, x: &Tensor, state: Option<&FunctionalState<'_>>) -> Result<Tensor> {
-        let apply = |name: &str, input: &Tensor| -> Result<Tensor> {
-            let layer = self.layers.get_named(name).ok_or_else(invalid)?;
-            match state {
-                None => layer.forward(input),
-                Some(s) => layer.forward_with_state(input, &s.child(name)),
-            }
-        };
+        let apply = |name: &str, input: &Tensor| apply_named(&self.layers, state, name, input);
         let y = apply("branch", x)?;
         let skip = if self.layers.get_named("projection").is_some() {
             apply("projection", x)?
@@ -78,41 +72,7 @@ impl Block {
         }
     }
 }
-impl Module for Block {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.run(x, None)
-    }
-    fn forward_with_state(&self, x: &Tensor, s: &FunctionalState<'_>) -> Result<Tensor> {
-        self.run(x, Some(s))
-    }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.layers.parameters()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.layers.named_parameters()
-    }
-    fn named_buffers(&self) -> Vec<(String, Tensor)> {
-        self.layers.named_buffers()
-    }
-    fn named_children(&self) -> Vec<(String, &dyn Module)> {
-        self.layers.named_children()
-    }
-    fn named_mode_states(&self) -> Vec<(String, bool)> {
-        self.layers.named_mode_states()
-    }
-    fn load_mode_states(&mut self, s: &[(String, bool)]) -> Result<()> {
-        self.layers.load_mode_states(s)
-    }
-    fn train(&mut self) {
-        self.layers.train()
-    }
-    fn eval(&mut self) {
-        self.layers.eval()
-    }
-    fn is_training(&self) -> bool {
-        self.layers.is_training()
-    }
-}
+impl_branch_module!(Block);
 #[derive(Debug, Clone, Copy)]
 pub struct ResNetConfig {
     pub depth: ResNetDepth,

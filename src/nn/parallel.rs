@@ -42,22 +42,26 @@ struct ReplicaState {
 #[derive(Clone, Copy)]
 struct Execution {
     autocast: crate::amp::AutocastConfig,
-    precision: LinearPrecision,
+    linear: LinearPrecision,
+    matmul: cpu::MatmulPrecision,
     attention: super::SdpaBackend,
 }
 impl Execution {
     fn current() -> Self {
         Self {
             autocast: crate::amp::autocast_config(),
-            precision: cpu::linear_precision(),
+            linear: cpu::linear_precision(),
+            matmul: cpu::matmul_precision(),
             attention: super::sdpa_backend(),
         }
     }
     fn forward(&self, model: &impl Module, x: &Tensor, track: bool) -> Result<Tensor> {
-        cpu::with_linear_precision(self.precision, || {
-            super::with_sdpa_backend(self.attention, || {
-                crate::amp::autocast(self.autocast, || {
-                    crate::tensor::set_grad_enabled(track, || model.forward(x))
+        cpu::with_linear_precision(self.linear, || {
+            cpu::with_matmul_precision(self.matmul, || {
+                super::with_sdpa_backend(self.attention, || {
+                    crate::amp::autocast(self.autocast, || {
+                        crate::tensor::set_grad_enabled(track, || model.forward(x))
+                    })
                 })
             })
         })

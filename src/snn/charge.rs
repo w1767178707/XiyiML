@@ -9,11 +9,7 @@ pub(super) fn invalid_voltage() -> Error {
 }
 
 pub(super) fn f32_values(tensor: &Tensor) -> Result<Vec<f32>> {
-    Ok(tensor
-        .data_f32_bits()?
-        .into_iter()
-        .map(f32::from_bits)
-        .collect())
+    tensor.cpu_read(<[f32]>::to_vec, |_| unreachable!("validated F32 tensor"))
 }
 
 pub(super) enum Factor<T = Tensor> {
@@ -94,7 +90,15 @@ impl Charge {
         Ok(match self {
             Self::Integrate => Charge::Integrate,
             Self::ScaledInput(f) => Charge::ScaledInput(f.value()?),
-            Self::DecayInput(f) => Charge::DecayInput(f.value()?),
+            Self::DecayInput(f) => Charge::DecayInput(match f.value()? {
+                // A power-of-two divisor has an exact binary reciprocal.
+                Factor::Divide(tau)
+                    if tau >= 1. && tau.is_finite() && tau.to_bits().trailing_zeros() >= 52 =>
+                {
+                    Factor::Multiply(tau.recip())
+                }
+                factor => factor,
+            }),
             Self::Retain(f) => Charge::Retain(f.value()?),
             Self::Leak(f) => Charge::Leak(f.value()?),
             Self::Nonlinear(model) => Charge::Nonlinear(model.values()?),
@@ -111,37 +115,25 @@ impl Charge {
     ) -> Result<(Tensor, Tensor)> {
         let charge = self.values()?;
         if input.dtype() == DType::F32 {
-            let mut spikes = f32_values(input)?;
             let mut v = match initial {
                 Some(v) => f32_values(v)?,
                 None => vec![config.reset.resting() as f32; input.numel() / steps],
             };
-            if !v.is_empty() {
-                charge.scan(&mut spikes, &mut v, config, |a| a, |_, _, _| {});
-            }
-            if v.iter().fold(false, |bad, value| bad | !value.is_finite()) {
-                return Err(invalid_voltage());
-            }
-            return Ok((
-                Tensor::from_f32_values(spikes, input.shape())?,
-                Tensor::from_f32_values(v, frame)?,
-            ));
+            let spikes = input.cpu_map_detached(
+                |x| charge.infer(x, &mut v, config),
+                |_| unreachable!("validated F32 tensor"),
+            )?;
+            return Ok((spikes, Tensor::from_f32_values(v, frame)?));
         }
-        let mut spikes = input.data();
         let mut v = match initial {
             Some(v) => v.data(),
             None => vec![config.reset.resting(); input.numel() / steps],
         };
-        if !v.is_empty() {
-            charge.scan(&mut spikes, &mut v, config, |a| a, |_, _, _| {});
-        }
-        if v.iter().fold(false, |bad, value| bad | !value.is_finite()) {
-            return Err(invalid_voltage());
-        }
-        Ok((
-            Tensor::new_with_dtype(spikes, input.shape(), input.dtype())?,
-            Tensor::new_with_dtype(v, frame, input.dtype())?,
-        ))
+        let spikes = input.cpu_map_detached(
+            |_| unreachable!("validated F64 tensor"),
+            |x| charge.infer(x, &mut v, config),
+        )?;
+        Ok((spikes, Tensor::new(v, frame)?))
     }
 }
 
@@ -174,7 +166,105 @@ impl Lane for f64 {
     }
 }
 
+pub(super) enum Scan<'a, R> {
+    Spikes(&'a mut [R]),
+    Recorded {
+        spikes: &'a mut [R],
+        charged: &'a mut [R],
+    },
+    Rate {
+        input: &'a [R],
+        sums: &'a mut [R],
+    },
+}
+
 impl Charge<Factor<f64>> {
+    fn infer<R: Lane>(&self, spikes: &mut [R], v: &mut [R], config: NeuronConfig) -> Result<()> {
+        if !v.is_empty() {
+            match (self, config.reset) {
+                (Self::Integrate, Reset::Hard(0.)) => {
+                    hard_zero(spikes, v, config.threshold, |x, v| v + x);
+                }
+                (Self::DecayInput(Factor::Multiply(rate)), Reset::Hard(rest)) if rest == 0. => {
+                    let rate = R::from_f64(*rate);
+                    let rest = R::from_f64(rest);
+                    hard_zero(spikes, v, config.threshold, |x, v| {
+                        v + (x - (v - rest)) * rate
+                    });
+                }
+                _ => self.scan(spikes, v, config, |a| a, |_, _, _| {}),
+            }
+        }
+        if v.iter()
+            .fold(false, |bad, value| bad | !value.as_f64().is_finite())
+        {
+            return Err(invalid_voltage());
+        }
+        Ok(())
+    }
+
+    pub(super) fn rates<R: Lane + Send + Sync>(
+        &self,
+        data: &[R],
+        sample: usize,
+        width: usize,
+        config: NeuronConfig,
+    ) -> Result<Vec<R>> {
+        let batches = data.len() / sample;
+        let mut out = vec![R::from_f64(0.); batches * width];
+        let steps = (sample / width) as f64;
+        let run = |data: &[R], out: &mut [R]| {
+            let rest = R::from_f64(config.reset.resting());
+            let mut voltage = vec![rest; width];
+            let mut invalid = false;
+            for (input, sums) in data.chunks_exact(sample).zip(out.chunks_exact_mut(width)) {
+                voltage.fill(rest);
+                self.scan_into(
+                    Scan::Rate { input, sums },
+                    &mut voltage,
+                    config,
+                    |x| x,
+                    |_, _, _| {},
+                );
+                for (sum, v) in sums.iter_mut().zip(&voltage) {
+                    invalid |= !v.as_f64().is_finite();
+                    *sum = R::from_f64(sum.as_f64() / steps);
+                }
+            }
+            invalid
+        };
+        let workers = (data.len() / 131_072).min(batches).min(8);
+        let workers = if workers > 1 {
+            workers.min(crate::cpu::num_threads())
+        } else {
+            1
+        };
+        let invalid = if workers == 1 {
+            run(data, &mut out)
+        } else {
+            std::thread::scope(|scope| {
+                let group = batches.div_ceil(workers);
+                let mut chunks = data
+                    .chunks(group * sample)
+                    .zip(out.chunks_mut(group * width));
+                let (input, sums) = chunks.next().expect("nonempty batch");
+                let tasks: Vec<_> = chunks
+                    .map(|(x, y)| scope.spawn(move || run(x, y)))
+                    .collect();
+                let mut invalid = run(input, sums);
+                for task in tasks {
+                    invalid |= task.join().expect("rate worker");
+                }
+                invalid
+            })
+        };
+        if invalid {
+            Err(invalid_voltage())
+        } else {
+            Ok(out)
+        }
+    }
+
     pub(super) fn scan<R: Lane>(
         &self,
         spikes: &mut [R],
@@ -183,10 +273,21 @@ impl Charge<Factor<f64>> {
         round: impl Fn(R) -> R,
         record: impl FnMut(R, R, R),
     ) {
+        self.scan_into(Scan::Spikes(spikes), voltage, config, round, record)
+    }
+
+    pub(super) fn scan_into<R: Lane>(
+        &self,
+        output: Scan<'_, R>,
+        voltage: &mut [R],
+        config: NeuronConfig,
+        round: impl Fn(R) -> R,
+        record: impl FnMut(R, R, R),
+    ) {
         let rest = R::from_f64(config.reset.resting());
         macro_rules! scan {
             ($charge:expr) => {
-                scan_with_reset(spikes, voltage, config, &round, $charge, record)
+                scan_with_reset(output, voltage, config, &round, $charge, record)
             };
         }
         match self {
@@ -266,8 +367,26 @@ impl Charge<Factor<f64>> {
     }
 }
 
-fn scan_with_reset<R: Lane>(
+fn hard_zero<R: Lane>(
     spikes: &mut [R],
+    voltage: &mut [R],
+    threshold: f64,
+    charge: impl Fn(R, R) -> R,
+) {
+    let threshold = R::from_f64(threshold);
+    let zero = R::from_f64(0.);
+    let one = R::from_f64(1.);
+    for row in spikes.chunks_exact_mut(voltage.len()) {
+        for (x, v) in row.iter_mut().zip(&mut *voltage) {
+            let h = charge(*x, *v);
+            *x = if h >= threshold { one } else { zero };
+            *v = h * (one - *x);
+        }
+    }
+}
+
+fn scan_with_reset<R: Lane>(
+    output: Scan<'_, R>,
     voltage: &mut [R],
     config: NeuronConfig,
     round: impl Fn(R) -> R,
@@ -280,17 +399,42 @@ fn scan_with_reset<R: Lane>(
     macro_rules! apply {
         ($reset:expr) => {{
             let reset = $reset;
-            for row in spikes.chunks_exact_mut(voltage.len()) {
-                for (x, v) in row.iter_mut().zip(&mut *voltage) {
-                    let h = charge(*x, *v);
-                    record(*x, *v, h);
-                    let s = if round(h - threshold) >= zero {
-                        one
-                    } else {
-                        zero
-                    };
-                    *v = reset(h, s);
-                    *x = s;
+            let mut step = |x, v: &mut R| {
+                let h = charge(x, *v);
+                record(x, *v, h);
+                let s = if round(h - threshold) >= zero {
+                    one
+                } else {
+                    zero
+                };
+                *v = reset(h, s);
+                (s, h)
+            };
+            match output {
+                Scan::Spikes(spikes) => {
+                    for row in spikes.chunks_exact_mut(voltage.len()) {
+                        for (x, v) in row.iter_mut().zip(&mut *voltage) {
+                            *x = step(*x, v).0;
+                        }
+                    }
+                }
+                Scan::Recorded { spikes, charged } => {
+                    let width = voltage.len();
+                    for (row, history) in spikes
+                        .chunks_exact_mut(width)
+                        .zip(charged.chunks_exact_mut(width))
+                    {
+                        for ((x, h), v) in row.iter_mut().zip(history).zip(&mut *voltage) {
+                            (*x, *h) = step(*x, v);
+                        }
+                    }
+                }
+                Scan::Rate { input, sums } => {
+                    for row in input.chunks_exact(voltage.len()) {
+                        for ((&x, v), sum) in row.iter().zip(&mut *voltage).zip(&mut *sums) {
+                            *sum = *sum + step(x, v).0;
+                        }
+                    }
                 }
             }
         }};

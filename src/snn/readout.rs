@@ -22,6 +22,24 @@ pub trait SpikingCell: std::fmt::Debug {
     fn batch_first(&self, _: &Tensor, _: Option<&FunctionalState<'_>>) -> Result<Option<Tensor>> {
         Ok(None)
     }
+    /// Reduce time while scanning when a cell does not need to return its spikes.
+    fn batch_first_rate(
+        &self,
+        input: &Tensor,
+        state: Option<&FunctionalState<'_>>,
+    ) -> Result<Option<Tensor>> {
+        self.batch_first(input, state)?
+            .map(|spikes| spikes.mean_dim(1, false))
+            .transpose()
+    }
+    /// Optional fused reduction of a time-major sequence.
+    fn time_major_rate(
+        &self,
+        _: &Tensor,
+        _: Option<&FunctionalState<'_>>,
+    ) -> Result<Option<Tensor>> {
+        Ok(None)
+    }
     fn supports_single_step(&self) -> bool {
         self.stream_memory().is_some()
     }
@@ -46,11 +64,13 @@ pub trait SpikingCell: std::fmt::Debug {
     }
 }
 
-impl SpikingCell for Neuron {
-    fn batch_first(
+impl Neuron {
+    fn scan_layer(
         &self,
         input: &Tensor,
         state: Option<&FunctionalState<'_>>,
+        rate: bool,
+        time_axis: usize,
     ) -> Result<Option<Tensor>> {
         if input.ndim() < 2
             || input.numel() == 0
@@ -63,25 +83,48 @@ impl SpikingCell for Neuron {
             _ => None,
         };
         let charge = self.charge(input.dtype(), weight)?;
-        self.validate_voltage(&input.shape()[2..], input.dtype(), None)?;
+        let mut frame = input.shape();
+        let steps = frame.remove(time_axis);
+        let batch_first = (time_axis == 1).then_some(frame[0]);
+        self.validate_voltage(&frame, input.dtype(), None)?;
         let config = self.config.for_dtype(input.dtype());
-        let shape = input.shape();
+        // Binary counts remain exact up to 2^24 in F32. Longer sequences use
+        // the general time-major reduction with its F64 accumulator.
+        if rate && input.dtype() == crate::DType::F32 && steps > 1 << 24 {
+            return Ok(None);
+        }
         if !charge.can_fuse(input, None) {
             // The scaled IF rule reduces the gain over all time-major values in order.
-            if shape[0] == 1 || matches!(charge, super::Charge::ScaledInput(_)) {
+            if batch_first.is_some() && matches!(charge, super::Charge::ScaledInput(_)) {
                 return Ok(None);
             }
-            let mut frame = shape.clone();
-            frame.remove(1);
             let voltage = Tensor::full(&frame, config.reset.resting(), input.dtype())?;
-            return Ok(
-                super::bptt::scan_layout(input, &voltage, &charge, config, shape[0])?
-                    .map(|pair| pair.0),
-            );
+            return Ok(super::bptt::scan_layout(
+                input,
+                &voltage,
+                &charge,
+                config,
+                batch_first,
+                rate,
+            )?
+            .map(|pair| pair.0));
         }
         let kernel = charge.values()?;
-        let sample = input.numel() / shape[0];
-        let width = sample / shape[1];
+        let sample = input.numel() / batch_first.unwrap_or(1);
+        let width = sample / steps;
+        if rate {
+            return input
+                .cpu_read(
+                    |x| {
+                        Tensor::from_f32_values(
+                            kernel.rates(x, sample, width, config)?,
+                            frame.clone(),
+                        )
+                    },
+                    |x| Tensor::new(kernel.rates(x, sample, width, config)?, frame.clone()),
+                )?
+                .map(Some);
+        }
         macro_rules! run {
             ($spikes:ident,$scalar:ty) => {{
                 let rest = config.reset.resting() as $scalar;
@@ -98,6 +141,30 @@ impl SpikingCell for Neuron {
         }
         let y = input.cpu_map_detached(|spikes| run!(spikes, f32), |spikes| run!(spikes, f64))?;
         Ok(Some(y))
+    }
+}
+
+impl SpikingCell for Neuron {
+    fn batch_first(
+        &self,
+        input: &Tensor,
+        state: Option<&FunctionalState<'_>>,
+    ) -> Result<Option<Tensor>> {
+        self.scan_layer(input, state, false, 1)
+    }
+    fn batch_first_rate(
+        &self,
+        input: &Tensor,
+        state: Option<&FunctionalState<'_>>,
+    ) -> Result<Option<Tensor>> {
+        self.scan_layer(input, state, true, 1)
+    }
+    fn time_major_rate(
+        &self,
+        input: &Tensor,
+        state: Option<&FunctionalState<'_>>,
+    ) -> Result<Option<Tensor>> {
+        self.scan_layer(input, state, true, 0)
     }
     fn stream_memory(&self) -> Option<&dyn crate::nn::TemporalMemory> {
         Some(self)
@@ -140,6 +207,10 @@ impl<M: Model<N>, const N: usize> SpikingCell for StatefulNeuron<M, N> {
 }
 
 impl<C: SpikingCell> SpikingLayer<C> {
+    pub fn cell(&self) -> &C {
+        &self.neuron
+    }
+
     pub fn is_rate(&self) -> bool {
         matches!(self.output, Output::Rate)
     }
@@ -162,7 +233,12 @@ impl<C: SpikingCell> SpikingLayer<C> {
         }
     }
 
-    fn run(&self, input: &Tensor, state: Option<&FunctionalState<'_>>) -> Result<Tensor> {
+    fn run(
+        &self,
+        input: &Tensor,
+        state: Option<&FunctionalState<'_>>,
+        output: &Output,
+    ) -> Result<Tensor> {
         use crate::nn::StepMode;
         if self.mode == StepMode::Single {
             if state.is_none() {
@@ -178,21 +254,27 @@ impl<C: SpikingCell> SpikingLayer<C> {
                 "spiking layer expects time and batch axes".into(),
             ));
         }
-        if self.mode == StepMode::BatchFirst
-            && let Some(y) = self.neuron.batch_first(input, state)?
-        {
-            return match self.output {
-                Output::Rate => y.mean_dim(1, false),
-                Output::Sequence => Ok(y),
+        if self.mode == StepMode::BatchFirst {
+            let y = match output {
+                Output::Rate => self.neuron.batch_first_rate(input, state)?,
+                Output::Sequence => self.neuron.batch_first(input, state)?,
             };
+            if let Some(y) = y {
+                return Ok(y);
+            }
         }
         let x = match self.mode {
             StepMode::BatchFirst => input.transpose(0, 1)?,
             StepMode::TimeLast => input.movedim(&[-1], &[0])?,
             _ => input.clone(),
         };
+        if matches!(output, Output::Rate)
+            && let Some(y) = self.neuron.time_major_rate(&x, state)?
+        {
+            return Ok(y);
+        }
         let spikes = self.neuron.forward_sequence(&x, state)?;
-        match self.output {
+        match output {
             Output::Sequence => match self.mode {
                 StepMode::BatchFirst => spikes.transpose(0, 1),
                 StepMode::TimeLast => spikes.movedim(&[0], &[-1]),
@@ -204,6 +286,20 @@ impl<C: SpikingCell> SpikingLayer<C> {
 }
 
 impl<C: SpikingCell> Module for SpikingLayer<C> {
+    fn try_forward_mean(&self, input: &Tensor, axis: isize) -> Option<Result<Tensor>> {
+        use crate::nn::StepMode;
+        if self.is_rate() || input.ndim() < 2 {
+            return None;
+        }
+        let time = match self.mode {
+            StepMode::TimeMajor => 0,
+            StepMode::BatchFirst => 1,
+            StepMode::TimeLast => input.ndim() - 1,
+            StepMode::Single => return None,
+        } as isize;
+        (axis == time || axis == time - input.ndim() as isize)
+            .then(|| self.run(input, None, &Output::Rate))
+    }
     fn supports_step_mode(&self, mode: crate::nn::StepMode) -> bool {
         mode != crate::nn::StepMode::Single || self.neuron.supports_single_step()
     }
@@ -225,11 +321,11 @@ impl<C: SpikingCell> Module for SpikingLayer<C> {
         self.mode = mode;
     }
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        self.run(input, None)
+        self.run(input, None, &self.output)
     }
 
     fn forward_with_state(&self, input: &Tensor, state: &FunctionalState<'_>) -> Result<Tensor> {
-        self.run(input, Some(state))
+        self.run(input, Some(state), &self.output)
     }
 
     fn parameters(&self) -> Vec<Tensor> {

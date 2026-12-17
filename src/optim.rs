@@ -125,6 +125,15 @@ pub trait Optimizer: std::fmt::Debug {
     }
     fn parameters(&self) -> &[Tensor];
     fn step(&mut self) -> Result<()>;
+    /// A supported optimizer may expose staged, validated weights to a read-only
+    /// probe. Errors discard the update. None means nothing was executed.
+    #[doc(hidden)]
+    fn try_step_with_probe(
+        &mut self,
+        _probe: &mut dyn FnMut(&[Tensor]) -> Result<()>,
+    ) -> Option<Result<()>> {
+        None
+    }
     fn learning_rate(&self) -> f64;
     fn set_learning_rate(&mut self, learning_rate: f64) -> Result<()>;
     fn state_dict(&self) -> OptimizerState;
@@ -277,6 +286,10 @@ fn momentum_layout(k: OptimizerKind, c: &[f64]) -> Option<(usize, usize)> {
     }
 }
 pub(crate) fn state_momentums(state: &OptimizerState) -> Result<Option<Vec<f64>>> {
+    Ok(group_momentums(state)?.map(Iterator::collect))
+}
+
+fn group_momentums(state: &OptimizerState) -> Result<Option<impl Iterator<Item = f64> + '_>> {
     let Some((base, index)) = momentum_layout(state.kind, &state.config) else {
         return Ok(None);
     };
@@ -284,16 +297,22 @@ pub(crate) fn state_momentums(state: &OptimizerState) -> Result<Option<Vec<f64>>
         return Err(invalid("truncated optimizer configuration"));
     }
     let values = if state.config.len() == base {
-        vec![state.config[index]; state.param_groups.len()]
+        std::slice::from_ref(&state.config[index])
     } else if state.config.len() == base + state.param_groups.len() {
-        state.config[base..].to_vec()
+        &state.config[base..]
     } else {
         return Err(invalid("momentum group configuration mismatch"));
     };
-    for &value in &values {
+    for &value in values {
         unit(value, "momentum/beta1")?;
     }
-    Ok(Some(values))
+    Ok(Some(
+        values
+            .iter()
+            .copied()
+            .cycle()
+            .take(state.param_groups.len()),
+    ))
 }
 fn validate_config(k: OptimizerKind, config: &[f64]) -> Result<()> {
     let c = if let Some((base, _)) = momentum_layout(k, config) {
@@ -417,10 +436,46 @@ fn slots(k: OptimizerKind, n: usize, c: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>
         _ => (vec![0.0; n], vec![0.0; n], vec![]),
     }
 }
+#[derive(Default)]
+struct Candidate {
+    active: bool,
+    weight: ContiguousUpdate,
+    moments: [Vec<f64>; 3],
+}
+
+impl std::fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Candidate").finish_non_exhaustive()
+    }
+}
+
+impl Candidate {
+    fn trim(&mut self, remaining: &mut usize) {
+        fn retain<T>(values: &mut Vec<T>, remaining: &mut usize) {
+            let bytes = values.capacity() * size_of::<T>();
+            if bytes > *remaining {
+                *values = Vec::new();
+            } else {
+                *remaining -= bytes;
+            }
+        }
+        match &mut self.weight {
+            ContiguousUpdate::F32(v) => retain(v, remaining),
+            ContiguousUpdate::F64(v) => retain(v, remaining),
+        }
+        for values in &mut self.moments {
+            retain(values, remaining);
+        }
+    }
+}
+
+type StepProbe<'a> = dyn FnMut(&[Tensor]) -> Result<()> + 'a;
+
 #[derive(Debug)]
 struct Engine {
     parameters: Vec<Tensor>,
     state: OptimizerState,
+    scratch: Vec<Candidate>,
 }
 impl Engine {
     fn hyper_config(&self, rates: &[f64], momentums: Option<&[f64]>) -> Result<Vec<f64>> {
@@ -474,6 +529,7 @@ impl Engine {
         }
         let mut out = Self {
             parameters: vec![],
+            scratch: Vec::new(),
             state: OptimizerState {
                 kind,
                 step: 0,
@@ -709,49 +765,81 @@ impl Engine {
         }
         Ok(())
     }
-    fn contiguous_sgd_step(&mut self) -> Result<()> {
+    fn dense_step(&mut self, probe: Option<&mut StepProbe<'_>>) -> Result<()> {
         let step = increment(self.state.step)?;
-        let mut candidates: Vec<Option<ContiguousUpdate>> =
-            (0..self.parameters.len()).map(|_| None).collect();
-        for group in &self.state.param_groups {
-            for &i in &group.parameter_indices {
-                let candidate = self.parameters[i]
-                    .stage_contiguous_sgd(group.learning_rate, group.weight_decay)?;
-                if candidate.is_some() {
-                    increment(self.state.parameter_steps[i])?;
+        // Keep the scratch indexed by parameter, even when groups are reordered.
+        // Taking ownership drops all staged values on an early error.
+        let mut updates = std::mem::take(&mut self.scratch);
+        updates.resize_with(self.parameters.len(), Candidate::default);
+        let momentums = group_momentums(&self.state)?.expect("Adam and SGD have momentum");
+        if self.state.kind == OptimizerKind::Adam {
+            self.stage_adam(&mut updates, momentums)?;
+        } else {
+            self.stage_sgd(&mut updates, momentums)?;
+        }
+
+        // A full-storage swap keeps the old values in scratch until the probe
+        // succeeds. Reverse commit order also restores aliased leaves.
+        let probing = probe.is_some();
+        if let Some(probe) = probe {
+            for (p, update) in self.parameters.iter().zip(&mut updates) {
+                if update.active {
+                    update.weight.commit(p);
                 }
-                candidates[i] = candidate;
+            }
+            if let Err(error) = probe(&self.parameters) {
+                for (p, update) in self.parameters.iter().zip(&mut updates).rev() {
+                    if update.active {
+                        update.weight.commit(p);
+                    }
+                }
+                return Err(error);
             }
         }
-        // All reads finish before the first write. A checkpoint can reorder
-        // the groups and several leaf tensors can share the same storage.
-        for (i, candidate) in candidates.into_iter().enumerate() {
-            if let Some(candidate) = candidate {
-                candidate.commit(&self.parameters[i]);
+        // All reads finish before the first write, including overlapping leaves.
+        let mut remaining = 32 * 1024 * 1024;
+        for (i, update) in updates.iter_mut().enumerate() {
+            if update.active {
+                let p = &self.parameters[i];
+                if !probing {
+                    match &mut update.weight {
+                        ContiguousUpdate::F64(values)
+                            if p.dtype() != DType::F64 || !p.is_contiguous() =>
+                        {
+                            p.assign(values)?;
+                        }
+                        values => values.commit(p),
+                    }
+                }
+                let [first, second, maxima] = &mut update.moments;
+                if self.state.kind == OptimizerKind::Adam {
+                    std::mem::swap(&mut self.state.first_moments[i], first);
+                    std::mem::swap(&mut self.state.second_moments[i], second);
+                    std::mem::swap(&mut self.state.extra_moments[i], maxima);
+                } else if !first.is_empty() {
+                    std::mem::swap(&mut self.state.first_moments[i], first);
+                }
                 self.state.parameter_steps[i] += 1;
+                update.active = false;
             }
+            update.trim(&mut remaining);
         }
         self.state.step = step;
+        self.scratch = updates;
         Ok(())
     }
+
     fn step(&mut self) -> Result<()> {
-        let momentums = state_momentums(&self.state)?;
-        if self.state.kind == OptimizerKind::Adam {
-            return self.adam_step(momentums.as_deref().expect("Adam has group betas"));
-        }
-        if self.state.kind == OptimizerKind::Sgd
-            && self
-                .parameters
-                .iter()
-                .all(|p| p.is_contiguous() && matches!(p.dtype(), DType::F32 | DType::F64))
+        if self.state.kind == OptimizerKind::Adam
+            || (self.state.kind == OptimizerKind::Sgd
+                && self
+                    .parameters
+                    .iter()
+                    .all(|p| p.is_contiguous() && matches!(p.dtype(), DType::F32 | DType::F64)))
         {
-            let rates = momentums.as_deref().expect("SGD has group momentum");
-            return if rates.iter().all(|&m| m == 0.) {
-                self.contiguous_sgd_step()
-            } else {
-                self.contiguous_momentum_step(rates)
-            };
+            return self.dense_step(None);
         }
+        let momentums = state_momentums(&self.state)?;
         let gradients = checked_gradients(&self.parameters)?;
         let mut s = self.state.clone();
         s.step = increment(s.step)?;
@@ -1034,6 +1122,20 @@ macro_rules! impl_optimizer {
             }
             fn step(&mut self) -> Result<()> {
                 self.inner.step()
+            }
+            fn try_step_with_probe(
+                &mut self,
+                probe: &mut dyn FnMut(&[Tensor]) -> Result<()>,
+            ) -> Option<Result<()>> {
+                if matches!(
+                    self.inner.state.kind,
+                    OptimizerKind::Sgd | OptimizerKind::Adam
+                ) && self.inner.parameters.iter().all(Tensor::can_swap_update)
+                {
+                    Some(self.inner.dense_step(Some(probe)))
+                } else {
+                    None
+                }
             }
             fn learning_rate(&self) -> f64 {
                 self.inner.state.learning_rate

@@ -24,3 +24,9 @@ cargo run -p xiyiml-cli --locked --offline -- datasets
 源码 ZIP 保留 workspace。离线 SDK 和 crates.io 库包使用相同的模块源码。在 Windows 执行 `py -3.11 packaging/source.py artifacts/dist`，在 Linux 执行 `python3 packaging/source.py artifacts/dist`，即可生成源码 ZIP 与独立库包。需要检查提交给注册表的工程时，可附加 `--registry-source artifacts/registry` 将它写入新目录。测试和数值对照数据的运行方法见[测试说明](testing.md)。
 
 The workspace has eight members and one lockfile. Applications import the public `xiyiml` crate. The spiking backend and dataset readers share the CPU tensor type and automatic differentiation graph. The CPU tensor backend depends on the core crate for shared types, precision conversions, errors and randomness. The CLI and training projects consume the public API.
+
+## 可选 GPU 扩展 · Optional GPU extension
+
+`crates/xiyiml-gpu` 是希夷的可选加速模块，通过路径依赖复用根目录的 `xiyiml`。`Accelerate` 为现有模型添加 `accelerate(&gpu)`，通过 `Sequential` 和自定义 `ForwardGraph` 的操作与配置选择设备内核。它有独立的 Cargo 工作区和锁文件，默认 CPU 构建和离线测试不会解析 GPU 依赖。完整源码包含扩展，单独的 CPU crate 和离线 SDK 不包含扩展。[构建、训练与实机验证](gpu.md)
+
+`crates/xiyiml-gpu` is an optional accelerator that depends on the root `xiyiml` crate by path. The `Accelerate` extension trait adds `accelerate(&gpu)` to existing models and uses the layers and operations of `Sequential` and user-defined `ForwardGraph` programs to select device kernels. Its separate workspace and lockfile keep GPU dependencies out of offline CPU builds and tests. The extension ships in the full source tree. The standalone CPU crate and offline SDK omit it. [Build, train and verify on hardware](gpu.md)

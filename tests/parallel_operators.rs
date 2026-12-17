@@ -78,6 +78,47 @@ fn cpu_replica_gradients_match_pytorch() -> Result<()> {
 }
 
 #[test]
+fn replicas_refresh_matmul_precision_independently_of_linear() -> Result<()> {
+    use xiyiml::cpu::{self, MatmulPrecision};
+
+    #[derive(Debug)]
+    struct Projection;
+    impl Module for Projection {
+        fn forward(&self, input: &Tensor) -> Result<Tensor> {
+            assert_eq!(cpu::linear_precision(), cpu::LinearPrecision::Float64);
+            input.matmul(&Tensor::from_f32_values(vec![1.; 64 * 64], vec![64, 64])?)
+        }
+        fn parameters(&self) -> Vec<Tensor> {
+            Vec::new()
+        }
+        fn reusable_inference_replica(&self) -> bool {
+            true
+        }
+    }
+
+    let model = DataParallel::new(Projection, 2, || Ok(Projection))?;
+    let mut row = [0.; 64];
+    row[..3].copy_from_slice(&[16_777_216., 1., -16_777_216.]);
+    let x = Tensor::from_f32_values(row.repeat(32), vec![32, 64])?;
+    x.set_requires_grad(true)?;
+    let run = |precision| cpu::with_matmul_precision(precision, || model.forward(&x));
+    let training = run(MatmulPrecision::Float32)?;
+    assert_eq!(training.data(), vec![0.; 32 * 64]);
+    training.sum()?.backward()?;
+    assert_eq!(x.grad().unwrap(), vec![64.; 32 * 64]);
+    xiyiml::no_grad(|| {
+        for (policy, expected) in [
+            (MatmulPrecision::Float64, 1.),
+            (MatmulPrecision::Float32, 0.),
+            (MatmulPrecision::Float64, 1.),
+        ] {
+            assert_eq!(run(policy)?.data(), vec![expected; 32 * 64]);
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn replicas_use_distinct_os_threads_and_inherit_cpu_policies() -> Result<()> {
     use std::{
         collections::HashSet,

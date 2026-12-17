@@ -503,9 +503,7 @@ impl Module for QuantizedConvNd {
 pub struct QatConvNd {
     conv: ConvNd,
     spatial_metadata: Tensor,
-    activation_fake_quant: FakeQuantize,
-    weight_fake_quant: FakeQuantize,
-    training: bool,
+    qat: qat::QatState,
 }
 impl QatConvNd {
     pub fn new(config: ConvNdConfig, rng: &mut Rng) -> Result<Self> {
@@ -523,50 +521,37 @@ impl QatConvNd {
         Ok(Self {
             conv,
             spatial_metadata: Tensor::from_i64(metadata, vec![metadata_len])?,
-            activation_fake_quant: FakeQuantize::new(MinMaxObserver::new(
-                QuantizedDType::U8,
-                QuantizationScheme::Affine,
-            )?)?,
-            weight_fake_quant: FakeQuantize::new(MinMaxObserver::per_channel(
-                QuantizedDType::I8,
-                QuantizationScheme::Symmetric,
-                0,
-                channels,
-            )?)?,
-            training: true,
+            qat: qat::QatState::new(channels)?,
         })
     }
     pub fn float_layer(&self) -> &ConvNd {
         &self.conv
     }
     pub fn activation_fake_quant(&self) -> &FakeQuantize {
-        &self.activation_fake_quant
+        &self.qat.activation
     }
     pub fn weight_fake_quant(&self) -> &FakeQuantize {
-        &self.weight_fake_quant
+        &self.qat.weight
     }
     pub fn freeze_observers(&self) -> Result<()> {
-        self.activation_fake_quant.enable_observer(false)?;
-        self.weight_fake_quant.enable_observer(false)
+        self.qat.activation.enable_observer(false)?;
+        self.qat.weight.enable_observer(false)
     }
     pub fn enable_fake_quant(&self, enabled: bool) -> Result<()> {
-        self.activation_fake_quant.enable_fake_quant(enabled)?;
-        self.weight_fake_quant.enable_fake_quant(enabled)
+        self.qat.activation.enable_fake_quant(enabled)?;
+        self.qat.weight.enable_fake_quant(enabled)
     }
     pub fn convert(&self) -> Result<QuantizedConvNd> {
-        if !self.activation_fake_quant.observer().is_initialized()?
-            || !self.weight_fake_quant.observer().is_initialized()?
+        if !self.qat.activation.observer().is_initialized()?
+            || !self.qat.weight.observer().is_initialized()?
         {
             return Err(invalid("calibrate QAT convolution before conversion"));
         }
         QuantizedConvNd::from_quantized(
-            QuantizedTensor::quantize(
-                &self.conv.weight,
-                self.weight_fake_quant.calculate_qparams()?,
-            )?,
+            QuantizedTensor::quantize(&self.conv.weight, self.qat.weight.calculate_qparams()?)?,
             self.conv.bias.as_ref(),
             self.conv.config().clone(),
-            ActivationQuantization::Static(self.activation_fake_quant.calculate_qparams()?),
+            ActivationQuantization::Static(self.qat.activation.calculate_qparams()?),
         )
     }
 }
@@ -643,8 +628,8 @@ impl Module for QatConvNd {
             return self.conv.forward(input);
         }
         floating_convolution(
-            &self.activation_fake_quant.forward(input)?,
-            &self.weight_fake_quant.forward(&self.conv.weight)?,
+            &self.qat.activation.forward(input)?,
+            &self.qat.weight.forward(&self.conv.weight)?,
             self.conv.bias.as_ref(),
             self.conv.config(),
         )
@@ -660,20 +645,10 @@ impl Module for QatConvNd {
             .collect()
     }
     fn named_buffers(&self) -> Vec<(String, Tensor)> {
-        let mut buffers = vec![("convolution_metadata".into(), self.spatial_metadata.clone())];
-        buffers.extend(
-            [
-                ("activation_fake_quant", &self.activation_fake_quant),
-                ("weight_fake_quant", &self.weight_fake_quant),
-            ]
-            .into_iter()
-            .flat_map(|(p, m)| {
-                m.named_buffers()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("{p}.{n}"), t))
-            }),
-        );
-        buffers
+        let metadata = ("convolution_metadata".into(), self.spatial_metadata.clone());
+        std::iter::once(metadata)
+            .chain(self.qat.named_buffers())
+            .collect()
     }
     fn validate_state_dict(&self, state: &BTreeMap<String, Tensor>) -> Result<()> {
         let metadata = state
@@ -699,58 +674,31 @@ impl Module for QatConvNd {
         check_weight(self.conv.config(), weight, bias)?;
         self.conv
             .validate_state_dict(&crate::nn::state_children(state, "conv"))?;
-        self.activation_fake_quant
-            .validate_state_dict(&crate::nn::state_children(state, "activation_fake_quant"))?;
-        self.weight_fake_quant
-            .validate_state_dict(&crate::nn::state_children(state, "weight_fake_quant"))
+        self.qat.validate_state_dict(state)
     }
     fn train(&mut self) {
-        self.training = true;
-        self.activation_fake_quant.train();
-        self.weight_fake_quant.train();
+        self.qat.set_training(true);
     }
     fn eval(&mut self) {
-        self.training = false;
-        self.activation_fake_quant.eval();
-        self.weight_fake_quant.eval();
+        self.qat.set_training(false);
     }
     fn is_training(&self) -> bool {
-        self.training
+        self.qat.training
     }
     fn named_mode_states(&self) -> Vec<(String, bool)> {
-        vec![
-            (String::new(), self.training),
-            (
-                "activation_fake_quant".into(),
-                self.activation_fake_quant.is_training(),
-            ),
-            (
-                "weight_fake_quant".into(),
-                self.weight_fake_quant.is_training(),
-            ),
-        ]
+        self.qat.named_mode_states()
     }
     fn load_mode_states(&mut self, states: &[(String, bool)]) -> Result<()> {
         self.validate_mode_states(states)?;
-        let mode = |name: &str| {
-            states
-                .iter()
-                .find(|(n, _)| n == name)
-                .expect("validated mode schema")
-                .1
-        };
-        self.training = mode("");
-        self.activation_fake_quant
-            .load_mode_states(&[(String::new(), mode("activation_fake_quant"))])?;
-        self.weight_fake_quant
-            .load_mode_states(&[(String::new(), mode("weight_fake_quant"))])
+        self.qat.restore_validated_modes(states);
+        Ok(())
     }
     fn to_dtype(&self, dtype: DType) -> Result<()> {
         if !matches!(dtype, DType::F32 | DType::F64) {
             return Err(invalid("QAT convolution supports F32/F64"));
         }
         self.conv.to_dtype(dtype)?;
-        self.activation_fake_quant.to_dtype(dtype)?;
-        self.weight_fake_quant.to_dtype(dtype)
+        self.qat.activation.to_dtype(dtype)?;
+        self.qat.weight.to_dtype(dtype)
     }
 }

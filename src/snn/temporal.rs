@@ -45,7 +45,7 @@ macro_rules! temporal_layer {
     };
 }
 #[derive(Debug, Clone, Copy)]
-enum Pattern {
+pub enum PsnPattern {
     Dense(usize),
     Masked {
         steps: usize,
@@ -54,6 +54,7 @@ enum Pattern {
     },
     Sliding(usize),
 }
+use PsnPattern as Pattern;
 
 #[derive(Debug, Clone)]
 pub struct PsnState {
@@ -87,6 +88,13 @@ pub struct Psn {
     stream: RefCell<Option<PsnState>>,
 }
 impl Psn {
+    pub fn pattern(&self) -> PsnPattern {
+        self.pattern
+    }
+    pub fn surrogate(&self) -> Surrogate {
+        self.surrogate
+    }
+
     pub fn new(steps: usize, surrogate: Surrogate, rng: &mut Rng) -> Result<Self> {
         surrogate.validate()?;
         let n = steps

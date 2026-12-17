@@ -3,16 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#ffffff">
-  <meta name="description" data-content-en="XiyiML is a pure Rust AI framework for machine learning, deep learning and brain-inspired computing. Train spiking neural networks and Mamba-3 on CPU." content="希夷 XiyiML 是面向机器学习、深度学习与类脑计算的纯 Rust 人工智能框架。用 CPU 训练脉冲神经网络，运行 Mamba-3，复现 11 份真实数据源上的实验。">
+  <meta name="theme-color" content="#071634">
+  <meta name="application-name" content="XiyiML">
+  <meta name="version" content="0.1.4-alpha">
+  <meta name="description" data-content-en="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解人工与脉冲神经网络、命令行应用、离线示例、自定义模型和完整源码中的可选 Vulkan 模块。">
   <meta property="og:title" data-content-en="XiyiML · Deep learning and neuromorphic computing in Rust" content="希夷 XiyiML · Rust 深度学习与类脑计算框架">
-  <meta property="og:description" data-content-en="XiyiML is a pure Rust AI framework for machine learning, deep learning and brain-inspired computing. Train spiking neural networks and Mamba-3 on CPU." content="希夷 XiyiML 是面向机器学习、深度学习与类脑计算的纯 Rust 人工智能框架。用 CPU 训练脉冲神经网络，运行 Mamba-3，复现 11 份真实数据源上的实验。">
+  <meta property="og:description" data-content-en="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解人工与脉冲神经网络、命令行应用、离线示例、自定义模型和完整源码中的可选 Vulkan 模块。">
   <meta property="og:url" data-content-en="https://w1767178707.github.io/XiyiML/en/" content="https://w1767178707.github.io/XiyiML/">
   <meta property="og:locale" data-content-en="en_US" content="zh_CN">
   <meta property="og:site_name" content="XiyiML">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" data-content-en="XiyiML · Deep learning and neuromorphic computing in Rust" content="希夷 XiyiML · Rust 深度学习与类脑计算框架">
-  <meta name="twitter:description" data-content-en="XiyiML is a pure Rust AI framework for machine learning, deep learning and brain-inspired computing. Train spiking neural networks and Mamba-3 on CPU." content="希夷 XiyiML 是面向机器学习、深度学习与类脑计算的纯 Rust 人工智能框架。用 CPU 训练脉冲神经网络，运行 Mamba-3，复现 11 份真实数据源上的实验。">
+  <meta name="twitter:description" data-content-en="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解人工与脉冲神经网络、命令行应用、离线示例、自定义模型和完整源码中的可选 Vulkan 模块。">
   <meta name="twitter:image" content="https://w1767178707.github.io/XiyiML/hero.webp">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"XiyiML","alternateName":"希夷","codeRepository":"https://github.com/w1767178707/XiyiML","url":"https://w1767178707.github.io/XiyiML/","license":"https://github.com/w1767178707/XiyiML/blob/main/LICENSE","programmingLanguage":"Rust","keywords":["AI","machine learning","deep learning","brain-inspired computing","neuromorphic computing","spiking neural networks","Mamba-3","人工智能","机器学习","深度学习","类脑计算","脉冲神经网络"]}</script>
   <meta property="og:type" content="website">
@@ -25,53 +27,128 @@
   <link rel="icon" href="./mark.png" type="image/png">
   <link rel="preload" href="./fonts/dm-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="./style.css">
-  <noscript><style>.gallery canvas,.canvas-wrap,.plot-controls,.choices,.os-picker{display:none}.workbench,.gallery article{display:block}</style></noscript>
+  <noscript><style>.gallery canvas,.canvas-wrap,.plot-controls,.plot-readings,.choices,.os-picker{display:none}.setup,.gallery article,.digit-lab{display:block}</style></noscript>
+  <script defer src="./landscape.js"></script>
   <script defer src="./digits.js"></script>
   <script defer src="./site.js"></script>
-  <script defer src="./landscape.js"></script>
   <script defer src="./gallery.js"></script>
 </head>
 <body>
   <a class="skip" href="#main" data-en="Skip to content">跳至正文</a>
-  <aside class="announcement"><a href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.3-alpha"><span data-en="XiyiML v0.1.3-alpha · CPU experiments on real data">希夷 v0.1.3-alpha · 真实数据集训练示例</span><strong data-en="Release notes">查看发行说明</strong></a></aside>
   <header class="mast">
     <div class="wrap mast-inner">
       <a class="brand" href="#main" aria-label="希夷 XiyiML"><img src="./mark.png" alt="" width="33" height="33">XiyiML</a>
       <nav id="navigation" aria-label="导航" data-aria-en="Navigation">
-        <a href="#experiments" data-en="Experiments">实验示例</a>
-        <a href="#capabilities" data-en="Models">模型与训练</a>
+        <a href="#capabilities" data-en="Models">模型</a>
         <a href="#start" data-en="Quickstart">快速开始</a>
+        <a href="#experiments" data-en="Examples">示例工程</a>
         <a href="#downloads" data-en="Downloads">下载</a>
-        <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/README.md" data-en="Guide">使用指南</a>
+        <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/README.md" data-en="Docs">文档</a>
       </nav>
       <div class="head-actions">
-        <a class="language" id="language" href="./en/" lang="en" aria-label="Switch to English">EN</a>
-        <a class="github" href="https://github.com/w1767178707/XiyiML">GitHub</a>
-        <button type="button" id="menu" aria-label="菜单" data-aria-en="Menu" aria-controls="navigation" aria-expanded="false" hidden><i></i></button>
+        <a class="language" id="language" href="./en/index.html" lang="en" aria-label="Switch to English">EN</a>
+        <a class="github" href="https://github.com/w1767178707/XiyiML">GitHub <span aria-hidden="true">↗</span></a>
+        <button type="button" id="menu" aria-label="菜单" data-aria-en="Menu" aria-controls="navigation" aria-expanded="false" hidden><i aria-hidden="true"></i></button>
       </div>
     </div>
   </header>
-  <main id="main">
+  <main id="main" tabindex="-1">
     <section class="hero" aria-labelledby="hero-title">
-      <img class="hero-image" src="./hero.webp" alt="" fetchpriority="high">
+      <img class="hero-image" src="./hero.webp" alt="" fetchpriority="high" width="2000" height="800">
       <div class="wrap intro">
-        <div class="hero-brand"><span class="pip"></span><span>希夷 · XiyiML</span><span aria-hidden="true">/</span><span>CPU</span></div>
-        <h1 id="hero-title"><span data-en="Train AI models">用纯 Rust 构建模型</span><span data-en="in pure Rust">在 CPU 上训练与推理</span></h1>
-        <p class="lead" data-en="Build convolutional, Mamba-3 and spiking models in one open-source framework. Reproduce experiments on real data and load SafeTensors weights in your own application.">在同一个开源框架中训练卷积网络、Mamba-3 和脉冲神经网络。用真实数据复现实验，保存 SafeTensors 权重并独立推理。</p>
-        <div class="hero-actions"><a class="btn solid" href="#start" data-en="Get started">快速开始</a><a class="btn outline" href="#experiments" data-en="Explore experiments">查看真实实验</a></div>
+        <a class="version" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.4-alpha"><span class="pip" aria-hidden="true"></span><span data-en="XiyiML v0.1.4-alpha">希夷 · XiyiML v0.1.4-alpha</span> <span aria-hidden="true">↗</span></a>
+        <h1 id="hero-title"><span data-en="Build neural networks">用 Rust 构建</span><span data-en="in Rust">人工与脉冲神经网络</span></h1>
+        <p class="lead" data-en="Define your own layers, train with automatic differentiation and load SafeTensors weights in a Rust app. Start on the CPU or use the optional Vulkan module in the full source archive.">从自定义网络层到自动求导，在同一个框架中完成训练，再将 SafeTensors 权重载入 Rust 应用。可直接使用 CPU，完整源码另含可选的 Vulkan 模块。</p>
+        <div class="hero-actions"><a class="btn solid" href="#start"><span data-en="Get started">快速开始</span><span aria-hidden="true">→</span></a><a class="btn outline" href="#downloads" data-en="Download XiyiML">下载希夷</a></div>
       </div>
     </section>
-    <div class="spec-band"><div class="wrap specs">
-      <span><b>Rust 2024</b><small data-en="Edition">语言版本</small></span>
-      <span><b data-en="No external crates">零第三方库依赖</b><small data-en="Core runtime">核心运行库</small></span>
-      <span><b>SafeTensors</b><small data-en="Default weights">默认权重格式</small></span>
-      <span><b>Apache 2.0</b><small data-en="Code license">代码许可证</small></span>
-    </div></div>
+    <section class="wrap section" id="capabilities" aria-labelledby="cap-heading">
+      <div class="section-head">
+        <h2 id="cap-heading" data-en="Choose a model architecture">选择模型架构</h2>
+        <a class="textlink" href="#custom" data-en="Define a custom model">定义自己的模型</a>
+      </div>
+      <div class="gallery">
+        <article>
+          <canvas role="img" data-diagram="model" aria-label="前馈网络中相邻层的神经元逐一相连" data-aria-en="A fully connected feedforward network"></canvas>
+          <div><h3 data-en="Artificial neural networks">人工神经网络</h3>
+          <p data-en="Combine linear layers, convolutions and activations in Sequential. Train a classifier and save its weights.">用 Sequential 组合全连接层、卷积与激活函数，训练图像分类器，保存模型权重。</p>
+          <a class="textlink" href="#run-fashion" data-en="Image classification">图像分类教程</a></div>
+        </article>
+        <article>
+          <canvas role="img" data-diagram="spikes" aria-label="神经元膜电位达到阈值后发放脉冲并复位" data-aria-en="A neuron fires at its threshold and resets"></canvas>
+          <div><h3 data-en="Spiking neural networks">脉冲神经网络</h3>
+          <p data-en="Choose IF, LIF or PLIF neurons. Use surrogate gradients for training and read out a spike sequence or its mean.">选择 IF、LIF 或 PLIF 神经元，用替代梯度训练，读出脉冲序列或时间均值。</p>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/snn.md" data-en="Spiking network guide">脉冲网络指南</a></div>
+        </article>
+        <article>
+          <canvas role="img" data-diagram="sequence" aria-label="序列模型逐步更新并传递状态" data-aria-en="A sequence model passes state from one step to the next"></canvas>
+          <div><h3 data-en="Sequence models">序列模型</h3>
+          <p data-en="Model text and time series with GRU, Transformer or Mamba-3. Carry state between chunks in a Mamba-3 stream.">用 GRU、Transformer 或 Mamba-3 处理文本与时间序列。在分段推理时传递 Mamba-3 状态。</p>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/mamba3.md" data-en="Mamba-3 guide">Mamba-3 指南</a></div>
+        </article>
+      </div>
+    </section>
+    <section class="custom" id="custom" aria-labelledby="custom-heading"><div class="wrap split">
+      <div class="custom-copy">
+        <p class="eyebrow" data-en="Custom models">自定义模型</p>
+        <h2 id="custom-heading" data-en="Share a graph across devices">在 CPU 与 GPU 上共用模型图</h2>
+        <p data-en="Use ForwardGraph to join branches and add residual connections. This Rust fragment combines two projections with a sigmoid gate and selects the device when binding the graph.">用 ForwardGraph 连接分支和残差。示例片段用 Sigmoid 门控组合两个投影层，在绑定模型图时选择设备。</p>
+        <p data-en="For supported F32 graphs, choose Device::Cpu or Device::Gpu(&amp;gpu). The GPU module requires the full source archive, a Vulkan driver and Rust dependencies fetched on the first build.">支持的 F32 模型图可选用 Device::Cpu 或 Device::Gpu(&amp;gpu)。使用 GPU 模块需要完整源码和 Vulkan 驱动，初次构建时需获取 Rust 依赖。</p>
+        <div class="links"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/crates/xiyiml-gpu/examples/custom.rs" data-en="Full example">完整示例</a><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/gpu.md" data-en="Device guide">设备使用指南</a></div>
+      </div>
+      <div class="snippet recipe">
+        <div class="terminal-top"><span>Rust · ForwardGraph</span><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy code">复制代码</span></button></div>
+        <pre tabindex="0" aria-label="Rust 代码片段" data-aria-en="Rust code fragment"><code><em>let</em> graph = <b>ForwardGraph</b>::build(|g, x| {
+    <em>let</em> v = g.apply_named(x, <span>"value"</span>, &amp;value)?;
+    <em>let</em> h = g.apply_named(x, <span>"gate"</span>, &amp;gate)?;
+    <em>let</em> weights = g.sigmoid(h)?;
+    <em>let</em> update = g.mul(v, weights)?;
+    g.add(x, update)
+})?;
+<em>let mut</em> runner = device.bind_graph(&amp;graph)?;</code></pre>
+      </div>
+    </div></section>
+    <section class="wrap section" id="start" aria-labelledby="start-heading">
+      <div class="section-head"><div><h2 id="start-heading" data-en="Run the command-line app">运行命令行应用</h2></div><a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/README.md" data-en="Read the full guide">阅读完整教程</a></div>
+      <p class="explainer" data-en="The CLI includes a training example. Save its weights, inspect the tensors and load them again for inference. Start in a new writable directory.">命令行应用自带训练示例。依次运行命令，保存模型权重、查看张量信息，再加载权重进行推理。请使用新的可写目录。</p>
+      <div class="setup">
+        <div class="choices">
+          <div class="choice-head" data-en="Choose a starting point">选择启动方式</div>
+          <div class="route-list" role="group" aria-label="启动方式" data-aria-en="Starting point">
+            <button class="route active" type="button" data-route="install" aria-pressed="true"><span data-en="Installer">安装包</span><small>MSI / DEB</small></button>
+            <button class="route" type="button" data-route="portable" aria-pressed="false"><span data-en="Portable binary">免安装二进制</span><small>ZIP / TAR.GZ</small></button>
+            <button class="route" type="button" data-route="source" aria-pressed="false"><span data-en="Build from source">从源码构建</span><small>RUST / CARGO</small></button>
+          </div>
+        </div>
+        <div class="command-pane">
+          <div class="terminal-top"><div role="group" class="os-picker" aria-label="操作系统" data-aria-en="Operating system"><button type="button" data-os="windows" aria-pressed="true">Windows</button><button type="button" data-os="linux" aria-pressed="false">Linux</button></div><button hidden id="copy" class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy">复制</span></button></div>
+          <p id="instructions" aria-live="polite" data-en="Download and open the MSI. After installation, open PowerShell in a writable directory.">下载并双击 MSI。安装后，在可写的空目录打开 PowerShell。</p>
+          <pre tabindex="0"><code id="commands">$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
+&amp; $xiyi demo train demo.safetensors
+&amp; $xiyi inspect demo.safetensors
+&amp; $xiyi demo predict demo.safetensors</code></pre>
+          <div class="command-foot"><span><i class="tiny-line"></i><span data-en="Weights saved to">权重文件</span> <b>demo.safetensors</b> · <span data-en="Expected prediction">预期预测值</span> <b>5.0000</b></span><a id="route-file" data-en="Download MSI" class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-windows-x86_64.msi">下载 MSI</a></div>
+          <p id="copy-status" class="sr" role="status"></p>
+        </div>
+      </div>
+      <div class="model-note">
+        <strong data-en="Create a Rust app">创建 Rust 应用</strong>
+        <span data-en="Install Rust and a system linker. From the same terminal, create a project and edit src/model.rs to change the model.">安装 Rust 工具链与系统链接器。在上面的终端中创建项目，再编辑 src/model.rs 修改模型。</span>
+        <a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/README.md" data-en="Project guide">项目指南</a>
+        <div class="recipe">
+          <pre tabindex="0"><code id="project-commands">&amp; $xiyi new my-model
+cd my-model
+cargo run --offline</code></pre>
+          <button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy project commands">复制建项命令</span></button>
+        </div>
+      </div>
+    </section>
     <section class="experiments section" id="experiments" aria-labelledby="exp-heading"><div class="wrap">
       <div class="section-head">
-        <h2 id="exp-heading" data-en="Train on real data">在真实数据上训练</h2>
-        <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/docs/real-world.md" data-en="Reproduction guide and results">复现指南与实测结果</a>
+        <h2 id="exp-heading" data-en="Experiments on real datasets">真实数据示例工程</h2>
+        <a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-examples.zip" data-en="Download offline examples">下载离线示例工程</a>
       </div>
+      <p class="explainer"><span data-en="XiyiML v0.1.4-alpha trained 13 models and 30 linear readouts with fixed neuron encoders on CPU. Each result below comes from reloading the saved weights and evaluating on held-out data.">以下是 XiyiML v0.1.4-alpha 的 CPU 示例实测。我们训练了 13 个模型，还为 30 种固定神经元编码器分别训练了线性读出层。所有成绩都来自重新加载权重后的留出集评估。</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/real-results.json" data-en="Run log and weight hashes">运行记录与权重摘要</a></p>
       <article class="digit-lab" aria-labelledby="digit-title">
         <div class="digit-copy">
           <div class="tag">SEMEION · 16 × 16</div>
@@ -91,33 +168,107 @@
         </figure>
       </article>
       <p class="credit"><span data-en="SEMEION digits by Tactile Srl. The preview shows originals, noisy inputs and saved Rust predictions rendered in 8-bit grayscale.">样本取自 Tactile Srl 的 SEMEION 数据集。页面展示原图、加噪输入和 Rust 模型的离线预测，输出灰度量化为 8 位。</span> <a href="https://doi.org/10.24432/C5SC8V">UCI</a> · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a></p>
-      <h3 data-en="Reproduce a run">动手复现</h3>
-      <p class="explainer" data-en="Install Rust 1.100.1 and a system linker. Extract the source ZIP and run commands from its root. External datasets require a download. Use Python 3.11 for the preparation steps. Rust handles training and inference.">安装 Rust 1.100.1 和系统链接器，解压源码 ZIP，从项目根目录执行命令。外部数据需先联网获取，Python 3.11 用于准备数据，训练和推理均由 Rust 完成。</p>
+
+      <h3 id="results" data-en="Model architectures and held-out results">模型结构与留出集成绩</h3>
+      <p class="explainer"><span data-en="Choose a task to see its training and evaluation commands. Percentages show classification accuracy. For denoising, the two MSE values refer to the noisy input and the reconstruction.">点击任务名称可查看训练和复评命令。百分比表示分类准确率。去噪的两个 MSE 值分别对应加噪输入和模型重构。</span> <a class="textlink" href="#run-all" data-en="Run all 43 experiments">复现全部 43 项实验</a></p>
+      <table class="results" aria-labelledby="results">
+        <thead><tr><th scope="col" data-en="Dataset and task">数据与任务</th><th scope="col" data-en="Architecture">模型结构</th><th scope="col" data-en="Train / test targets">训练 / 测试目标数</th><th scope="col" data-en="Held-out result">留出集成绩</th></tr></thead>
+        <tbody>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-denoise" data-en="SEMEION denoising">SEMEION 去噪</a></th>
+            <td data-en="Autoencoder 256 → 128 → 40 → 128 → 256">自编码器 256 → 128 → 40 → 128 → 256</td><td>1,274 / 319</td><td>MSE 0.198925 → 0.117293</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-fashion" data-en="Fashion-MNIST clothing">Fashion-MNIST 衣物分类</a></th>
+            <td data-en="CNN 4 × 4, stride 4, 12 channels → 64 → 10">CNN 4 × 4，步幅 4，12 通道 → 64 → 10</td><td>60,000 / 10,000</td><td>87.57%</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-fashion" data-en="Fashion-MNIST strips">Fashion-MNIST 图像分帧</a></th>
+            <td data-en="4 × 196 → PLIF 128 → mean firing rate → 10">4 × 196 → PLIF 128 → 平均发放率 → 10</td><td>60,000 / 10,000</td><td>84.07%</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-tabular" data-en="Airfoil noise">Airfoil 翼型噪声</a></th>
+            <td>MLP 5 → 32 → 16 → 1</td><td>1,191 / 312</td><td>MAE 1.69416 dB · RMSE 2.31755 dB</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-tabular" data-en="Seeds wheat variety">Seeds 小麦品种</a></th>
+            <td>MLP 7 → 32 → 16 → 3</td><td>168 / 42</td><td data-en="92.86% · macro F1 0.9129">92.86% · 宏平均 F1 0.9129</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-tabular" data-en="Skin pixel labels">Skin 像素分类</a></th>
+            <td>MLP 3 → 32 → 16 → 2</td><td>196,835 / 48,222</td><td data-en="99.89% · macro F1 0.9983">99.89% · 宏平均 F1 0.9983</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-sequences" data-en="AirPassengers monthly traffic">AirPassengers 月客流</a></th>
+            <td data-en="12 months × 4 features → Mamba-3 → 1">12 个月 × 4 特征 → Mamba-3 → 1</td><td>96 / 24</td><td data-en="MAE 15.382 thousand passengers">MAE 15.382 千人</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-sequences" data-en="ItalyPowerDemand profiles">ItalyPowerDemand 用电曲线</a></th>
+            <td data-en="24 steps → GRU 8 → flatten → 2">24 个时刻 → GRU 8 → 展平 → 2</td><td>67 / 1,029</td><td>96.40%</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-sequences" data-en="SMS spam">SMS 垃圾短信</a></th>
+            <td data-en="16D embeddings → two-head Transformer → mean → 2">16 维词嵌入 → 双头 Transformer → 均值 → 2</td><td>4,513 / 1,061</td><td data-en="97.36% · spam F1 0.8978">97.36% · 垃圾短信 F1 0.8978</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-sequences" data-en="Alice next character">Alice 字符预测</a></th>
+            <td data-en="16D character embeddings → LSTM 24 → 96">16 维字符嵌入 → LSTM 24 → 96</td><td>132,657 / 11,683</td><td data-en="Perplexity 10.6867">困惑度 10.6867</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-spikes" data-en="SEMEION digits">SEMEION 数字识别</a></th>
+            <td data-en="4 × 64 → IF 96 → flatten → 10">4 × 64 → IF 96 → 展平 → 10</td><td>1,274 / 319</td><td>91.54%</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-spikes" data-en="SHD spoken digits">SHD 脉冲语音</a></th>
+            <td data-en="12 × 70 → PLIF 96 → flatten → 20">12 × 70 → PLIF 96 → 展平 → 20</td><td>8,156 / 2,264</td><td>79.33%</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-spikes" data-en="Melbourne daily low">Melbourne 最低气温</a></th>
+            <td data-en="14 days and seasonal features → LIF 32 → 1">14 天观测值与季节特征 → LIF 32 → 1</td><td>2,906 / 730</td><td>MAE 1.737 °C · RMSE 2.195 °C</td>
+          </tr>
+          <tr>
+            <th scope="row"><a class="textlink" href="#run-cells" data-en="Seeds neuron encoders">Seeds 神经元编码</a></th>
+            <td data-en="30 fixed encoders → 14 features → 3-way linear readout">30 种固定编码 → 14 维特征 → 线性层 3</td><td>168 / 42</td><td data-en="21–39 of 42 correct per configuration">各配置答对 21 至 39 题，共 42 题</td>
+          </tr>
+        </tbody>
+      </table>
+      <h3 data-en="Reproduce the experiments">复现实验</h3>
+      <p class="explainer" data-en="Install Rust and a system linker, then run these commands from the extracted examples or full source directory. The digit tutorial includes its data. Other tutorials need a separate download. The Python preparation scripts use the standard library.">安装 Rust 与系统链接器后，在解压的示例工程或完整源码根目录执行命令。手写数字去噪自带数据，其他教程需要另行下载。数据准备脚本使用 Python 标准库。</p>
       <div class="recipes">
-        <details class="experiment" id="run-denoise">
-          <summary><strong data-en="Digit denoising">手写数字去噪</strong><span class="dataset">SEMEION · 1,593</span><span class="expand" aria-hidden="true"></span></summary>
+        <details class="experiment" id="run-all">
+          <summary><strong data-en="Run all 43 experiments">复现全部 43 项实验</strong><span class="dataset" data-en="11 datasets · Python 3.11+ and Rust">11 个数据集 · Python 3.11+ 与 Rust</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="No download required. Train an autoencoder on noisy 16 × 16 digits, reload the weights and re-evaluate the test error.">无需下载数据。训练自编码器，从带噪的 16 × 16 图像还原笔迹，加载权重后重算测试集误差。</p>
+            <p data-en="First download and verify the data. Train offline in an empty output directory, then reload the saved weights for evaluation. Keep your cache and run directories private because they may contain SMS data.">先联网下载并校验数据。随后指定空输出目录，离线训练并重载权重复评。缓存和运行目录可能包含短信内容，请勿上传。</p>
+            <pre tabindex="0"><code>python tools/real_world.py --prepare-only
+python tools/real_world.py --offline --out runs/first
+python tools/real_world.py --offline --out runs/first --eval</code></pre>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/real-world.md" data-en="Splits and training settings">数据划分与训练配置</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+          </div>
+        </details>
+        <details class="experiment" id="run-denoise">
+          <summary><strong data-en="Digit denoising">手写数字去噪</strong><span class="dataset">SEMEION</span><span class="expand" aria-hidden="true"></span></summary>
+          <div class="recipe">
+            <p data-en="Train an autoencoder using the included SEMEION digits. Save the weights and load them in a separate process.">使用随附的 SEMEION 手写数字训练自编码器，保存权重后在独立进程中加载。</p>
             <pre tabindex="0"><code>cargo run --release --locked --offline --example real_vision -- denoise train data runs/denoise.safetensors
 cargo run --release --locked --offline --example real_vision -- denoise eval data runs/denoise.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/examples/real_vision.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_vision.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-fashion">
-          <summary><strong data-en="Fashion classification">服饰分类</strong><span class="dataset">Fashion-MNIST · 70,000</span><span class="expand" aria-hidden="true"></span></summary>
+          <summary><strong data-en="Fashion classification">服饰分类</strong><span class="dataset">Fashion-MNIST</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Extract the full IDX archive to data/fashion. Train on all 60,000 training images and evaluate on 10,000 test images. Test accuracy on this run was 87.57% for the CNN and 84.07% for the PLIF model.">将完整 IDX 包解压至 data/fashion。用全部 60,000 张训练图和 10,000 张测试图训练、评估两种模型。此轮 CNN 和 PLIF 的测试准确率分别为 87.57% 和 84.07%。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-fashion-mnist-idx.zip" data-en="Download full IDX archive">下载完整 IDX 包</a>
+            <p data-en="Extract the IDX archive to data/fashion. Train a convolutional network and a PLIF classifier, each with a separate weights file.">将 IDX 包解压至 data/fashion。分别训练卷积网络和 PLIF 分类器，为每个模型保存独立的权重文件。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-fashion-mnist-idx.zip" data-en="Download full IDX archive">下载完整 IDX 包</a>
             <pre tabindex="0"><code>cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors
 cargo run --release --locked --offline --example real_vision -- cnn eval data runs/cnn.safetensors
 cargo run --release --locked --offline --example real_vision -- plif train data runs/plif.safetensors
 cargo run --release --locked --offline --example real_vision -- plif eval data runs/plif.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/examples/real_vision.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_vision.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-tabular">
           <summary><strong data-en="Regression and classification">表格回归与分类</strong><span class="dataset">Airfoil · Seeds · Skin</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Predict airfoil noise levels, distinguish wheat varieties and classify pixels by color. Airfoil test RMSE was 2.318, compared with 6.871 for the training mean baseline.">预测翼型噪声，区分小麦品种，按颜色特征对像素分类。Airfoil 的测试集 RMSE 为 2.318，使用训练集均值预测为 6.871。</p>
+            <p data-en="Predict airfoil noise, identify wheat varieties and classify pixels by color. On Airfoil the training-mean baseline gave an RMSE of 6.871 dB.">预测翼型噪声，区分小麦品种，按颜色特征对像素分类。Airfoil 使用训练集均值预测时，测试集 RMSE 为 6.871 dB。</p>
             <pre tabindex="0"><code>python tools/prepare_real.py data
 cargo run --release --locked --offline --example real_tabular -- airfoil train data runs/airfoil.safetensors
 cargo run --release --locked --offline --example real_tabular -- airfoil eval data runs/airfoil.safetensors
@@ -125,27 +276,27 @@ cargo run --release --locked --offline --example real_tabular -- seeds train dat
 cargo run --release --locked --offline --example real_tabular -- seeds eval data runs/seeds.safetensors
 cargo run --release --locked --offline --example real_tabular -- skin train data runs/skin.safetensors
 cargo run --release --locked --offline --example real_tabular -- skin eval data runs/skin.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/examples/real_tabular.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_tabular.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-sequences">
           <summary><strong data-en="Forecasting and language">序列预测与文本建模</strong><span class="dataset">Mamba-3 · GRU · Transformer · LSTM</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Forecast monthly passenger counts, classify electricity demand, detect SMS spam and train a character-level language model. Spam F1 was 0.898 on 1,061 held-out messages.">预测月度航空客流，识别用电曲线，检测垃圾短信，训练字符级语言模型。短信模型在 1,061 条留出样本上识别垃圾短信的 F1 为 0.898。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/docs/real-sequences.md" data-en="Sequence guide">序列实验指南</a>
+            <p data-en="Forecast monthly passenger counts, classify electricity demand, filter text messages and train a character-level language model. Keep the SMS cache private.">预测月度航空客流，识别用电曲线，过滤垃圾短信，训练字符级语言模型。请勿上传短信缓存。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/real-sequences.md" data-en="Sequence guide">序列建模指南</a>
             <pre tabindex="0"><code>python tools/prepare_sequences.py data/sequences
 cargo run --release --locked --offline --example real_sequences -- train data/sequences
 cargo run --release --locked --offline --example real_sequences -- eval data/sequences</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/examples/real_sequences.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_sequences.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-spikes">
           <summary><strong data-en="Spiking models">脉冲网络训练</strong><span class="dataset">SEMEION · SHD · Melbourne</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Recognize handwritten and spoken digits and forecast daily minimum temperatures in Melbourne. The PLIF model classified 1,796 of 2,264 SHD test recordings correctly.">识别手写数字和语音数字，预测墨尔本日最低气温。PLIF 在 SHD 的 2,264 条测试录音中识别正确 1,796 条。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/docs/real-spikes.md" data-en="Spiking guide">脉冲实验指南</a>
+            <p data-en="Recognize handwritten and spoken digits, then forecast daily minimum temperatures in Melbourne.">识别手写数字和语音数字，预测墨尔本日最低气温。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/real-spikes.md" data-en="Spiking model guide">脉冲建模指南</a>
             <pre tabindex="0"><code>python tools/prepare_spikes.py data/spikes
 cargo run --release --locked --offline --example real_spikes -- all data/spikes runs/spikes
 cargo run --release --locked --offline --example real_spikes -- all data/spikes runs/spikes eval</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/examples/real_spikes.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_spikes.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-cells">
@@ -155,33 +306,13 @@ cargo run --release --locked --offline --example real_spikes -- all data/spikes 
             <pre tabindex="0"><code>python tools/prepare_real.py data --only seeds
 cargo run --release --locked --offline --example real_tabular -- cells train data runs/cells
 cargo run --release --locked --offline --example real_tabular -- cells eval data runs/cells</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/examples/real_tabular/cells.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_tabular/cells.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
       </div>
     </div></section>
-    <section class="wrap capabilities" id="capabilities" aria-labelledby="cap-heading">
-      <header class="center-head"><h2 id="cap-heading" data-en="Choose a model architecture">选择模型架构</h2><p data-en="Combine modules, differentiate the loss and update parameters with SGD, Adam or AdamW.">组合网络层，通过自动求导计算梯度，用 SGD、Adam 或 AdamW 更新参数。</p></header>
-      <div class="gallery">
-        <article>
-          <canvas role="img" data-diagram="model" aria-label="含八个隐藏单元的前馈网络" data-aria-en="A feedforward network with eight hidden units"></canvas>
-          <div><h3 data-en="Deep learning">自定义深度学习模型</h3><p data-en="Compose convolutions and linear layers in Sequential, or implement Module to define custom forward passes.">用 Sequential 组合卷积层和全连接层，或实现 Module 自定义网络与前向路径。</p>
-            <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/examples/real_vision.rs" data-en="Vision models">查看视觉模型</a></div>
-        </article>
-        <article>
-          <canvas role="img" data-diagram="sequence" aria-label="输入序列逐步更新并传递状态" data-aria-en="A sequence passes state from one step to the next"></canvas>
-          <div><h3 data-en="Streaming Mamba-3">Mamba-3 流式推理</h3><p data-en="Build SISO or MIMO layers. Train on full sequences and carry per-layer state across chunks or individual steps.">搭建 SISO 或 MIMO 层。整段训练后，保留每层状态，按块或逐步推理。</p>
-            <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/docs/mamba3.md" data-en="Mamba-3 guide">搭建序列模型</a></div>
-        </article>
-        <article>
-          <canvas role="img" data-diagram="spikes" aria-label="膜电位达到阈值后发放脉冲并复位" data-aria-en="Membrane potential triggers spikes at the threshold and resets"></canvas>
-          <div><h3 data-en="Spiking neural networks">脉冲神经网络</h3><p data-en="Train IF, LIF or PLIF neurons using surrogate gradients. Monitor membrane potentials and firing rates.">选择 IF、LIF、PLIF 等神经元，使用替代梯度训练，记录膜电位和发放率。</p>
-            <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/docs/snn.md" data-en="Spiking guide">脉冲网络教程</a></div>
-        </article>
-      </div>
-    </section>
     <section class="lab-section" id="lab" aria-labelledby="lab-heading"><div class="wrap lab-grid">
-      <div class="lab-copy"><span class="lab-tag" data-en="Interactive demo · JavaScript">交互演示 · JavaScript</span><h2 id="lab-heading" data-en="See how a model learns">看看模型如何学习</h2><p data-en="Fit y = 2x + 1 to three samples. Move the slider to see each weight update and the corresponding change in mean squared error.">用三个样本拟合 y = 2x + 1。拖动滑块，观察每一步如何更新权重与偏置，以及均方误差怎样变化。</p><a class="textlink" href="#start" data-en="Run the Rust training example">运行 Rust 训练示例</a></div>
+      <div class="lab-copy"><span class="tag lab-tag" data-en="Interactive simulation · JavaScript">交互模拟 · JavaScript</span><h2 id="lab-heading" data-en="See how a model learns">看看模型如何学习</h2><p data-en="Fit y = 2x + 1 to three samples. Move the slider to see each weight update and the corresponding change in mean squared error.">用三个样本拟合 y = 2x + 1。拖动滑块，观察每一步如何更新权重与偏置，以及均方误差怎样变化。</p><a class="textlink" href="#start" data-en="Run the Rust training example">运行 Rust 训练示例</a></div>
       <figure class="instrument">
         <figcaption><span class="plot-title"><i class="plot-mark" aria-hidden="true"></i><span data-en="Loss landscape">损失曲面</span></span><details class="plot-info"><summary><span class="plot-id">MSE (w, b)</span><span class="info-mark" aria-hidden="true">i</span><span class="sr" data-en="Model and training samples">模型与训练样本</span></summary><p data-en="The model is y = wx + b. The three samples are (−1, −1), (0, 1) and (1, 3). Each step updates w and b using the gradient of mean squared error at a learning rate of 0.1.">模型为 y = wx + b，样本为 (−1, −1)、(0, 1)、(1, 3)。每一步按均方误差的梯度更新 w 和 b，学习率为 0.1。</p></details></figcaption>
         <div class="canvas-wrap"><canvas id="surface" role="img" aria-label="线性回归的均方误差曲面。最低点在权重 2、偏置 1。" data-aria-en="Mean squared error of a linear model, minimized at weight 2 and bias 1.">MSE = ⅔(w − 2)² + (b − 1)²</canvas></div>
@@ -190,51 +321,27 @@ cargo run --release --locked --offline --example real_tabular -- cells eval data
         <noscript><p data-en="Three samples fit y = 2x + 1. Enable JavaScript to explore the loss surface.">三组样本拟合 y = 2x + 1。开启 JavaScript 可调节训练步数。</p></noscript>
       </figure>
     </div></section>
-    <section class="wrap section" id="start" aria-labelledby="start-heading">
-      <div class="section-head"><div><h2 id="start-heading" data-en="Run your first model">运行第一个模型</h2></div><a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/README.md" data-en="Read the full guide">阅读完整教程</a></div>
-      <p class="explainer" data-en="The demo fits y = 2x + 1 with SGD, then reloads the weights to predict at x = 2. Use a fresh directory to avoid filename conflicts.">内置示例用 SGD 拟合 y = 2x + 1，再加载权重预测 x = 2。请使用新目录，避免权重文件重名。</p>
-      <div class="workbench">
-        <div class="choices">
-          <div class="choice-head" data-en="Choose a starting point">选择启动方式</div>
-          <div class="route-list" role="group" aria-label="启动方式" data-aria-en="Starting point">
-            <button class="route active" type="button" data-route="install" aria-pressed="true"><span data-en="Installer">安装包</span><small>MSI / DEB</small></button>
-            <button class="route" type="button" data-route="portable" aria-pressed="false"><span data-en="Portable binary">免安装二进制</span><small>ZIP / TAR.GZ</small></button>
-            <button class="route" type="button" data-route="source" aria-pressed="false"><span data-en="Build from source">从源码构建</span><small>RUST / CARGO</small></button>
-          </div>
-        </div>
-        <div class="command-pane">
-          <div class="terminal-top"><div role="group" class="os-picker" aria-label="操作系统" data-aria-en="Operating system"><button type="button" data-os="windows" aria-pressed="true">Windows</button><button type="button" data-os="linux" aria-pressed="false">Linux</button></div><button hidden id="copy" class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy">复制</span></button></div>
-          <p id="instructions" aria-live="polite" data-en="Download and open the MSI. After installation, open PowerShell in a writable directory.">下载并双击 MSI。安装后，在可写的空目录打开 PowerShell。</p>
-          <pre tabindex="0"><code id="commands">$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
-&amp; $xiyi demo train demo.safetensors
-&amp; $xiyi inspect demo.safetensors
-&amp; $xiyi demo predict demo.safetensors</code></pre>
-          <div class="command-foot"><span><i class="tiny-line"></i><span data-en="Expected prediction">预期预测值</span> <b>5.0000</b></span><a id="route-file" data-en="Download MSI" class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-windows-x86_64.msi">下载 MSI</a></div>
-          <p id="copy-status" class="sr" role="status"></p>
-        </div>
-      </div>
-      <p class="model-note"><strong data-en="Your own model">自定义模型</strong><span data-en="Install Rust 1.100.1 and a system linker. Run xiyiml init-model at a path of your choice, then pass the model and weights paths to train or predict.">安装 Rust 1.100.1 及系统链接器后，用 xiyiml init-model 在自选位置创建 Rust 模型。将模型和权重路径传给 train 或 predict。</span> <a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/README.md" data-en="Model tutorial">模型教程</a></p>
-      <p class="model-note"><strong data-en="Training datasets">训练数据集</strong><span data-en="Train offline with all 1,593 SEMEION digits or a balanced Fashion-MNIST sample.">用全部 1,593 张 SEMEION 手写数字图像或 Fashion-MNIST 均衡样本离线训练。</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/tree/v0.1.3-alpha/tutorials" data-en="Training projects">训练样例工程</a> · <a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-fashion-mnist-idx.zip" data-en="Full Fashion-MNIST">全量 Fashion-MNIST</a></p>
-    </section>
     <section class="downloads" id="downloads" aria-labelledby="download-heading"><div class="wrap">
-      <div class="section-head"><div><h2 id="download-heading" data-en="Download XiyiML">下载希夷</h2></div><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.3-alpha" data-en="Release notes">发行说明</a></div>
+      <div class="section-head"><div><h2 id="download-heading" data-en="Download XiyiML">下载希夷</h2></div><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.4-alpha" data-en="Release notes">发行说明</a></div>
+      <p class="explainer" data-en="Choose the CLI for your operating system or download the full Rust workspace. Only the full source archive includes the optional Vulkan module.">按操作系统选择命令行应用，或下载完整源码构建 Rust 工作区。可选的 Vulkan 模块仅包含在完整源码包中。</p>
       <div class="file-grid">
         <article><h3>Windows <small>x86_64</small></h3><p data-en="Per-user installer or standalone executable.">当前用户安装，也可直接运行单文件。</p><div class="file-links">
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-windows-x86_64.msi" data-en="MSI installer">MSI 安装包</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-windows-x86_64-portable.zip" data-en="Portable ZIP">便携 ZIP</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-windows-x86_64.exe">EXE</a></div></article>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-windows-x86_64.msi" data-en="MSI installer">MSI 安装包</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-windows-x86_64-portable.zip" data-en="Portable ZIP">便携 ZIP</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-windows-x86_64.exe">EXE</a></div></article>
         <article><h3>Linux <small>x86_64</small></h3><p data-en="DEB for Ubuntu and Debian, or a static binary.">Ubuntu、Debian 可用 DEB，亦提供静态程序。</p><div class="file-links">
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml_0.1.3.alpha-1_amd64.deb" data-en="DEB installer">DEB 安装包</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-linux-x86_64.tar.gz">tar.gz</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-linux-x86_64" data-en="Static binary">静态程序</a></div></article>
-        <article><h3 data-en="Source &amp; library">源码与库</h3><p><span data-en="Add to your Rust project with">在 Rust 项目中添加依赖</span><br><code>cargo add xiyiml@=0.1.3-alpha</code></p><div class="file-links">
-          <a href="https://crates.io/crates/xiyiml/0.1.3-alpha">crates.io</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-source.zip" data-en="Source ZIP">源码 ZIP</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha.crate">.crate</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/SHA256SUMS">SHA256SUMS</a></div></article>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml_0.1.4.alpha-1_amd64.deb" data-en="DEB installer">DEB 安装包</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-linux-x86_64.tar.gz">tar.gz</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-linux-x86_64" data-en="Static binary">静态程序</a></div></article>
+        <article><h3 data-en="Rust source and library">Rust 源码与库</h3><p><span data-en="Add to your Rust project with">在 Rust 项目中添加依赖</span><br><code>cargo add xiyiml@=0.1.4-alpha</code></p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-examples.zip" data-en="Offline examples">离线示例工程</a>
+          <a href="https://crates.io/crates/xiyiml/0.1.4-alpha">crates.io</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-source.zip" data-en="Full source ZIP">完整源码 ZIP</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha.crate">.crate</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/SHA256SUMS">SHA256SUMS</a></div></article>
       </div>
     </div></section>
   </main>
-  <footer class="wrap footer"><a class="brand" href="#main"><img src="./mark.png" alt="" width="25" height="25">XiyiML</a><div><a href="https://github.com/w1767178707/XiyiML/issues" data-en="Report an issue">问题反馈</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/LICENSE">Apache 2.0</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.3-alpha/datasets/NOTICE.md" data-en="Dataset licenses">数据许可</a></div></footer>
+  <footer class="wrap footer"><a class="brand" href="#main"><img src="./mark.png" alt="" width="25" height="25">XiyiML</a><div><a href="https://github.com/w1767178707/XiyiML/issues" data-en="Report an issue">问题反馈</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/LICENSE">Apache 2.0</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/datasets/NOTICE.md" data-en="Dataset licenses">数据许可</a></div></footer>
 </body>
 </html>

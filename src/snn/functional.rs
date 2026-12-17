@@ -24,6 +24,46 @@ fn invalid() -> Error {
     Error::InvalidArgument("invalid spike train, target, or kernel parameters".into())
 }
 
+/// Stateless time-major transforms for Sequential and ForwardGraph models.
+#[derive(Clone, Copy, Debug)]
+pub enum SpikeCoding {
+    MultiLevel {
+        maximum: usize,
+        window: Option<(f64, f64)>,
+    },
+    ToBinary {
+        slots: usize,
+    },
+    BinSum {
+        slots: usize,
+    },
+}
+
+impl crate::nn::Module for SpikeCoding {
+    fn parameters(&self) -> Vec<Tensor> {
+        Vec::new()
+    }
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match *self {
+            Self::MultiLevel { maximum, window } => multi_level_spike_count(x, maximum, window),
+            Self::ToBinary { slots } => spike_count_to_binary(x, slots),
+            Self::BinSum { slots } => temporal_bin_sum(x, slots),
+        }
+    }
+}
+
+fn detached_f32(x: &Tensor) -> bool {
+    x.dtype() == DType::F32 && (!crate::is_grad_enabled() || !x.requires_grad())
+}
+
+fn check_finite(values: &[f32]) -> Result<()> {
+    if values.iter().fold(true, |ok, v| ok & v.is_finite()) {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
 /// Saturating counts with an inclusive straight-through gradient window.
 pub fn multi_level_spike_count(
     x: &Tensor,
@@ -41,6 +81,36 @@ pub fn multi_level_spike_count(
     if maximum == 0 || maximum as u64 > limit || !low.is_finite() || !high.is_finite() || low > high
     {
         return Err(invalid());
+    }
+    if detached_f32(x) {
+        return x.cpu_read(
+            |values| {
+                let cap = maximum as f32;
+                let mut finite = true;
+                let counts = Tensor::cpu_collect_f32(x.shape(), |out| {
+                    // Validate and quantize in one pass. Independent lanes
+                    // allow vector rounding without a branch per element.
+                    let (blocks, tail) = values.as_chunks::<16>();
+                    let mut valid = [true; 16];
+                    for block in blocks {
+                        let mut rounded = [0.; 16];
+                        for i in 0..16 {
+                            let v = block[i];
+                            valid[i] &= v.is_finite();
+                            rounded[i] = v.clamp(0., cap).round_ties_even();
+                        }
+                        out.extend_from_slice(&rounded);
+                    }
+                    finite = valid.into_iter().all(|ok| ok);
+                    for &v in tail {
+                        finite &= v.is_finite();
+                        out.push(v.clamp(0., cap).round_ties_even());
+                    }
+                })?;
+                if finite { Ok(counts) } else { Err(invalid()) }
+            },
+            |_| unreachable!(),
+        )?;
     }
     let mut y = x.data();
     if y.iter().any(|v| !v.is_finite()) {
@@ -385,9 +455,24 @@ pub fn spike_count_to_binary(x: &Tensor, slots: usize) -> Result<Tensor> {
     let t = shape[0];
     shape[0] = t.checked_mul(slots).ok_or_else(invalid)?;
     let width = x.numel() / t;
+    let size = x.numel().checked_mul(slots).ok_or_else(invalid)?;
+    if detached_f32(x) && slots <= 1 << 24 {
+        return x.cpu_read(
+            |values| {
+                check_finite(values)?;
+                Tensor::cpu_collect_f32(shape, |out| {
+                    for frame in values.chunks_exact(width) {
+                        for slot in 0..slots {
+                            out.extend(frame.iter().map(|&v| f32::from(v > slot as f32)));
+                        }
+                    }
+                })
+            },
+            |_| unreachable!(),
+        )?;
+    }
     let mut data = Vec::new();
-    data.try_reserve_exact(x.numel().checked_mul(slots).ok_or_else(invalid)?)
-        .map_err(|_| invalid())?;
+    data.try_reserve_exact(size).map_err(|_| invalid())?;
     let counts = x.data();
     if counts.iter().any(|v| !v.is_finite()) {
         return Err(invalid());
@@ -428,6 +513,27 @@ pub fn temporal_bin_sum(x: &Tensor, slots: usize) -> Result<Tensor> {
     let t = shape[0];
     if slots >= t {
         return x.sum_dim(0, true);
+    }
+    if detached_f32(x) {
+        let width = x.numel() / t;
+        shape[0] = t.div_ceil(slots);
+        return x.cpu_read(
+            |values| {
+                Tensor::cpu_collect_f32(shape, |out| {
+                    let mut sums = vec![0f64; width];
+                    for block in values.chunks(width * slots) {
+                        sums.fill(0.);
+                        for row in block.chunks_exact(width) {
+                            for (v, &x) in sums.iter_mut().zip(row) {
+                                *v += f64::from(x);
+                            }
+                        }
+                        out.extend(sums.iter().map(|&v| v as f32));
+                    }
+                })
+            },
+            |_| unreachable!(),
+        )?;
     }
     let pad = (slots - t % slots) % slots;
     let data = if pad > 0 {

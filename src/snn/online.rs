@@ -1,7 +1,7 @@
 //! Time-major online training with explicit state. Closures must return new state
 //! without mutating their input, parameters or external streams.
 use super::{SrmState, layer::RecurrentState, rnn::RnnState};
-use crate::{Error, Result, Tensor, is_grad_enabled, no_grad, optim::Optimizer};
+use crate::{DType, Error, Result, Tensor, is_grad_enabled, no_grad, optim::Optimizer};
 mod sequential;
 pub use sequential::{OtttOutput, OtttSequential, OtttState};
 
@@ -9,10 +9,107 @@ fn invalid(s: &str) -> Error {
     Error::InvalidArgument(s.into())
 }
 fn finite(t: &Tensor) -> Result<()> {
-    if t.dtype().is_floating() && t.data().iter().any(|v| !v.is_finite()) {
+    let invalid_value = match t.dtype() {
+        DType::F32 | DType::F64 => t.cpu_read(
+            |v| !v.iter().fold(true, |ok, x| ok & x.is_finite()),
+            |v| !v.iter().fold(true, |ok, x| ok & x.is_finite()),
+        )?,
+        ty => ty.is_floating() && t.data().iter().any(|v| !v.is_finite()),
+    };
+    if invalid_value {
         return Err(invalid("nonfinite online training value"));
     }
     Ok(())
+}
+
+fn read32<T>(tensor: &Tensor, run: impl FnOnce(&[f32]) -> Result<T>) -> Result<T> {
+    tensor.cpu_read(run, |_| Err(invalid("FPTT dtype changed during training")))?
+}
+
+// Keep each F32 rounding point of the separate scale, add and subtract operations.
+fn regularized32(
+    p: &Tensor,
+    avg: &Tensor,
+    grad: Option<&Tensor>,
+    prev: Option<&Tensor>,
+    alpha: f64,
+) -> Result<Vec<f64>> {
+    let k = alpha / p.numel() as f64;
+    let f = 0.5 / alpha;
+    read32(p, |w| {
+        read32(avg, |a| {
+            let compute = |g: &[f32], v: &[f32]| {
+                if w.len() != a.len()
+                    || (!v.is_empty() && v.len() != w.len())
+                    || (!g.is_empty() && g.len() != w.len())
+                {
+                    return Err(invalid("FPTT parameter shape changed during training"));
+                }
+                let pair = w.iter().zip(a);
+                // Two F32 operands multiply exactly in F64. When the scale
+                // fits F32 we can round directly at the same operation.
+                if !v.is_empty()
+                    && !g.is_empty()
+                    && f64::from(f as f32) == f
+                    && f64::from(k as f32) == k
+                {
+                    let (f, k) = (f as f32, k as f32);
+                    return Ok(pair
+                        .zip(v)
+                        .zip(g)
+                        .map(|(((&x, &a), &v), &d)| f64::from(d + (x - (a + v * f)) * k))
+                        .collect());
+                }
+                let penalty = |weight: f32, mean: f32| (f64::from(weight - mean) * k) as f32;
+                let center = |mean: f32, g: f32| mean + (f64::from(g) * f) as f32;
+                Ok(match (v.is_empty(), g.is_empty()) {
+                    (true, true) => pair.map(|(&x, &a)| f64::from(penalty(x, a))).collect(),
+                    (true, false) => pair
+                        .zip(g)
+                        .map(|((&x, &a), &d)| f64::from(d + penalty(x, a)))
+                        .collect(),
+                    (false, true) => pair
+                        .zip(v)
+                        .map(|((&x, &a), &v)| f64::from(penalty(x, center(a, v))))
+                        .collect(),
+                    (false, false) => pair
+                        .zip(v)
+                        .zip(g)
+                        .map(|(((&x, &a), &v), &d)| f64::from(d + penalty(x, center(a, v))))
+                        .collect(),
+                })
+            };
+            let with_prev = |g: &[f32]| match prev {
+                Some(t) => read32(t, |v| compute(g, v)),
+                None => compute(g, &[]),
+            };
+            match grad {
+                Some(t) => read32(t, with_prev),
+                None => with_prev(&[]),
+            }
+        })
+    })
+}
+
+fn average32(p: &Tensor, avg: &Tensor, grad: Option<&Tensor>, factor: f64) -> Result<Tensor> {
+    let values = read32(p, |w| {
+        read32(avg, |a| {
+            let Some(grad) = grad else {
+                return Ok(w.iter().zip(a).map(|(&v, &m)| (v + m) * 0.5).collect());
+            };
+            read32(grad, |g| {
+                let rows = w.iter().zip(a).zip(g);
+                Ok(if f64::from(factor as f32) == factor {
+                    rows.map(|((&v, &m), &d)| (v + m) * 0.5 - d * (factor as f32))
+                        .collect()
+                } else {
+                    rows.map(|((&v, &m), &d)| (v + m) * 0.5 - (f64::from(d) * factor) as f32)
+                        .collect()
+                })
+            })
+        })
+    })?;
+    Tensor::from_f32_values(values, p.shape())
 }
 
 pub trait OnlineState: Sized {
@@ -111,31 +208,62 @@ fn update<T>(
     grads: Vec<Option<Tensor>>,
     probe: impl FnOnce(&[Tensor]) -> Result<T>,
 ) -> Result<T> {
-    for g in grads.iter().flatten() {
-        finite(g)?;
+    let values = grads.into_iter().map(|g| g.map(|t| t.data())).collect();
+    apply_update(opt, values, probe)
+}
+
+fn apply_update<T>(
+    opt: &mut dyn Optimizer,
+    grads: Vec<Option<Vec<f64>>>,
+    probe: impl FnOnce(&[Tensor]) -> Result<T>,
+) -> Result<T> {
+    if grads
+        .iter()
+        .flatten()
+        .any(|g| !g.iter().fold(true, |ok, x| ok & x.is_finite()))
+    {
+        return Err(invalid("nonfinite online training value"));
     }
-    let saved = opt.state_dict();
-    let before: Vec<_> = opt.parameters().iter().map(Tensor::data).collect();
     opt.zero_grad();
     let result = (|| {
         for (p, g) in opt.parameters().iter().zip(grads) {
             if let Some(g) = g {
-                p.set_grad(g.data())?;
+                p.set_grad(g)?;
             }
         }
-        opt.step()?;
-        for p in opt.parameters() {
-            finite(p)?;
+        let mut probe = Some(probe);
+        let mut output = None;
+        if let Some(result) = opt.try_step_with_probe(&mut |params| {
+            output = Some(probe
+                .take()
+                .ok_or_else(|| invalid("duplicate optimizer probe"))?(
+                params
+            )?);
+            Ok(())
+        }) {
+            result?;
+            return output.ok_or_else(|| invalid("optimizer skipped online probe"));
         }
-        probe(opt.parameters())
+        let saved = opt.state_dict();
+        let before: Vec<_> = opt.parameters().iter().map(|p| p.detach().copy()).collect();
+        let result = (|| {
+            opt.step()?;
+            for p in opt.parameters() {
+                finite(p)?;
+            }
+            probe
+                .take()
+                .ok_or_else(|| invalid("duplicate optimizer probe"))?(opt.parameters())
+        })();
+        if result.is_err() {
+            for (p, v) in opt.parameters().iter().zip(before) {
+                p.assign(&v.data())?;
+            }
+            opt.load_state_dict(&saved)?;
+        }
+        result
     })();
     opt.zero_grad();
-    if result.is_err() {
-        for (p, v) in opt.parameters().iter().zip(before) {
-            p.assign(&v)?;
-        }
-        opt.load_state_dict(&saved)?;
-    }
     result
 }
 
@@ -240,50 +368,68 @@ impl Fptt {
             return Err(invalid("FPTT optimizer or parameter schema changed"));
         }
         let mut history = Vec::with_capacity(n);
-        let mut previous: Option<Vec<Tensor>> = None;
+        // A conditional branch can leave some parameters disconnected. Keep
+        // those gradients absent instead of allocating a full zero tensor.
+        let mut previous: Option<Vec<Option<Tensor>>> = None;
         let factor = 0.5 / self.alpha;
         for t in 0..n {
             let input = x.select(0, t as isize)?;
             let target = targets.select(0, t as isize)?;
             let carry = state.as_ref().map(OnlineState::truncated).transpose()?;
+            let _frame = (t + 1 < n).then(|| crate::cpu::cache_online_input(&input));
             let (loss, h) = step(&input, &target, carry.as_ref(), Pass::Train)?;
             history.push(scalar(&loss)?);
             let h = h.truncated()?;
             // Check the task loss before the regularizer connects every parameter.
-            let mut grads = connected(&loss, &self.params)?;
-            no_grad(|| -> Result<()> {
+            let grads = connected(&loss, &self.params)?;
+            drop(loss);
+            let values = no_grad(|| -> Result<_> {
+                let mut values = Vec::with_capacity(grads.len());
                 for (i, (p, avg)) in self.params.iter().zip(&self.average).enumerate() {
-                    let center = if let Some(g) = &previous {
-                        avg.add(&g[i].scale(factor)?)?
+                    let g = grads[i].as_ref();
+                    let prev = previous.as_ref().and_then(|v| v[i].as_ref());
+                    let value = if p.dtype() == DType::F32 {
+                        regularized32(p, avg, g, prev, self.alpha)?
                     } else {
-                        avg.clone()
+                        let center = if let Some(g) = prev {
+                            avg.add(&g.scale(factor)?)?
+                        } else {
+                            avg.clone()
+                        };
+                        let penalty = p.sub(&center)?.scale(self.alpha / p.numel() as f64)?;
+                        match g {
+                            None => penalty.data(),
+                            Some(g) => g.add(&penalty)?.data(),
+                        }
                     };
-                    let penalty = p.sub(&center)?.scale(self.alpha / p.numel() as f64)?;
-                    grads[i] = Some(match &grads[i] {
-                        None => penalty,
-                        Some(g) => g.add(&penalty)?,
-                    });
+                    values.push(Some(value));
                 }
-                Ok(())
+                Ok(values)
             })?;
-            let result = update(optimizer, grads, |params| {
+            drop(grads);
+            drop(previous.take());
+            let result = apply_update(optimizer, values, |params| {
                 if t + 1 == n {
                     return Ok(None);
                 }
                 let (probe, _) = step(&input, &target, Some(&h), Pass::Probe)?;
-                let gradient = connected(&probe, params)?
-                    .into_iter()
-                    .zip(params)
-                    .map(|(g, p)| g.map_or_else(|| Tensor::full(&p.shape(), 0., p.dtype()), Ok))
-                    .collect::<Result<Vec<_>>>()?;
+                let gradient = connected(&probe, params)?;
+                drop(probe);
                 let average = no_grad(|| -> Result<Vec<Tensor>> {
                     params
                         .iter()
                         .zip(&self.average)
                         .zip(&gradient)
                         .map(|((p, a), g)| {
-                            finite(g)?;
-                            let next = p.add(a)?.scale(0.5)?.sub(&g.scale(factor)?)?;
+                            let next = if p.dtype() == DType::F32 {
+                                // Nonfinite probe gradients propagate through the affine update.
+                                average32(p, a, g.as_ref(), factor)?
+                            } else if let Some(g) = g {
+                                finite(g)?;
+                                p.add(a)?.scale(0.5)?.sub(&g.scale(factor)?)?
+                            } else {
+                                p.add(a)?.scale(0.5)?
+                            };
                             finite(&next)?;
                             Ok(next)
                         })

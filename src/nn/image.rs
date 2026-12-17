@@ -2,49 +2,50 @@
 use super::{Module, checked_elements};
 use crate::{Error, Result, Tensor};
 mod constant;
+mod resize;
 
-fn coords(mut index: usize, shape: &[usize]) -> Vec<usize> {
-    let mut c = vec![0; shape.len()];
-    for axis in (0..shape.len()).rev() {
-        c[axis] = index % shape[axis];
-        index /= shape[axis];
+// Reuse last-axis spans across all output rows without a per-pixel index table.
+fn padded_rows<T: Copy>(src: &[T], rows: &[usize], cols: &[usize], dst: &mut [T]) {
+    let mut spans = Vec::new();
+    let mut start = cols[0];
+    let mut end = start + 1;
+    for &col in &cols[1..] {
+        if col != end {
+            spans.push(start..end);
+            start = col;
+        }
+        end = col + 1;
     }
-    c
-}
-fn flat(c: &[usize], shape: &[usize]) -> usize {
-    c.iter().zip(shape).fold(0, |n, (&p, &d)| n * d + p)
-}
-fn indexed_transform(
-    input: &Tensor,
-    shape: Vec<usize>,
-    mapping: Vec<Option<usize>>,
-    fill: f64,
-) -> Result<Tensor> {
-    if input.dtype() == crate::DType::I64 {
-        let x = input.data_i64()?;
-        let fill = Tensor::full(&[], fill, crate::DType::I64)?.data_i64()?[0];
-        return Tensor::from_i64(
-            mapping.iter().map(|i| i.map_or(fill, |i| x[i])).collect(),
-            shape,
-        );
+    spans.push(start..end);
+    let out = dst.chunks_exact_mut(cols.len());
+    let mut left = 0;
+    for span in &spans {
+        let right = cols.len() - left - span.len();
+        if left <= 4 && right <= 4 {
+            let (prefix, tail) = cols.split_at(left);
+            let suffix = &tail[span.len()..];
+            for (&base, row) in rows.iter().zip(out) {
+                let (lo, body) = row.split_at_mut(left);
+                let (body, hi) = body.split_at_mut(span.len());
+                body.copy_from_slice(&src[base + span.start..base + span.end]);
+                for (d, &i) in lo.iter_mut().zip(prefix) {
+                    *d = src[base + i];
+                }
+                for (d, &i) in hi.iter_mut().zip(suffix) {
+                    *d = src[base + i];
+                }
+            }
+            return;
+        }
+        left += span.len();
     }
-    if input.dtype() == crate::DType::Bool {
-        let x = input.data_bool()?;
-        return Tensor::from_bool(
-            mapping
-                .iter()
-                .map(|i| i.map_or(fill != 0.0, |i| x[i]))
-                .collect(),
-            shape,
-        );
+    for (&base, row) in rows.iter().zip(out) {
+        let mut offset = 0;
+        for span in &spans {
+            row[offset..][..span.len()].copy_from_slice(&src[base + span.start..base + span.end]);
+            offset += span.len();
+        }
     }
-    let x = input.data();
-    let y = mapping.iter().map(|i| i.map_or(fill, |i| x[i])).collect();
-    let edges = mapping
-        .into_iter()
-        .map(|index| index.map(|i| (i, 1.0)).into_iter().collect())
-        .collect();
-    super::higher::linear_operation(input, y, shape, edges)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +55,66 @@ pub enum PaddingMode {
     Replicate,
     Circular,
 }
+/// Validated mapping for a padded axis. Reflect and replicate keep the original borders.
+#[derive(Clone, Copy, Debug)]
+pub struct PaddingAxis {
+    pub output: usize,
+    pub start: usize,
+    pub extent: usize,
+    pub left: isize,
+}
+
+impl PaddingMode {
+    pub fn axis_layout(self, size: usize, lo: isize, hi: isize) -> Result<PaddingAxis> {
+        if matches!(self, PaddingMode::Replicate | PaddingMode::Reflect) {
+            if size == 0
+                || (matches!(self, PaddingMode::Reflect)
+                    && (lo as i128 >= size as i128 || hi as i128 >= size as i128))
+            {
+                return Err(Error::InvalidShape(
+                    "invalid source dimension or reflection extent".into(),
+                ));
+            }
+            let output = usize::try_from(size as i128 + lo as i128 + hi as i128)
+                .map_err(|_| Error::InvalidShape("invalid padding output size".into()))?;
+            return Ok(PaddingAxis {
+                output,
+                start: 0,
+                extent: size,
+                left: lo,
+            });
+        }
+        let start = lo.unsigned_abs() * usize::from(lo < 0);
+        let end = hi.unsigned_abs() * usize::from(hi < 0);
+        let dim = size
+            .checked_sub(start)
+            .and_then(|d| d.checked_sub(end))
+            .ok_or_else(|| Error::InvalidShape("negative padding crops beyond input".into()))?;
+        if dim == 0 && !matches!(self, PaddingMode::Constant(_)) {
+            return Err(Error::InvalidShape(
+                "nonconstant padding needs a nonempty source".into(),
+            ));
+        }
+        let left = lo.max(0);
+        let right = if hi > 0 { hi as usize } else { 0 };
+        if matches!(self, PaddingMode::Circular) && (left as usize > dim || right > dim) {
+            return Err(Error::InvalidArgument(
+                "circular padding cannot wrap more than once".into(),
+            ));
+        }
+        let output = dim
+            .checked_add(left as usize)
+            .and_then(|d| d.checked_add(right))
+            .ok_or_else(|| Error::InvalidShape("padding output overflows".into()))?;
+        Ok(PaddingAxis {
+            output,
+            start,
+            extent: dim,
+            left,
+        })
+    }
+}
+
 /// Padding follows PyTorch's reversed spatial order: `[left,right,top,bottom,...]`.
 /// Negative values crop the corresponding side. Reflections use the original input edge.
 pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tensor> {
@@ -76,75 +137,83 @@ pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tenso
         let a = shape.len() - 1 - pair;
         let lo = padding[2 * pair];
         let hi = padding[2 * pair + 1];
-        if matches!(mode, PaddingMode::Replicate | PaddingMode::Reflect) {
-            if shape[a] == 0
-                || (matches!(mode, PaddingMode::Reflect)
-                    && (lo as i128 >= shape[a] as i128 || hi as i128 >= shape[a] as i128))
-            {
-                return Err(Error::InvalidShape(
-                    "invalid source dimension or reflection extent".into(),
-                ));
-            }
-            output[a] = usize::try_from(shape[a] as i128 + lo as i128 + hi as i128)
-                .map_err(|_| Error::InvalidShape("invalid padding output size".into()))?;
-            left[a] = lo;
-            continue;
-        }
-        let start = lo.unsigned_abs() * usize::from(lo < 0);
-        let end = hi.unsigned_abs() * usize::from(hi < 0);
-        let dim = shape[a]
-            .checked_sub(start)
-            .and_then(|d| d.checked_sub(end))
-            .ok_or_else(|| Error::InvalidShape("negative padding crops beyond input".into()))?;
-        if dim == 0 && !matches!(mode, PaddingMode::Constant(_)) {
-            return Err(Error::InvalidShape(
-                "nonconstant padding needs a nonempty source".into(),
-            ));
-        }
-        starts[a] = start;
-        cropped[a] = dim;
-        left[a] = lo.max(0);
-        let right = if hi > 0 { hi as usize } else { 0 };
-        if matches!(mode, PaddingMode::Circular) && (left[a] as usize > dim || right > dim) {
-            return Err(Error::InvalidArgument(
-                "circular padding cannot wrap more than once".into(),
-            ));
-        }
-        output[a] = dim
-            .checked_add(left[a] as usize)
-            .and_then(|d| d.checked_add(right))
-            .ok_or_else(|| Error::InvalidShape("padding output overflows".into()))?;
+        let layout = mode.axis_layout(shape[a], lo, hi)?;
+        starts[a] = layout.start;
+        cropped[a] = layout.extent;
+        left[a] = layout.left;
+        output[a] = layout.output;
     }
     if let PaddingMode::Constant(fill) = mode {
         return constant::pad(input, output, &starts, &left, &cropped, fill, padding);
     }
     let count = checked_elements(&output)?;
-    let mut map = Vec::with_capacity(count);
-    for i in 0..count {
-        let point = coords(i, &output);
-        let mut source = vec![0; shape.len()];
-        for a in 0..shape.len() {
-            let p = point[a] as i128 - left[a] as i128;
-            let n = cropped[a] as i128;
-            let mapped = if p >= 0 && p < n {
-                p
-            } else {
-                match mode {
-                    PaddingMode::Constant(_) => unreachable!(),
-                    PaddingMode::Replicate => p.clamp(0, n - 1),
-                    PaddingMode::Circular => p.rem_euclid(n),
-                    PaddingMode::Reflect => {
-                        let period = 2 * (n - 1);
-                        let r = p.rem_euclid(period);
-                        if r < n { r } else { period - r }
-                    }
-                }
-            };
-            source[a] = mapped as usize + starts[a];
-        }
-        map.push(Some(flat(&source, &shape)));
+    if count == 0 || shape.is_empty() {
+        return input.take_map((0..count).collect(), output);
     }
-    indexed_transform(input, output, map, 0.0)
+    let last = shape.len() - 1;
+    let indices = |axis: usize| {
+        let n = cropped[axis] as i128;
+        (0..output[axis])
+            .map(|q| {
+                let p = q as i128 - left[axis] as i128;
+                let mapped = if (0..n).contains(&p) {
+                    p
+                } else {
+                    match mode {
+                        PaddingMode::Constant(_) => unreachable!(),
+                        PaddingMode::Replicate => p.clamp(0, n - 1),
+                        PaddingMode::Circular => p.rem_euclid(n),
+                        PaddingMode::Reflect => {
+                            if p < 0 {
+                                -p
+                            } else {
+                                2 * (n - 1) - p
+                            }
+                        }
+                    }
+                };
+                starts[axis] + mapped as usize
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut rows = vec![0];
+    for (axis, &width) in shape.iter().enumerate().take(last) {
+        let offsets = indices(axis);
+        let mut next = Vec::with_capacity(rows.len() * offsets.len());
+        for r in rows {
+            next.extend(offsets.iter().map(|&c| r * width + c));
+        }
+        rows = next;
+    }
+    for base in &mut rows {
+        *base *= shape[last];
+    }
+    let cols = indices(last);
+    if !crate::is_grad_enabled() || !input.requires_grad() {
+        match input.dtype() {
+            crate::DType::F32 => {
+                return Tensor::cpu_f32_destination(output, |out| {
+                    input.with_f32_data(|src| padded_rows(src, &rows, &cols, out))
+                });
+            }
+            crate::DType::F64 => {
+                return Tensor::new(
+                    input.with_f64_data(|src| {
+                        let mut out = vec![0.; rows.len() * cols.len()];
+                        padded_rows(src, &rows, &cols, &mut out);
+                        out
+                    }),
+                    output,
+                );
+            }
+            _ => {}
+        }
+    }
+    let mut map = Vec::with_capacity(count);
+    for r in rows {
+        map.extend(cols.iter().map(|&c| r + c));
+    }
+    input.take_map(map, output)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,51 +240,82 @@ fn cubic_filter(x: f64, a: f64) -> f64 {
     }
 }
 
-/// Antialiased bilinear or bicubic resampling of a floating NCHW image.
-/// Each separable filter is normalized over the available input pixels at the border.
-pub fn interpolate_antialias(
-    input: &Tensor,
-    size: [usize; 2],
-    mode: InterpolationMode,
-    align_corners: bool,
-) -> Result<Tensor> {
-    if input.ndim() != 4
-        || input.shape()[2..].contains(&0)
-        || size.contains(&0)
-        || !input.dtype().is_floating()
-    {
-        return Err(Error::InvalidShape(
-            "antialiased interpolation requires floating NCHW and positive spatial sizes".into(),
-        ));
-    }
-    let radius = match mode {
-        InterpolationMode::Bilinear => 1.0,
-        InterpolationMode::Bicubic => 2.0,
-        _ => {
-            return Err(Error::InvalidArgument(
-                "antialias requires bilinear or bicubic interpolation".into(),
-            ));
+impl InterpolationMode {
+    /// Normalized source indices and coefficients for one spatial axis.
+    pub fn axis_weights(
+        self,
+        source: usize,
+        target: usize,
+        align_corners: bool,
+        antialias: bool,
+    ) -> Result<Vec<Vec<(usize, f64)>>> {
+        if source == 0
+            || target == 0
+            || source > isize::MAX as usize / 2
+            || target > isize::MAX as usize / 32
+        {
+            return Err(Error::InvalidShape("invalid interpolation axis".into()));
         }
-    };
-    let dtype = input.dtype();
-    let mut result = if matches!(dtype, crate::DType::BF16 | crate::DType::F16) {
-        input.to_dtype(crate::DType::F32)?
-    } else {
-        input.clone()
-    };
-    for (axis, target) in [(3, size[1]), (2, size[0])] {
-        let mut shape = result.shape();
-        let source = shape[axis];
-        if source == target {
-            continue;
+        if !antialias {
+            let (n, out) = (source, target);
+            let mut filters = Vec::with_capacity(target);
+            for p in 0..target {
+                let options = match self {
+                    InterpolationMode::Nearest => vec![(
+                        ((p as u128 * n as u128 / out as u128) as usize).min(n - 1),
+                        1.0,
+                    )],
+                    InterpolationMode::NearestExact => vec![(
+                        (((p as f64 + 0.5) * n as f64 / out as f64).floor() as usize).min(n - 1),
+                        1.0,
+                    )],
+                    InterpolationMode::Area => {
+                        let start = (p as u128 * n as u128 / out as u128) as usize;
+                        let end = ((p as u128 + 1) * n as u128).div_ceil(out as u128) as usize;
+                        let w = 1. / (end - start) as f64;
+                        (start..end).map(|i| (i, w)).collect()
+                    }
+                    _ => {
+                        let location = if align_corners {
+                            if out == 1 {
+                                0.0
+                            } else {
+                                p as f64 * (n - 1) as f64 / (out - 1) as f64
+                            }
+                        } else {
+                            (p as f64 + 0.5) * n as f64 / out as f64 - 0.5
+                        };
+                        if matches!(self, InterpolationMode::Bicubic) {
+                            let lo = location.floor() as isize;
+                            (-1..=2)
+                                .map(|delta| {
+                                    let i = lo + delta;
+                                    ((i.max(0) as usize).min(n - 1), cubic(location - i as f64))
+                                })
+                                .collect()
+                        } else {
+                            let location = location.max(0.0);
+                            let lo = (location.floor() as usize).min(n - 1);
+                            let hi = (lo + 1).min(n - 1);
+                            let frac = location - location.floor();
+                            vec![(lo, 1.0 - frac), (hi, frac)]
+                        }
+                    }
+                };
+
+                filters.push(options);
+            }
+            return Ok(filters);
         }
-        let stride: usize = shape[axis + 1..].iter().product();
-        shape[axis] = target;
-        let count = checked_elements(&shape)?;
-        if count == 0 {
-            result = result.reshape(&shape)?;
-            continue;
-        }
+        let radius = match self {
+            InterpolationMode::Bilinear => 1.,
+            InterpolationMode::Bicubic => 2.,
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "antialias requires bilinear or bicubic interpolation".into(),
+                ));
+            }
+        };
         let scale = if !align_corners {
             source as f64 / target as f64
         } else if target > 1 {
@@ -249,17 +349,75 @@ pub fn interpolate_antialias(
             }
             filters.push(taps);
         }
+        Ok(filters)
+    }
+}
+
+/// Antialiased bilinear or bicubic resampling of a floating NCHW image.
+/// Each separable filter is normalized over the available input pixels at the border.
+pub fn interpolate_antialias(
+    input: &Tensor,
+    size: [usize; 2],
+    mode: InterpolationMode,
+    align_corners: bool,
+) -> Result<Tensor> {
+    if input.ndim() != 4
+        || input.shape()[2..].contains(&0)
+        || size.contains(&0)
+        || !input.dtype().is_floating()
+    {
+        return Err(Error::InvalidShape(
+            "antialiased interpolation requires floating NCHW and positive spatial sizes".into(),
+        ));
+    }
+    if !matches!(
+        mode,
+        InterpolationMode::Bilinear | InterpolationMode::Bicubic
+    ) {
+        return Err(Error::InvalidArgument(
+            "antialias requires bilinear or bicubic interpolation".into(),
+        ));
+    }
+    let dtype = input.dtype();
+    let mut result = if matches!(dtype, crate::DType::BF16 | crate::DType::F16) {
+        input.to_dtype(crate::DType::F32)?
+    } else {
+        input.clone()
+    };
+    for (axis, target) in [(3, size[1]), (2, size[0])] {
+        let mut shape = result.shape();
+        let source = shape[axis];
+        if source == target {
+            continue;
+        }
+        let stride: usize = shape[axis + 1..].iter().product();
+        shape[axis] = target;
+        let count = checked_elements(&shape)?;
+        if count == 0 {
+            result = result.reshape(&shape)?;
+            continue;
+        }
+        let filters = mode.axis_weights(source, target, align_corners, true)?;
+        let track = crate::is_grad_enabled() && result.requires_grad();
+        if !track && result.dtype() == crate::DType::F32 {
+            result = Tensor::cpu_f32_destination(shape, |out| {
+                result.with_f32_data(|v| resize::filter(v, source, stride, &filters, out))
+            })?;
+            continue;
+        }
         let data = result.data();
         let mut values = Vec::with_capacity(count);
-        let mut edges = Vec::with_capacity(count);
-        for idx in 0..count {
-            let base = idx / stride / target * source * stride + idx % stride;
-            let row: Vec<_> = filters[(idx / stride) % target]
-                .iter()
-                .map(|&(j, w)| (base + j * stride, w))
-                .collect();
-            values.push(row.iter().map(|&(j, w)| data[j] * w).sum());
-            edges.push(row);
+        let mut edges = Vec::with_capacity(if track { count } else { 0 });
+        for group in (0..data.len()).step_by(source * stride) {
+            for taps in &filters {
+                for base in group..group + stride {
+                    let indices = taps.iter().map(|&(j, w)| (base + j * stride, w));
+                    values.push(indices.clone().map(|(j, w)| data[j] * w).sum());
+                    if track {
+                        edges.push(indices.collect());
+                    }
+                }
+            }
         }
         result = super::higher::linear_operation(&result, values, shape, edges)?;
     }
@@ -308,64 +466,109 @@ pub fn interpolate(
     }
     let ni: usize = s[2..].iter().product();
     let no: usize = output_size.iter().product();
+    let track = crate::is_grad_enabled() && input.requires_grad();
+    if !track
+        && input.dtype() == crate::DType::F32
+        && !align_corners
+        && matches!(
+            mode,
+            InterpolationMode::Bilinear
+                | InterpolationMode::Nearest
+                | InterpolationMode::NearestExact
+        )
+        && d == 2
+        && output_size[0] == s[2].saturating_mul(2)
+        && output_size[1] == s[3].saturating_mul(2)
+    {
+        return Tensor::cpu_f32_destination(output_shape, |out| {
+            input.with_f32_data(|v| {
+                resize::double(
+                    v,
+                    s[2],
+                    s[3],
+                    matches!(mode, InterpolationMode::Bilinear),
+                    out,
+                )
+            })
+        });
+    }
     let x = input.data();
     let mut y = vec![0.0; count];
-    let mut edges = vec![Vec::<(usize, f64)>::new(); count];
-    for flat_index in 0..count {
-        let point = coords(flat_index % no, output_size);
-        let mut choices = Vec::<Vec<(usize, f64)>>::new();
-        for a in 0..d {
-            let n = s[a + 2];
-            let out = output_size[a];
-            let p = point[a];
-            let options = match mode {
-                InterpolationMode::Nearest => vec![((p * n / out).min(n - 1), 1.0)],
-                InterpolationMode::NearestExact => vec![(
-                    (((p as f64 + 0.5) * n as f64 / out as f64).floor() as usize).min(n - 1),
-                    1.0,
-                )],
-                _ => {
-                    let location = if align_corners {
-                        if out == 1 {
-                            0.0
-                        } else {
-                            p as f64 * (n - 1) as f64 / (out - 1) as f64
-                        }
-                    } else {
-                        (p as f64 + 0.5) * n as f64 / out as f64 - 0.5
+    let filters = output_size
+        .iter()
+        .enumerate()
+        .map(|(a, &target)| mode.axis_weights(s[a + 2], target, align_corners, false))
+        .collect::<Result<Vec<_>>>()?;
+    let mut edges = Vec::with_capacity(if track { count } else { 0 });
+    if !track && matches!(mode, InterpolationMode::Bilinear) {
+        let width = s[3];
+        for (src, dst) in x.chunks_exact(ni).zip(y.chunks_exact_mut(no)) {
+            for (out, ys) in dst.chunks_exact_mut(output_size[1]).zip(&filters[0]) {
+                let [(a, wa), (b, wb)] = ys[..] else {
+                    unreachable!()
+                };
+                let upper = &src[a * width..(a + 1) * width];
+                let lower = &src[b * width..(b + 1) * width];
+                for (pixel, xs) in out.iter_mut().zip(&filters[1]) {
+                    let [(l, wl), (r, wr)] = xs[..] else {
+                        unreachable!()
                     };
-                    if matches!(mode, InterpolationMode::Bicubic) {
-                        let lo = location.floor() as isize;
-                        (-1..=2)
-                            .map(|delta| {
-                                let i = lo + delta;
-                                ((i.max(0) as usize).min(n - 1), cubic(location - i as f64))
-                            })
-                            .collect()
-                    } else {
-                        let location = location.max(0.0);
-                        let lo = (location.floor() as usize).min(n - 1);
-                        let hi = (lo + 1).min(n - 1);
-                        let frac = location - location.floor();
-                        vec![(lo, 1.0 - frac), (hi, frac)]
-                    }
+                    *pixel = 0.
+                        + wl * wa * upper[l]
+                        + wr * wa * upper[r]
+                        + wl * wb * lower[l]
+                        + wr * wb * lower[r];
                 }
-            };
-            choices.push(options);
-        }
-        let combinations: usize = choices.iter().map(Vec::len).product();
-        for mut combination in 0..combinations {
-            let mut source = vec![0; d];
-            let mut weight = 1.0;
-            for a in (0..d).rev() {
-                let choice = combination % choices[a].len();
-                combination /= choices[a].len();
-                source[a] = choices[a][choice].0;
-                weight *= choices[a][choice].1;
             }
-            let index = flat_index / no * ni + flat(&source, &s[2..]);
-            y[flat_index] += weight * x[index];
-            edges[flat_index].push((index, weight));
+        }
+        return super::higher::linear_operation(input, y, output_shape, edges);
+    }
+    let mut row = Vec::with_capacity(16);
+    // One stencil per spatial point, reused across every batch and channel.
+    for point in 0..no {
+        row.clear();
+        let mut index = point;
+        let mut choices = [&[][..]; 3];
+        let mut combinations = 1;
+        for a in (0..d).rev() {
+            choices[a] = filters[a][index % output_size[a]].as_slice();
+            combinations *= choices[a].len();
+            index /= output_size[a];
+        }
+        for mut combination in 0..combinations {
+            let mut offset = 0;
+            let mut stride = 1;
+            let mut weight = 1.;
+            for a in (0..d).rev() {
+                let (idx, coefficient) = choices[a][combination % choices[a].len()];
+                combination /= choices[a].len();
+                offset += idx * stride;
+                stride *= s[a + 2];
+                weight *= coefficient;
+            }
+            row.push((offset, weight));
+        }
+        for (plane, out) in y.chunks_exact_mut(no).enumerate() {
+            let base = plane * ni;
+            let mut value = 0.;
+            for &(i, w) in &row {
+                value += w * x[base + i];
+            }
+            out[point] = value;
+        }
+        if track {
+            edges.push(row.clone());
+        }
+    }
+    if track {
+        for plane in 1..count / no {
+            for point in 0..no {
+                let stencil = edges[point]
+                    .iter()
+                    .map(|&(i, w)| (plane * ni + i, w))
+                    .collect();
+                edges.push(stencil);
+            }
         }
     }
     super::higher::linear_operation(input, y, output_shape, edges)
@@ -421,6 +624,10 @@ pub struct PixelShuffle {
     factor: usize,
 }
 impl PixelShuffle {
+    pub fn factor(&self) -> usize {
+        self.factor
+    }
+
     pub fn new(factor: usize) -> Result<Self> {
         if factor == 0 {
             return Err(Error::InvalidArgument(
@@ -474,6 +681,10 @@ pub struct PixelUnshuffle {
     factor: usize,
 }
 impl PixelUnshuffle {
+    pub fn factor(&self) -> usize {
+        self.factor
+    }
+
     pub fn new(factor: usize) -> Result<Self> {
         if factor == 0 {
             return Err(Error::InvalidArgument(
@@ -538,19 +749,20 @@ impl Unfold {
         }
         Ok(())
     }
-    fn out_dims(&self, h: usize, w: usize) -> Result<[usize; 2]> {
+    /// Spatial grid of sliding windows for an input of height h and width w.
+    pub fn out_dims(&self, h: usize, w: usize) -> Result<[usize; 2]> {
         self.validate()?;
         let mut out = [0; 2];
         for (a, n) in [h, w].into_iter().enumerate() {
-            let effective = (self.kernel_size[a] as i128 - 1) * self.dilation[a] as i128 + 1;
-            let padded = n as i128 + 2 * self.padding[a] as i128;
+            let effective = (self.kernel_size[a] as u128 - 1) * self.dilation[a] as u128 + 1;
+            let padded = n as u128 + 2 * self.padding[a] as u128;
             if padded < effective {
                 return Err(Error::InvalidShape(
                     "unfold kernel exceeds padded input".into(),
                 ));
             }
-            let dim = (padded - effective) / self.stride[a] as i128 + 1;
-            if dim > usize::MAX as i128 {
+            let dim = (padded - effective) / self.stride[a] as u128 + 1;
+            if dim > usize::MAX as u128 {
                 return Err(Error::InvalidShape("unfold output overflows".into()));
             }
             out[a] = dim as usize;
@@ -558,6 +770,112 @@ impl Unfold {
         Ok(out)
     }
 }
+// One valid horizontal span per window row, shared across all N*C planes.
+struct PatchRows {
+    image: usize,
+    columns: usize,
+    stride: usize,
+    spans: Vec<(usize, usize, usize)>,
+}
+
+impl PatchRows {
+    fn new(
+        u: Unfold,
+        [h, w]: [usize; 2],
+        [oh, ow]: [usize; 2],
+        image: usize,
+        columns: usize,
+    ) -> Self {
+        let [sy, sx] = u.stride;
+        let [py, px] = u.padding.map(|v| v as u128);
+        let [dy, dx] = u.dilation.map(|v| v as u128);
+        let mut spans = Vec::new();
+        if image != 0 && columns != 0 {
+            let planes = image / (h * w);
+            let pitch = columns / planes;
+            for ky in 0..u.kernel_size[0] {
+                for kx in 0..u.kernel_size[1] {
+                    let offset = kx as u128 * dx;
+                    let start = px.saturating_sub(offset).div_ceil(sx as u128);
+                    let end = (px + w as u128)
+                        .saturating_sub(offset)
+                        .div_ceil(sx as u128)
+                        .min(ow as u128);
+                    if start >= end {
+                        continue;
+                    }
+                    let ix = (start * sx as u128 + offset - px) as usize;
+                    let base = (ky * u.kernel_size[1] + kx) * oh;
+                    for oy in 0..oh {
+                        let iy = ky as u128 * dy + oy as u128 * sy as u128;
+                        if iy >= py && iy < py + h as u128 {
+                            spans.push((
+                                (iy - py) as usize * w + ix,
+                                (base + oy) * ow + start as usize,
+                                (end - start) as usize,
+                            ));
+                        }
+                    }
+                }
+            }
+            return Self {
+                image: h * w,
+                columns: pitch,
+                stride: sx,
+                spans,
+            };
+        }
+        Self {
+            image: 1,
+            columns: 1,
+            stride: sx,
+            spans,
+        }
+    }
+
+    fn gather<T: Copy + Default>(&self, input: &[T], size: usize) -> Vec<T> {
+        let mut out = vec![T::default(); size];
+        for (src, dst) in input
+            .chunks_exact(self.image)
+            .zip(out.chunks_exact_mut(self.columns))
+        {
+            for &(i, j, len) in &self.spans {
+                let row = &mut dst[j..j + len];
+                if self.stride == 1 {
+                    row.copy_from_slice(&src[i..i + len]);
+                } else {
+                    for (v, &x) in row.iter_mut().zip(src[i..].iter().step_by(self.stride)) {
+                        *v = x;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn scatter<T: Copy + Into<f64>>(&self, input: &[T], size: usize) -> Vec<f64> {
+        let mut out = vec![0.; size];
+        for (src, dst) in input
+            .chunks_exact(self.columns)
+            .zip(out.chunks_exact_mut(self.image))
+        {
+            for &(i, j, len) in &self.spans {
+                let row = &src[j..j + len];
+                if self.stride == 1 {
+                    for (v, &x) in dst[i..i + len].iter_mut().zip(row) {
+                        *v += x.into();
+                    }
+                } else {
+                    for (v, &x) in dst[i..].iter_mut().step_by(self.stride).zip(row) {
+                        *v += x.into();
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 impl Module for Unfold {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let s = x.shape();
@@ -571,37 +889,39 @@ impl Module for Unfold {
         let channels = checked_elements(&[s[1], self.kernel_size[0], self.kernel_size[1]])?;
         let output_shape = vec![s[0], channels, patches];
         let count = checked_elements(&output_shape)?;
-        let mut mapping = Vec::with_capacity(count);
-        for batch in 0..s[0] {
-            for c in 0..s[1] {
-                for ky in 0..self.kernel_size[0] {
-                    for kx in 0..self.kernel_size[1] {
-                        for oy in 0..oh {
-                            for ox in 0..ow {
-                                let iy = oy as i128 * self.stride[0] as i128
-                                    + ky as i128 * self.dilation[0] as i128
-                                    - self.padding[0] as i128;
-                                let ix = ox as i128 * self.stride[1] as i128
-                                    + kx as i128 * self.dilation[1] as i128
-                                    - self.padding[1] as i128;
-                                mapping.push(
-                                    if iy >= 0 && ix >= 0 && iy < s[2] as i128 && ix < s[3] as i128
-                                    {
-                                        Some(
-                                            ((batch * s[1] + c) * s[2] + iy as usize) * s[3]
-                                                + ix as usize,
-                                        )
-                                    } else {
-                                        None
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
+        let size = x.numel();
+        let adjoint = Fold {
+            output_size: [s[2], s[3]],
+            options: *self,
+        };
+        let plan = PatchRows::new(*self, adjoint.output_size, [oh, ow], size, count);
+        let reverse = move |g: &Tensor| Ok(vec![adjoint.forward(g)?]);
+        match x.dtype() {
+            crate::DType::I64 => Tensor::from_i64(plan.gather(&x.data_i64()?, count), output_shape),
+            crate::DType::Bool => {
+                Tensor::from_bool(plan.gather(&x.data_bool()?, count), output_shape)
+            }
+            crate::DType::F32 => {
+                let values = x.with_f32_data(|data| plan.gather(data, count));
+                Tensor::operation_f32_with_graph(
+                    values,
+                    output_shape,
+                    vec![x.clone()],
+                    move |g| Ok(vec![plan.scatter(g, size)]),
+                    reverse,
+                )
+            }
+            _ => {
+                let values = x.with_f64_data(|data| plan.gather(data, count));
+                Tensor::operation_with_graph(
+                    values,
+                    output_shape,
+                    vec![x.clone()],
+                    move |g| Ok(vec![plan.scatter(g, size)]),
+                    reverse,
+                )
             }
         }
-        indexed_transform(x, output_shape, mapping, 0.0)
     }
     fn parameters(&self) -> Vec<Tensor> {
         Vec::new()
@@ -629,7 +949,7 @@ impl Module for Fold {
         let [oh, ow] = self
             .options
             .out_dims(self.output_size[0], self.output_size[1])?;
-        if s.len() != 3 || !s[1].is_multiple_of(kernel) || s[2] != oh * ow {
+        if s.len() != 3 || !s[1].is_multiple_of(kernel) || oh.checked_mul(ow) != Some(s[2]) {
             return Err(Error::InvalidShape(
                 "fold patch dimensions mismatch output/kernel".into(),
             ));
@@ -637,52 +957,21 @@ impl Module for Fold {
         let channels = s[1] / kernel;
         let output_shape = vec![s[0], channels, self.output_size[0], self.output_size[1]];
         let count = checked_elements(&output_shape)?;
-        let input = x.data();
-        let mut out = vec![0.0; count];
-        let mut mapping = Vec::with_capacity(input.len());
-        for batch in 0..s[0] {
-            for c in 0..channels {
-                for ky in 0..self.options.kernel_size[0] {
-                    for kx in 0..self.options.kernel_size[1] {
-                        for oy in 0..oh {
-                            for ox in 0..ow {
-                                let iy = oy as i128 * self.options.stride[0] as i128
-                                    + ky as i128 * self.options.dilation[0] as i128
-                                    - self.options.padding[0] as i128;
-                                let ix = ox as i128 * self.options.stride[1] as i128
-                                    + kx as i128 * self.options.dilation[1] as i128
-                                    - self.options.padding[1] as i128;
-                                let mapped = if iy >= 0
-                                    && ix >= 0
-                                    && iy < self.output_size[0] as i128
-                                    && ix < self.output_size[1] as i128
-                                {
-                                    Some(
-                                        ((batch * channels + c) * self.output_size[0]
-                                            + iy as usize)
-                                            * self.output_size[1]
-                                            + ix as usize,
-                                    )
-                                } else {
-                                    None
-                                };
-                                if let Some(i) = mapped {
-                                    out[i] += input[mapping.len()];
-                                }
-                                mapping.push(mapped);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut edges = vec![Vec::new(); count];
-        for (input, output) in mapping.into_iter().enumerate() {
-            if let Some(output) = output {
-                edges[output].push((input, 1.0));
-            }
-        }
-        super::higher::linear_operation(x, out, output_shape, edges)
+        let size = x.numel();
+        let adjoint = self.options;
+        let plan = PatchRows::new(adjoint, self.output_size, [oh, ow], count, size);
+        let out = if x.dtype() == crate::DType::F32 {
+            x.with_f32_data(|data| plan.scatter(data, count))
+        } else {
+            x.with_f64_data(|data| plan.scatter(data, count))
+        };
+        Tensor::operation_with_graph(
+            out,
+            output_shape,
+            vec![x.clone()],
+            move |g| Ok(vec![plan.gather(g, size)]),
+            move |g| Ok(vec![adjoint.forward(g)?]),
+        )
     }
     fn parameters(&self) -> Vec<Tensor> {
         Vec::new()

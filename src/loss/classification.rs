@@ -81,15 +81,70 @@ fn compute<const ACCURACY: bool>(logits: &Tensor, targets: &[usize]) -> Result<(
     Ok((loss, correct))
 }
 
-fn rows<const ACCURACY: bool, T: Copy + Into<f64>>(
+fn rows<const ACCURACY: bool, T: Copy + Into<f64> + Sync>(
     values: &[T],
     targets: &[usize],
     classes: usize,
     track: bool,
 ) -> Result<(f64, usize, Option<Vec<f64>>)> {
+    const PER_WORKER: usize = 65_536;
     let batch = targets.len() as f64;
-    let mut derivative = track.then(|| Vec::with_capacity(values.len()));
     let mut loss = 0.;
+    let capacity = (values.len() / PER_WORKER).min(32).min(targets.len());
+    let (correct, derivative) = if classes >= 32 && capacity > 1 && crate::cpu::num_threads() > 1 {
+        let rows = targets
+            .len()
+            .div_ceil(capacity.min(crate::cpu::num_threads()));
+        let mut parts = vec![(Vec::new(), 0, None); targets.len().div_ceil(rows)];
+        crate::cpu::try_row_groups(&mut parts, 1, 1, 1, |start, part| {
+            for (index, (losses, hits, grad)) in part.iter_mut().enumerate() {
+                let first = (start + index) * rows;
+                let end = (first + rows).min(targets.len());
+                losses.reserve_exact(end - first);
+                (*hits, *grad) = accumulate::<ACCURACY, _>(
+                    &values[first * classes..end * classes],
+                    &targets[first..end],
+                    classes,
+                    track,
+                    batch,
+                    |value| losses.push(value),
+                )?;
+            }
+            Ok(())
+        })?;
+        // Reduce individual losses in the serial order, including the final short block.
+        let mut correct = 0;
+        let mut derivative = track.then(|| Vec::with_capacity(values.len()));
+        for (losses, hits, grad) in parts {
+            for value in losses {
+                loss += value;
+            }
+            correct += hits;
+            if let (Some(dst), Some(mut dx)) = (&mut derivative, grad) {
+                dst.append(&mut dx);
+            }
+        }
+        (correct, derivative)
+    } else {
+        accumulate::<ACCURACY, _>(values, targets, classes, track, batch, |value| {
+            loss += value
+        })?
+    };
+    if !loss.is_finite() {
+        return Err(Error::InvalidArgument("cross entropy overflowed".into()));
+    }
+    Ok((loss, correct, derivative))
+}
+
+fn accumulate<const ACCURACY: bool, T: Copy + Into<f64>>(
+    values: &[T],
+    targets: &[usize],
+    classes: usize,
+    track: bool,
+    batch: f64,
+    mut add_loss: impl FnMut(f64),
+) -> Result<(usize, Option<Vec<f64>>)> {
+    let mut derivative = track.then(|| Vec::with_capacity(values.len()));
     let mut correct = 0;
     for (row, &target) in values.chunks_exact(classes).zip(targets) {
         let mut maximum = f64::NEG_INFINITY;
@@ -120,10 +175,7 @@ fn rows<const ACCURACY: bool, T: Copy + Into<f64>>(
         } else {
             exponentials.sum()
         };
-        loss += (maximum - target_value + total.ln()) / batch;
+        add_loss((maximum - target_value + total.ln()) / batch);
     }
-    if !loss.is_finite() {
-        return Err(Error::InvalidArgument("cross entropy overflowed".into()));
-    }
-    Ok((loss, correct, derivative))
+    Ok((correct, derivative))
 }

@@ -57,6 +57,11 @@ impl ConvNdConfig {
                 "invalid ND convolution configuration".into(),
             ));
         }
+        if !self.transposed && self.output_padding.iter().any(|&n| n != 0) {
+            return Err(Error::InvalidArgument(
+                "output padding requires a transposed convolution".into(),
+            ));
+        }
         for a in 0..d {
             if self.output_padding[a] >= self.stride[a]
                 && self.output_padding[a] >= self.dilation[a]
@@ -213,24 +218,31 @@ impl Module for ConvNd {
             }
             output_shape.push(out as usize);
         }
-        if d == 2 && !c.transposed {
-            let pair = |dims: &[usize]| [dims[0], dims[1]];
-            return super::conv::forward_2d(
+        if d <= 2 && !c.transposed {
+            let pair = |dims: &[usize], unit| {
+                if d == 1 {
+                    [unit, dims[0]]
+                } else {
+                    [dims[0], dims[1]]
+                }
+            };
+            let [height, width] = pair(&s[2..], 1);
+            return super::conv::forward_rows(
                 input,
                 &self.weight,
                 self.bias.as_ref(),
                 super::Conv2dConfig {
                     in_channels: c.in_channels,
                     out_channels: c.out_channels,
-                    kernel_size: pair(&c.kernel_size),
-                    stride: pair(&c.stride),
-                    padding: pair(&c.padding),
-                    dilation: pair(&c.dilation),
+                    kernel_size: pair(&c.kernel_size, 1),
+                    stride: pair(&c.stride, 1),
+                    padding: pair(&c.padding, 0),
+                    dilation: pair(&c.dilation, 1),
                     groups: c.groups,
                     bias: c.bias,
                 },
-                [s[0], s[2], s[3]],
-                [output_shape[2], output_shape[3]],
+                [s[0], height, width],
+                pair(&output_shape[2..], 1),
             );
         }
         let weight_shape = self.weight.shape();
@@ -565,6 +577,13 @@ pub struct PoolNd {
     maximum: bool,
 }
 impl PoolNd {
+    pub fn config(&self) -> &PoolConfig {
+        &self.config
+    }
+    pub fn is_max(&self) -> bool {
+        self.maximum
+    }
+
     pub fn max(config: PoolConfig) -> Result<Self> {
         Self::new(config, true)
     }
@@ -734,6 +753,12 @@ macro_rules! pool_wrapper {
     ($name:ident,$max:expr,$d:expr) => {
         #[derive(Debug)]
         pub struct $name(PoolNd);
+        impl std::ops::Deref for $name {
+            type Target = PoolNd;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
         impl $name {
             pub fn new(config: PoolConfig) -> Result<Self> {
                 if config.kernel_size.len() != $d {
@@ -773,6 +798,13 @@ pub struct AdaptivePoolNd {
     maximum: bool,
 }
 impl AdaptivePoolNd {
+    pub fn output_size(&self) -> &[usize] {
+        &self.output_size
+    }
+    pub fn is_max(&self) -> bool {
+        self.maximum
+    }
+
     pub fn new(output_size: impl Into<Vec<usize>>, maximum: bool) -> Result<Self> {
         let output_size = output_size.into();
         if !(1..=3).contains(&output_size.len()) || output_size.contains(&0) {
@@ -911,7 +943,17 @@ macro_rules! adaptive_wrapper {
     ($name:ident,$max:expr,$d:expr) => {
         #[derive(Debug)]
         pub struct $name(AdaptivePoolNd);
+        impl std::ops::Deref for $name {
+            type Target = AdaptivePoolNd;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
         impl $name {
+            pub fn output_size(&self) -> &[usize] {
+                &self.0.output_size
+            }
+
             pub fn new(output_size: [usize; $d]) -> Result<Self> {
                 Ok(Self(AdaptivePoolNd::new(output_size.to_vec(), $max)?))
             }

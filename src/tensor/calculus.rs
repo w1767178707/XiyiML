@@ -209,11 +209,43 @@ impl Tensor {
             shape[a] = shape[a].saturating_sub(n);
             return out.take_map(Vec::new(), shape);
         }
-        for _ in 0..n {
-            let length = out.shape()[a];
-            if length == 0 {
-                break;
+        if out.dtype() == DType::F32
+            && (!is_grad_enabled() || !out.requires_grad())
+            && !crate::amp::is_autocast_enabled()
+        {
+            let mut remaining = n;
+            let stride = out.shape_ref()[a + 1..].iter().product::<usize>();
+            while remaining != 0 {
+                let step = remaining.min(2);
+                let mut shape = out.shape();
+                let length = shape[a];
+                shape[a] -= step;
+                out = Self::cpu_f32_destination(shape, |dst| {
+                    out.with_f32_data(|src| {
+                        for (row, values) in src
+                            .chunks_exact(length * stride)
+                            .zip(dst.chunks_exact_mut((length - step) * stride))
+                        {
+                            let pairs = values.iter_mut().zip(row).zip(&row[stride..]);
+                            if step == 2 {
+                                // Keep both first differences rounded before subtracting.
+                                for (((y, &l), &m), &r) in pairs.zip(&row[2 * stride..]) {
+                                    *y = (r - m) - (m - l);
+                                }
+                            } else {
+                                for ((y, &l), &r) in pairs {
+                                    *y = r - l;
+                                }
+                            }
+                        }
+                    })
+                })?;
+                remaining -= step;
             }
+            return Ok(out);
+        }
+        for _ in 0..n {
+            let length = out.shape_ref()[a];
             let left = out.narrow(a, 0, length - 1)?;
             let right = out.narrow(a, 1, length - 1)?;
             out = if out.dtype() == DType::Bool {

@@ -42,21 +42,69 @@ impl Span {
 }
 
 #[inline]
-pub(in crate::nn) fn three_tap_row(row: &[f64], [a, b, c]: [f64; 3], pad: usize, dst: &mut [f64]) {
+pub(in crate::nn) fn three_tap_row(row: &[f64], weights: [f64; 3], pad: usize, dst: &mut [f64]) {
+    three_forward::<1>(row, weights, pad, dst);
+}
+
+#[inline]
+fn three_forward<const S: usize>(
+    row: &[impl Into<f64> + Copy],
+    [a, b, c]: [f64; 3],
+    pad: usize,
+    dst: &mut [f64],
+) {
     let w = row.len();
     let ow = dst.len();
     if pad == 1 {
-        dst[0] = (dst[0] + row[0] * b) + row[1] * c;
-        dst[w - 1] = (dst[w - 1] + row[w - 2] * a) + row[w - 1] * b;
+        dst[0] = (dst[0] + row[0].into() * b) + row[1].into() * c;
+        if (w - 1).is_multiple_of(S) {
+            dst[ow - 1] = (dst[ow - 1] + row[w - 2].into() * a) + row[w - 1].into() * b;
+        }
     }
-    for (((v, &l), &m), &r) in dst[pad..ow - pad]
+    // Skip the incomplete first window. array_windows excludes right padding.
+    for (v, &[l, m, r]) in dst[pad..]
         .iter_mut()
-        .zip(row)
-        .zip(&row[1..])
-        .zip(&row[2..])
+        .zip(row[pad * (S - 1)..].array_windows::<3>().step_by(S))
     {
-        *v = ((*v + l * a) + m * b) + r * c;
+        *v = ((*v + l.into() * a) + m.into() * b) + r.into() * c;
     }
+}
+
+pub(super) fn depthwise(
+    x: &[f32],
+    weights: &[f64],
+    bias: Option<&[f64]>,
+    c: Conv2dConfig,
+    [h, w]: [usize; 2],
+    [oh, ow]: [usize; 2],
+    count: usize,
+) -> Vec<f32> {
+    let kh = c.kernel_size[0];
+    let co = c.out_channels / c.groups;
+    let mut output = vec![0.; count];
+    row_groups(&mut output, kh * 3, oh * ow, 1, 1_048_576, |start, part| {
+        let mut row = vec![0.; ow];
+        for (i, dst) in part.chunks_exact_mut(oh * ow).enumerate() {
+            let plane = start + i;
+            let oc = plane % c.out_channels;
+            let src = &x[plane / co * h * w..][..h * w];
+            let taps = &weights[oc * kh * 3..][..kh * 3];
+            let b = bias.map_or(0., |v| v[oc]);
+            for (y, out) in dst.chunks_exact_mut(ow).enumerate() {
+                row.fill(b);
+                for (k, &filter) in taps.as_chunks::<3>().0.iter().enumerate() {
+                    let iy = (y + k).wrapping_sub(c.padding[0]);
+                    if iy < h {
+                        three_forward::<1>(&src[iy * w..][..w], filter, c.padding[1], &mut row);
+                    }
+                }
+                for (v, &sum) in out.iter_mut().zip(&row) {
+                    *v = sum as f32;
+                }
+            }
+        }
+    });
+    output
 }
 
 #[inline]
@@ -66,6 +114,11 @@ pub(in crate::nn) fn three_tap_weight_row(
     pad: usize,
     weights: &mut [f64],
 ) {
+    three_weight::<1>(row, grad, pad, weights)
+}
+
+#[inline]
+fn three_weight<const S: usize>(row: &[f64], grad: &[f64], pad: usize, weights: &mut [f64]) {
     let w = row.len();
     let ow = grad.len();
     let [mut a, mut b, mut c] = weights[..].try_into().unwrap();
@@ -73,21 +126,89 @@ pub(in crate::nn) fn three_tap_weight_row(
         b += grad[0] * row[0];
         c += grad[0] * row[1];
     }
-    for (((&v, &l), &m), &r) in grad[pad..ow - pad]
+    for (&v, &[l, m, r]) in grad[pad..]
         .iter()
-        .zip(row)
-        .zip(&row[1..])
-        .zip(&row[2..])
+        .zip(row[pad * (S - 1)..].array_windows::<3>().step_by(S))
     {
         a += v * l;
         b += v * m;
         c += v * r;
     }
-    if pad == 1 {
-        a += grad[w - 1] * row[w - 2];
-        b += grad[w - 1] * row[w - 1];
+    if pad == 1 && (w - 1).is_multiple_of(S) {
+        a += grad[ow - 1] * row[w - 2];
+        b += grad[ow - 1] * row[w - 1];
     }
     weights.copy_from_slice(&[a, b, c]);
+}
+
+fn stride_two_input(g: &[f64], [a, b, c]: [f64; 3], pad: usize, dx: &mut [f64]) {
+    if pad == 0 {
+        dx[0] += g[0] * a;
+    }
+    dx[1 - pad] += g[0] * b;
+    // Consecutive windows share just one sample. Add its two contributions in output order.
+    for (pair, &[left, right]) in dx[2 - pad..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(g.array_windows::<2>())
+    {
+        pair[0] = (pair[0] + left * c) + right * a;
+        pair[1] += right * b;
+    }
+    if let Some(last) = dx.get_mut(2 * g.len() - pad) {
+        *last += g[g.len() - 1] * c;
+    }
+}
+
+fn patch_forward<const K: usize>(x: &[f64], w: &[f64], dst: &mut [f64]) {
+    let weights: &[f64; K] = w.try_into().unwrap();
+    for (patch, sum) in x.as_chunks::<K>().0.iter().zip(dst) {
+        let mut value = *sum;
+        for j in 0..K {
+            value += patch[j] * weights[j];
+        }
+        *sum = value;
+    }
+}
+
+fn patch_weight<const K: usize>(x: &[f64], g: &[f64], dw: &mut [f64]) {
+    let mut sums: [f64; K] = dw[..].try_into().unwrap();
+    for (patch, &v) in x.as_chunks::<K>().0.iter().zip(g) {
+        for j in 0..K {
+            sums[j] += v * patch[j];
+        }
+    }
+    dw.copy_from_slice(&sums);
+}
+
+fn patch_input<const K: usize>(g: &[f64], w: &[f64], dx: &mut [f64]) {
+    let weights: &[f64; K] = w.try_into().unwrap();
+    for (patch, &v) in dx.as_chunks_mut::<K>().0.iter_mut().zip(g) {
+        for j in 0..K {
+            patch[j] += v * weights[j];
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowKernel {
+    Three,
+    StrideTwo,
+    Patch2,
+    Patch4,
+}
+
+// Select the horizontal width and stride once per worker, outside the hot loops.
+macro_rules! dispatch {
+    ($kernel:expr, $this:ident.$method:ident($($arg:expr),+)) => {
+        match $kernel {
+            RowKernel::Three => $this.$method::<3, 1>($($arg),+),
+            RowKernel::StrideTwo => $this.$method::<3, 2>($($arg),+),
+            RowKernel::Patch2 => $this.$method::<2, 2>($($arg),+),
+            RowKernel::Patch4 => $this.$method::<4, 4>($($arg),+),
+        }
+    }
 }
 
 pub(super) struct ConvRows {
@@ -140,12 +261,17 @@ impl ConvRows {
         let ci = c.in_channels / c.groups;
         let co = c.out_channels / c.groups;
         let [kh, kw] = c.kernel_size;
+        let whole_plane = c.kernel_size == [1, 1] && c.padding == [0, 0] && c.stride == [1, 1];
         for (n, oc) in planes {
             let input_group = (n * c.in_channels + (oc / co) * ci) * height * width;
             let output_plane = (n * c.out_channels + oc) * oh * ow;
             for ic in channels.clone() {
                 let input_plane = input_group + ic * height * width;
                 let kernel_start = (oc * ci + ic) * kh * kw;
+                if whole_plane {
+                    row(input_plane, output_plane, kernel_start, height * width);
+                    continue;
+                }
                 for y in 0..kh {
                     let ky = if REVERSE { kh - 1 - y } else { y };
                     let ys = self.vertical[ky];
@@ -166,18 +292,19 @@ impl ConvRows {
         }
     }
 
-    fn unit_width_three(&self) -> bool {
-        self.c.kernel_size[1] == 3
-            && self.c.stride[1] == 1
-            && self.c.dilation[1] == 1
-            && self.c.padding[1] <= 1
-            && self.input[2] >= 3
+    fn row_kernel(&self) -> Option<RowKernel> {
+        let c = self.c;
+        match (c.kernel_size[1], c.stride[1], c.dilation[1], c.padding[1]) {
+            (3, 1, 1, 0..=1) if self.input[2] >= 3 => Some(RowKernel::Three),
+            (3, 2, 1, 0..=1) if self.input[2] >= 3 => Some(RowKernel::StrideTwo),
+            (2, 2, 1, 0) => Some(RowKernel::Patch2),
+            (4, 4, 1, 0) => Some(RowKernel::Patch4),
+            _ => None,
+        }
     }
 
-    // A horizontal three-tap filter with unit stride and dilation has a single
-    // contiguous interior. Only its first and last columns may need padding.
     // Visit batch and output rows in order for each weight's reduction.
-    fn visit_three_rows(
+    fn visit_rows<const K: usize>(
         &self,
         planes: impl Iterator<Item = (usize, usize)>,
         mut f: impl FnMut(usize, usize, usize),
@@ -193,7 +320,7 @@ impl ConvRows {
             let out = (n * c.out_channels + oc) * oh * ow;
             for ic in 0..ci {
                 for (ky, span) in self.vertical.iter().enumerate() {
-                    let k = ((oc * ci + ic) * kh + ky) * 3;
+                    let k = ((oc * ci + ic) * kh + ky) * K;
                     let src = inp + (ic * h + span.input) * w;
                     let dst = out + span.output * ow;
                     for r in 0..span.len {
@@ -204,7 +331,7 @@ impl ConvRows {
         }
     }
 
-    fn three_forward(
+    fn rows_forward<const K: usize, const S: usize>(
         &self,
         x: &[f64],
         weights: &[f64],
@@ -215,15 +342,20 @@ impl ConvRows {
         let w = self.input[2];
         let ow = self.output[1];
         let pad = self.c.padding[1];
-        self.visit_three_rows(planes, |i, o, k| {
+        self.visit_rows::<K>(planes, |i, o, k| {
             let row = &x[i..i + w];
             let o = o - first;
             let dst = &mut out[o..o + ow];
-            three_tap_row(row, weights[k..k + 3].try_into().unwrap(), pad, dst);
+            let weights = &weights[k..k + K];
+            if K == 3 {
+                three_forward::<S>(row, weights.try_into().unwrap(), pad, dst);
+            } else {
+                patch_forward::<K>(row, weights, dst);
+            }
         });
     }
 
-    fn three_weight(
+    fn rows_weight<const K: usize, const S: usize>(
         &self,
         x: &[f64],
         g: &[f64],
@@ -234,15 +366,24 @@ impl ConvRows {
         let w = self.input[2];
         let ow = self.output[1];
         let pad = self.c.padding[1];
-        self.visit_three_rows(planes, |i, o, k| {
+        self.visit_rows::<K>(planes, |i, o, k| {
             let k = k - first;
             let row = &x[i..i + w];
             let grad = &g[o..o + ow];
-            three_tap_weight_row(row, grad, pad, &mut dw[k..k + 3]);
+            let dw = &mut dw[k..k + K];
+            if K == 3 {
+                three_weight::<S>(row, grad, pad, dw);
+            } else {
+                patch_weight::<K>(row, grad, dw);
+            }
         });
     }
 
-    fn three_input_plane(&self, channel: usize, w: &[f64], g: &[f64], dx: &mut [f64]) {
+    fn visit_input_rows<const K: usize>(
+        &self,
+        channel: usize,
+        mut row: impl FnMut(usize, usize, usize),
+    ) {
         let c = self.c;
         let ci = c.in_channels / c.groups;
         let co = c.out_channels / c.groups;
@@ -252,26 +393,44 @@ impl ConvRows {
         let first = channel % c.in_channels / ci * co;
         for oc in first..first + co {
             for (ky, span) in self.vertical.iter().enumerate().rev() {
-                let k = ((oc * ci + channel % ci) * c.kernel_size[0] + ky) * 3;
-                let [a, b, d] = w[k..k + 3].try_into().unwrap();
+                let k = ((oc * ci + channel % ci) * c.kernel_size[0] + ky) * K;
                 for r in 0..span.len {
                     let src = ((batch * c.out_channels + oc) * oh + span.output + r) * ow;
                     let dst = (span.input + r * c.stride[0]) * width;
-                    let grad = &g[src..src + ow];
-                    let row = &mut dx[dst..dst + width];
-                    row[0] = (row[0] + grad[0] * b) + grad[1] * a;
-                    row[width - 1] = (row[width - 1] + grad[width - 2] * d) + grad[width - 1] * b;
-                    for (((v, &left), &center), &right) in row[1..width - 1]
-                        .iter_mut()
-                        .zip(grad)
-                        .zip(&grad[1..])
-                        .zip(&grad[2..])
-                    {
-                        *v = ((*v + left * d) + center * b) + right * a;
-                    }
+                    row(src, dst, k);
                 }
             }
         }
+    }
+
+    fn rows_input<const K: usize, const S: usize>(
+        &self,
+        channel: usize,
+        w: &[f64],
+        g: &[f64],
+        dx: &mut [f64],
+    ) {
+        let width = self.input[2];
+        let ow = self.output[1];
+        let pad = self.c.padding[1];
+        self.visit_input_rows::<K>(channel, |src, dst, k| {
+            let weights = &w[k..k + K];
+            let grad = &g[src..src + ow];
+            let row = &mut dx[dst..dst + width];
+            if K != 3 {
+                patch_input::<K>(grad, weights, row);
+            } else if S == 2 {
+                stride_two_input(grad, weights.try_into().unwrap(), pad, row);
+            } else {
+                let [a, b, d] = weights.try_into().unwrap();
+                let trim = 1 - pad;
+                if trim == 1 {
+                    row[0] += grad[0] * a;
+                    row[width - 1] += grad[ow - 1] * d;
+                }
+                three_tap_row(grad, [d, b, a], 1, &mut row[trim..width - trim]);
+            }
+        });
     }
 
     pub(super) fn forward(&self, x: &[f64], weights: &[f64], out: &mut [f64]) {
@@ -286,8 +445,8 @@ impl ConvRows {
             let planes = (start..start + out.len() / plane)
                 .map(|i| (i / c.out_channels, i % c.out_channels));
             let offset = start * plane;
-            if self.unit_width_three() && c.kernel_size[0] >= 2 {
-                self.three_forward(x, weights, out, offset, planes);
+            if let Some(kernel) = self.row_kernel() {
+                dispatch!(kernel, self.rows_forward(x, weights, out, offset, planes));
                 return;
             }
             let stride = c.stride[1];
@@ -337,8 +496,10 @@ impl ConvRows {
             row_groups(dx, work, plane, 1, MACS_PER_WORKER, |start, part| {
                 for (index, dst) in part.chunks_exact_mut(plane).enumerate() {
                     let channel = start + index;
-                    if self.unit_width_three() && c.padding[1] == 1 {
-                        self.three_input_plane(channel, w, g, dst);
+                    if let Some(kernel) = self.row_kernel()
+                        && ow >= 2
+                    {
+                        dispatch!(kernel, self.rows_input(channel, w, g, dst));
                         continue;
                     }
                     let n = channel / c.in_channels;
@@ -374,8 +535,8 @@ impl ConvRows {
                     let end = start + dw.len() / fan_in;
                     let planes = (0..batch).flat_map(|n| (start..end).map(move |oc| (n, oc)));
                     let offset = start * fan_in;
-                    if self.unit_width_three() {
-                        self.three_weight(x, g, dw, offset, planes);
+                    if let Some(kernel) = self.row_kernel() {
+                        dispatch!(kernel, self.rows_weight(x, g, dw, offset, planes));
                         return;
                     }
                     self.visit::<true>(planes, 0..ci, |i, o, k, len| {

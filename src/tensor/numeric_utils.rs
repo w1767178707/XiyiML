@@ -158,6 +158,34 @@ fn triangular(input: &Tensor, offset: isize, upper: bool) -> Result<Tensor> {
     }
     let rows = shape[shape.len() - 2];
     let cols = shape[shape.len() - 1];
+    if input.numel() > 0
+        && matches!(input.dtype(), DType::F32 | DType::F64)
+        && (!is_grad_enabled() || !input.requires_grad())
+        && !crate::amp::is_autocast_enabled()
+    {
+        let mask = |i: usize| {
+            let pivot =
+                (i as i128 + offset as i128 + i128::from(!upper)).clamp(0, cols as i128) as usize;
+            if upper { 0..pivot } else { pivot..cols }
+        };
+        fn clear<T: Default + Copy>(
+            v: &mut [T],
+            rows: usize,
+            cols: usize,
+            mask: &impl Fn(usize) -> std::ops::Range<usize>,
+        ) -> Result<()> {
+            for matrix in v.chunks_exact_mut(rows * cols) {
+                for (i, row) in matrix.chunks_exact_mut(cols).enumerate() {
+                    row[mask(i)].fill(T::default());
+                }
+            }
+            Ok(())
+        }
+        return input.cpu_map_detached(
+            |v| clear(v, rows, cols, &mask),
+            |v| clear(v, rows, cols, &mask),
+        );
+    }
     let mask = (0..input.numel())
         .map(|i| {
             let diagonal = (i % cols) as i128 - ((i / cols) % rows) as i128;

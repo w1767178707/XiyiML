@@ -161,6 +161,28 @@ fn signed_counts_surrogates_and_invalid_coefficients() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn detached_f32_counts_match_tracked_rounding_and_reject_nonfinite_lanes() -> Result<()> {
+    let mut values = (0..35).map(|i| i as f32 * 0.5 - 1.).collect::<Vec<_>>();
+    values[16] = -0.;
+    values[17] = 16_777_215.;
+    let input = Tensor::from_f32_values(values.clone(), vec![5, 7])?;
+    input.set_requires_grad(true)?;
+    for maximum in [4, 1 << 24] {
+        let counts = multi_level_spike_count(&input.detach(), maximum, None)?;
+        let tracked = multi_level_spike_count(&input, maximum, None)?;
+        assert_eq!(counts.dtype(), DType::F32);
+        assert_eq!(counts.data_f32_bits()?, tracked.data_f32_bits()?);
+    }
+    for (index, value) in [(0, f32::NAN), (31, f32::INFINITY), (34, f32::NEG_INFINITY)] {
+        let mut corrupt = values.clone();
+        corrupt[index] = value;
+        let x = Tensor::from_f32_values(corrupt, vec![5, 7])?;
+        assert!(multi_level_spike_count(&x, 4, None).is_err());
+    }
+    Ok(())
+}
+
 fn parameters(name: &str, net: &dyn Module) -> Result<Tensor> {
     let r = row(name);
     let x = Tensor::parameter(r[0].clone(), [1, 6, 2])?;
@@ -352,6 +374,44 @@ fn fused_rnn_first_and_higher_derivatives_agree_with_tape() -> Result<()> {
         let curvature = tape.last().unwrap().sum()?.gradients(&[x], None, false)?;
         assert!(curvature[0].data().iter().all(|v| v.is_finite()));
         assert!(curvature[0].data().iter().any(|v| v.abs() > 1e-12));
+    }
+    Ok(())
+}
+
+#[test]
+fn detached_slot_coding_matches_tracked_counts() -> Result<()> {
+    use xiyiml::snn::functional::SpikeCoding;
+    let levels = SpikeCoding::MultiLevel {
+        maximum: 4,
+        window: Some((-0.25, 3.75)),
+    };
+    let binary = SpikeCoding::ToBinary { slots: 3 };
+    let x = Tensor::from_f32_values(
+        vec![-1., -0., 0.5, 1.5, 2.5, 3.5, 4., 5., -0.5, 0.25],
+        vec![2, 5],
+    )?
+    .transpose(0, 1)?;
+    assert_eq!(
+        levels.forward(&x)?.data(),
+        [0., 4., 0., 4., 0., 4., 2., 0., 2., 0.]
+    );
+    for transform in [
+        levels,
+        binary,
+        SpikeCoding::BinSum { slots: 3 },
+        SpikeCoding::BinSum { slots: usize::MAX },
+    ] {
+        let fast = transform.forward(&x)?;
+        x.set_requires_grad(true)?;
+        let tracked = transform.forward(&x)?;
+        assert_eq!(fast.shape(), tracked.shape());
+        assert_eq!(fast.data(), tracked.data());
+        x.set_requires_grad(false)?;
+    }
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bad = Tensor::from_f32_values(vec![value], vec![1])?;
+        assert!(levels.forward(&bad).is_err());
+        assert!(binary.forward(&bad).is_err());
     }
     Ok(())
 }

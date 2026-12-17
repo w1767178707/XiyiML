@@ -108,27 +108,33 @@ pub struct PackedSpikes {
 }
 impl PackedSpikes {
     pub fn pack(x: &Tensor) -> Result<Self> {
-        fn encode<T: Copy>(values: &[T], convert: impl Fn(T) -> f64) -> Result<Vec<u8>> {
+        fn encode<T: Copy + PartialEq + From<u8>>(values: &[T]) -> Result<Vec<u8>> {
             let mut bytes = Vec::with_capacity(values.len().div_ceil(8));
             let mut bad = false;
-            for chunk in values.chunks(8) {
+            let mut push = |chunk: &[T; 8]| {
                 let mut byte = 0;
                 for (i, &value) in chunk.iter().enumerate() {
-                    let v = convert(value);
-                    bad |= (v != 0.) & (v != 1.);
-                    byte |= u8::from(v == 1.) << i;
+                    let spike = value == T::from(1);
+                    bad |= (value != T::from(0)) & !spike;
+                    byte |= u8::from(spike) << i;
                 }
                 bytes.push(byte);
+            };
+            let (chunks, tail) = values.as_chunks::<8>();
+            chunks.iter().for_each(&mut push);
+            if !tail.is_empty() {
+                let mut last = [T::from(0); 8];
+                last[..tail.len()].copy_from_slice(tail);
+                push(&last);
             }
             if bad {
                 return Err(invalid("spike packing requires binary data"));
             }
             Ok(bytes)
         }
-        let bytes = if x.dtype() == DType::F32 {
-            encode(&x.data_f32_bits()?, |v| f64::from(f32::from_bits(v)))?
-        } else {
-            encode(&x.data(), |v| v)?
+        let bytes = match x.dtype() {
+            DType::F32 | DType::F64 => x.cpu_read(encode, encode)??,
+            _ => encode(&x.data())?,
         };
         Self::from_bytes(bytes, x.shape(), x.dtype())
     }
@@ -262,42 +268,81 @@ fn binary(x: &Tensor) -> Result<Vec<f64>> {
     Ok(data)
 }
 
-fn project_rows(
-    out: &mut [f64],
-    weights: &[f64],
+fn stream_events<T: Copy + Into<f64>>(
+    weights: &[T],
+    bits: &PackedSpikes,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> Option<Vec<f64>> {
+    if weights.iter().any(|&v| !v.into().is_finite()) {
+        return None;
+    }
+    let mut out = vec![0.; rows * n];
+    for event in bits.events() {
+        let start = event / k * n;
+        let column = event % k;
+        for (dst, filter) in out[start..start + n]
+            .iter_mut()
+            .zip(weights.chunks_exact(k))
+        {
+            *dst += filter[column].into();
+        }
+    }
+    Some(out)
+}
+
+fn project_rows<T: Copy + Into<f64>>(
+    weights: &[T],
     k: usize,
     n: usize,
     events: &[usize],
     offsets: &[usize],
-) {
-    // Reuse a transposed weight matrix only when many rows visit the same columns.
-    // Each lane still accumulates in ascending input order.
-    if n >= 8 && events.len() / k >= 4 && weights.len() <= 8_388_608 {
-        let mut columns = vec![0.; weights.len()];
-        for (i, filter) in weights.chunks_exact(k).enumerate() {
-            for (column, &v) in columns.chunks_exact_mut(n).zip(filter) {
-                column[i] = v;
-            }
-        }
-        for (output, bounds) in out.chunks_exact_mut(n).zip(offsets.windows(2)) {
-            for &i in &events[bounds[0]..bounds[1]] {
-                let column = &columns[i * n..(i + 1) * n];
-                for (y, &w) in output.iter_mut().zip(column) {
-                    *y += w;
+) -> Option<Vec<f64>> {
+    if weights
+        .iter()
+        .fold(false, |bad, &v| bad | !v.into().is_finite())
+    {
+        return None;
+    }
+    let mut out = vec![0.; (offsets.len() - 1) * n];
+    // Transpose a small panel only when columns are reused. Each output still
+    // accumulates spikes in input order with the original F64 precision.
+    const LANES: usize = 8;
+    let mut tail = 0;
+    if n >= LANES && events.len() / k >= 4 && k <= 262_144 {
+        let mut columns = vec![[0.; LANES]; k];
+        for block in weights.chunks_exact(k * LANES) {
+            for (i, filter) in block.chunks_exact(k).enumerate() {
+                for (column, &w) in columns.iter_mut().zip(filter) {
+                    column[i] = w.into();
                 }
             }
+            for (output, bounds) in out.chunks_exact_mut(n).zip(offsets.windows(2)) {
+                let mut sum = [0.; LANES];
+                for &i in &events[bounds[0]..bounds[1]] {
+                    for (y, &w) in sum.iter_mut().zip(&columns[i]) {
+                        *y += w;
+                    }
+                }
+                output[tail..tail + LANES].copy_from_slice(&sum);
+            }
+            tail += LANES;
         }
-    } else {
+    }
+    if tail < n {
+        let filters = &weights[tail * k..];
         for (output, bounds) in out.chunks_exact_mut(n).zip(offsets.windows(2)) {
             let active = &events[bounds[0]..bounds[1]];
             if active.is_empty() {
                 continue;
             }
-            for (dst, row) in output.iter_mut().zip(weights.chunks_exact(k)) {
-                *dst = active.iter().fold(0., |acc, &i| acc + row[i]);
+            for (dst, row) in output[tail..].iter_mut().zip(filters.chunks_exact(k)) {
+                *dst = active.iter().fold(0., |acc, &i| acc + row[i].into());
             }
         }
     }
+    Some(out)
 }
 
 /// Sparse projection with a dense input derivative, including at silent units.
@@ -319,29 +364,25 @@ fn linear(source: Source<'_>, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> 
     {
         return fallback();
     }
-    let weight = w.data();
-    if weight.iter().any(|v| !v.is_finite()) {
-        return fallback();
-    }
     let rows = shape.iter().product::<usize>() / n;
-    let mut out = vec![0.; rows * n];
     let (want_x, want_w, want_b) = (
         input.is_some_and(Tensor::requires_grad),
         w.requires_grad(),
         b.is_some_and(Tensor::requires_grad),
     );
     let training = is_grad_enabled() && (want_x || want_w || want_b);
+    // Narrow projections never reuse a packed panel. Stream bits without an event list.
     if let Some(bits) = packed
         && !training
-        && (n < 8 || bits.count() / k < 4)
+        && n < 8
     {
-        for event in bits.events() {
-            let row = event / k * n;
-            let col = event % k;
-            for (dst, filter) in out[row..row + n].iter_mut().zip(weight.chunks_exact(k)) {
-                *dst += filter[col];
-            }
-        }
+        let Some(mut out) = w.cpu_read(
+            |weight| stream_events(weight, bits, rows, k, n),
+            |weight| stream_events(weight, bits, rows, k, n),
+        )?
+        else {
+            return fallback();
+        };
         add_bias(&mut out, b.map(Tensor::data).as_deref(), w.dtype());
         return Tensor::new_with_dtype(out, shape, w.dtype());
     }
@@ -365,11 +406,18 @@ fn linear(source: Source<'_>, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> 
         }
     }
     drop(data);
-    project_rows(&mut out, &weight, k, n, &events, &offsets);
+    let Some(mut out) = w.cpu_read(
+        |weight| project_rows(weight, k, n, &events, &offsets),
+        |weight| project_rows(weight, k, n, &events, &offsets),
+    )?
+    else {
+        return fallback();
+    };
     add_bias(&mut out, b.map(Tensor::data).as_deref(), w.dtype());
     if !training {
         return Tensor::new_with_dtype(out, shape, w.dtype());
     }
+    let weight = if want_x { w.data() } else { Vec::new() };
     let bias = b.is_some();
     let has_input = input.is_some();
     let (input, packed, weights) = (input.cloned(), packed.cloned(), w.clone());

@@ -225,6 +225,18 @@ pub struct LayerNorm {
     affine: bool,
 }
 impl LayerNorm {
+    pub fn normalized_shape(&self) -> &[usize] {
+        &self.normalized_shape
+    }
+
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+
+    pub fn has_affine(&self) -> bool {
+        self.affine
+    }
+
     pub fn new(features: usize, eps: f64) -> Result<Self> {
         Self::with_shape(&[features], eps)
     }
@@ -275,35 +287,51 @@ impl LayerNorm {
         }
     }
 }
-impl Module for LayerNorm {
-    fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        self.compute(input, &self.weight, &self.bias)
-    }
-    fn forward_with_state(&self, input: &Tensor, state: &FunctionalState<'_>) -> Result<Tensor> {
-        if self.affine {
-            self.compute(input, state.get("weight")?, state.get("bias")?)
-        } else {
-            self.forward(input)
+
+macro_rules! affine_parameters {
+    () => {
+        fn parameters(&self) -> Vec<Tensor> {
+            if self.affine {
+                vec![self.weight.clone(), self.bias.clone()]
+            } else {
+                Vec::new()
+            }
         }
-    }
-    fn parameters(&self) -> Vec<Tensor> {
-        if self.affine {
-            vec![self.weight.clone(), self.bias.clone()]
-        } else {
-            Vec::new()
+        fn named_parameters(&self) -> Vec<(String, Tensor)> {
+            if self.affine {
+                vec![
+                    ("weight".into(), self.weight.clone()),
+                    ("bias".into(), self.bias.clone()),
+                ]
+            } else {
+                Vec::new()
+            }
         }
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        if self.affine {
-            vec![
-                ("weight".into(), self.weight.clone()),
-                ("bias".into(), self.bias.clone()),
-            ]
-        } else {
-            Vec::new()
-        }
-    }
+    };
 }
+
+macro_rules! impl_affine_norm {
+    ($name:ident) => {
+        impl Module for $name {
+            fn forward(&self, input: &Tensor) -> Result<Tensor> {
+                self.compute(input, &self.weight, &self.bias)
+            }
+            fn forward_with_state(
+                &self,
+                input: &Tensor,
+                state: &FunctionalState<'_>,
+            ) -> Result<Tensor> {
+                if self.affine {
+                    self.compute(input, state.get("weight")?, state.get("bias")?)
+                } else {
+                    self.forward(input)
+                }
+            }
+            affine_parameters!();
+        }
+    };
+}
+impl_affine_norm!(LayerNorm);
 
 /// Root mean square normalization over arbitrary trailing dimensions.
 #[derive(Debug)]
@@ -313,6 +341,14 @@ pub struct RmsNorm {
     eps: f64,
 }
 impl RmsNorm {
+    pub fn normalized_shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+
     pub fn new(features: usize, eps: f64) -> Result<Self> {
         Self::with_shape(&[features], eps)
     }
@@ -488,30 +524,18 @@ impl BatchNorm1d {
     pub fn num_features(&self) -> usize {
         self.features
     }
-    fn channel_state(&self) -> ChannelState<'_> {
-        ChannelState {
-            weight: &self.weight,
-            bias: &self.bias,
-            running_mean: &self.running_mean,
-            running_var: &self.running_var,
-            num_batches_tracked: &self.num_batches_tracked,
-            registered: true,
-        }
+    pub fn dimensions(&self) -> usize {
+        self.dimensions
     }
-    fn compute(&self, input: &Tensor, state: ChannelState<'_>) -> Result<Tensor> {
-        let mut amp_parameters = Vec::new();
-        if self.affine {
-            amp_parameters.extend([state.weight, state.bias]);
-        }
-        if self.track_running {
-            amp_parameters.extend([state.running_mean, state.running_var]);
-        }
-        if crate::amp::norm_input(input, &amp_parameters) {
-            return crate::amp::disabled(|| {
-                self.compute(&input.to_dtype(DType::F32)?, state)?
-                    .to_dtype(input.dtype())
-            });
-        }
+    pub fn tracks_running_stats(&self) -> bool {
+        self.track_running
+    }
+    fn compute_with_parameters(
+        &self,
+        input: &Tensor,
+        state: ChannelState<'_>,
+        parameters: &[&Tensor],
+    ) -> Result<Tensor> {
         let s = input.shape();
         if s.len() < 2
             || s[1] != self.features
@@ -524,7 +548,7 @@ impl BatchNorm1d {
         let broadcast = channel_shape(s.len(), self.features);
         let axes: Vec<_> = (0..s.len()).filter(|&axis| axis != 1).collect();
         let samples = input.numel() / self.features;
-        validate_channel_state(input, self.features, &amp_parameters, state.registered)?;
+        validate_channel_state(input, self.features, parameters, state.registered)?;
         let count = if self.track_running {
             Some(batch_counter(state.num_batches_tracked)?)
         } else {
@@ -602,69 +626,97 @@ impl BatchNorm1d {
         Ok(output)
     }
 }
-impl Module for BatchNorm1d {
-    fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        self.compute(input, self.channel_state())
-    }
-    fn forward_with_state(&self, input: &Tensor, state: &FunctionalState<'_>) -> Result<Tensor> {
-        self.compute(
-            input,
-            self.channel_state()
-                .resolve(state, self.affine, self.track_running, self.training)?,
-        )
-    }
-    fn parameters(&self) -> Vec<Tensor> {
-        if self.affine {
-            vec![self.weight.clone(), self.bias.clone()]
-        } else {
-            Vec::new()
-        }
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        if self.affine {
-            vec![
-                ("weight".into(), self.weight.clone()),
-                ("bias".into(), self.bias.clone()),
-            ]
-        } else {
-            Vec::new()
-        }
-    }
-    fn named_buffers(&self) -> Vec<(String, Tensor)> {
-        if self.track_running {
-            vec![
-                ("running_mean".into(), self.running_mean.clone()),
-                ("running_var".into(), self.running_var.clone()),
-                (
-                    "num_batches_tracked".into(),
-                    self.num_batches_tracked.clone(),
-                ),
-            ]
-        } else {
-            Vec::new()
-        }
-    }
-    fn train(&mut self) {
-        self.training = true;
-    }
-    fn eval(&mut self) {
-        self.training = false;
-    }
-    fn is_training(&self) -> bool {
-        self.training
-    }
-}
-macro_rules! batch_wrapper {
-    ($name:ident,$dim:expr) => {
-        #[derive(Debug)]
-        pub struct $name(BatchNorm1d);
+
+macro_rules! impl_channel_norm {
+    ($name:ident) => {
         impl $name {
-            pub fn new(features: usize, eps: f64, momentum: f64) -> Result<Self> {
-                Self::with_momentum(features, eps, Some(momentum))
+            fn channel_state(&self) -> ChannelState<'_> {
+                ChannelState {
+                    weight: &self.weight,
+                    bias: &self.bias,
+                    running_mean: &self.running_mean,
+                    running_var: &self.running_var,
+                    num_batches_tracked: &self.num_batches_tracked,
+                    registered: true,
+                }
             }
-            pub fn with_momentum(features: usize, eps: f64, momentum: Option<f64>) -> Result<Self> {
-                Ok(Self(BatchNorm1d::new_dims(features, eps, momentum, $dim)?))
+            fn compute(&self, input: &Tensor, state: ChannelState<'_>) -> Result<Tensor> {
+                let parameters = [
+                    state.weight,
+                    state.bias,
+                    state.running_mean,
+                    state.running_var,
+                ];
+                let amp_parameters = match (self.affine, self.track_running) {
+                    (true, true) => &parameters[..],
+                    (true, false) => &parameters[..2],
+                    (false, true) => &parameters[2..],
+                    (false, false) => &[],
+                };
+                if crate::amp::norm_input(input, amp_parameters) {
+                    return crate::amp::disabled(|| {
+                        self.compute_with_parameters(
+                            &input.to_dtype(DType::F32)?,
+                            state,
+                            amp_parameters,
+                        )?
+                        .to_dtype(input.dtype())
+                    });
+                }
+                self.compute_with_parameters(input, state, amp_parameters)
             }
+        }
+        impl Module for $name {
+            fn forward(&self, input: &Tensor) -> Result<Tensor> {
+                self.compute(input, self.channel_state())
+            }
+            fn forward_with_state(
+                &self,
+                input: &Tensor,
+                state: &FunctionalState<'_>,
+            ) -> Result<Tensor> {
+                self.compute(
+                    input,
+                    self.channel_state().resolve(
+                        state,
+                        self.affine,
+                        self.track_running,
+                        self.training,
+                    )?,
+                )
+            }
+            affine_parameters!();
+            fn named_buffers(&self) -> Vec<(String, Tensor)> {
+                if self.track_running {
+                    vec![
+                        ("running_mean".into(), self.running_mean.clone()),
+                        ("running_var".into(), self.running_var.clone()),
+                        (
+                            "num_batches_tracked".into(),
+                            self.num_batches_tracked.clone(),
+                        ),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn train(&mut self) {
+                self.training = true;
+            }
+            fn eval(&mut self) {
+                self.training = false;
+            }
+            fn is_training(&self) -> bool {
+                self.training
+            }
+        }
+    };
+}
+impl_channel_norm!(BatchNorm1d);
+
+macro_rules! channel_wrapper {
+    ($name:ident, $base:ident) => {
+        impl $name {
             pub fn affine(mut self, enabled: bool) -> Self {
                 self.0.affine = enabled;
                 self
@@ -673,14 +725,9 @@ macro_rules! batch_wrapper {
                 self.0.track_running = enabled;
                 self
             }
-            pub fn momentum(mut self, momentum: Option<f64>) -> Result<Self> {
-                validate_momentum(momentum)?;
-                self.0.momentum = momentum;
-                Ok(self)
-            }
         }
         impl std::ops::Deref for $name {
-            type Target = BatchNorm1d;
+            type Target = $base;
             fn deref(&self) -> &Self::Target {
                 &self.0
             }
@@ -717,6 +764,27 @@ macro_rules! batch_wrapper {
         }
     };
 }
+
+macro_rules! batch_wrapper {
+    ($name:ident,$dim:expr) => {
+        #[derive(Debug)]
+        pub struct $name(BatchNorm1d);
+        impl $name {
+            pub fn new(features: usize, eps: f64, momentum: f64) -> Result<Self> {
+                Self::with_momentum(features, eps, Some(momentum))
+            }
+            pub fn with_momentum(features: usize, eps: f64, momentum: Option<f64>) -> Result<Self> {
+                Ok(Self(BatchNorm1d::new_dims(features, eps, momentum, $dim)?))
+            }
+            pub fn momentum(mut self, momentum: Option<f64>) -> Result<Self> {
+                validate_momentum(momentum)?;
+                self.0.momentum = momentum;
+                Ok(self)
+            }
+        }
+        channel_wrapper!($name, BatchNorm1d);
+    };
+}
 batch_wrapper!(BatchNorm2d, 2);
 batch_wrapper!(BatchNorm3d, 3);
 
@@ -730,6 +798,19 @@ pub struct GroupNorm {
     affine: bool,
 }
 impl GroupNorm {
+    pub fn groups(&self) -> usize {
+        self.groups
+    }
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+    pub fn has_affine(&self) -> bool {
+        self.affine
+    }
+
     pub fn new(groups: usize, channels: usize, eps: f64) -> Result<Self> {
         validate(channels, eps)?;
         if groups == 0 || !channels.is_multiple_of(groups) {
@@ -777,35 +858,7 @@ impl GroupNorm {
         }
     }
 }
-impl Module for GroupNorm {
-    fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        self.compute(input, &self.weight, &self.bias)
-    }
-    fn forward_with_state(&self, input: &Tensor, state: &FunctionalState<'_>) -> Result<Tensor> {
-        if self.affine {
-            self.compute(input, state.get("weight")?, state.get("bias")?)
-        } else {
-            self.forward(input)
-        }
-    }
-    fn parameters(&self) -> Vec<Tensor> {
-        if self.affine {
-            vec![self.weight.clone(), self.bias.clone()]
-        } else {
-            Vec::new()
-        }
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        if self.affine {
-            vec![
-                ("weight".into(), self.weight.clone()),
-                ("bias".into(), self.bias.clone()),
-            ]
-        } else {
-            Vec::new()
-        }
-    }
-}
+impl_affine_norm!(GroupNorm);
 
 /// Shared state for the spatial instance-normalization layers.
 #[derive(Debug)]
@@ -826,6 +879,25 @@ pub struct InstanceNorm {
 }
 
 impl InstanceNorm {
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+    pub fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+    pub fn has_affine(&self) -> bool {
+        self.affine
+    }
+    pub fn tracks_running_stats(&self) -> bool {
+        self.track_running
+    }
+    pub fn running_momentum(&self) -> f64 {
+        self.momentum
+    }
+
     fn new_dims(channels: usize, eps: f64, dimensions: usize) -> Result<Self> {
         validate(channels, eps)?;
         Ok(Self {
@@ -846,30 +918,12 @@ impl InstanceNorm {
 }
 
 impl InstanceNorm {
-    fn channel_state(&self) -> ChannelState<'_> {
-        ChannelState {
-            weight: &self.weight,
-            bias: &self.bias,
-            running_mean: &self.running_mean,
-            running_var: &self.running_var,
-            num_batches_tracked: &self.num_batches_tracked,
-            registered: true,
-        }
-    }
-    fn compute(&self, input: &Tensor, state: ChannelState<'_>) -> Result<Tensor> {
-        let mut amp_parameters = Vec::new();
-        if self.affine {
-            amp_parameters.extend([state.weight, state.bias]);
-        }
-        if self.track_running {
-            amp_parameters.extend([state.running_mean, state.running_var]);
-        }
-        if crate::amp::norm_input(input, &amp_parameters) {
-            return crate::amp::disabled(|| {
-                self.compute(&input.to_dtype(DType::F32)?, state)?
-                    .to_dtype(input.dtype())
-            });
-        }
+    fn compute_with_parameters(
+        &self,
+        input: &Tensor,
+        state: ChannelState<'_>,
+        parameters: &[&Tensor],
+    ) -> Result<Tensor> {
         let unbatched = input.ndim() == self.dimensions + 1;
         let input = if unbatched {
             input.unsqueeze(0)?
@@ -882,7 +936,7 @@ impl InstanceNorm {
                 "instance norm input rank/channels mismatch".into(),
             ));
         }
-        validate_channel_state(&input, self.channels, &amp_parameters, state.registered)?;
+        validate_channel_state(&input, self.channels, parameters, state.registered)?;
         if self.track_running {
             batch_counter(state.num_batches_tracked)?;
         }
@@ -965,58 +1019,7 @@ impl InstanceNorm {
         Ok(output)
     }
 }
-impl Module for InstanceNorm {
-    fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        self.compute(input, self.channel_state())
-    }
-    fn forward_with_state(&self, input: &Tensor, state: &FunctionalState<'_>) -> Result<Tensor> {
-        self.compute(
-            input,
-            self.channel_state()
-                .resolve(state, self.affine, self.track_running, self.training)?,
-        )
-    }
-    fn parameters(&self) -> Vec<Tensor> {
-        if self.affine {
-            vec![self.weight.clone(), self.bias.clone()]
-        } else {
-            Vec::new()
-        }
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        if self.affine {
-            vec![
-                ("weight".into(), self.weight.clone()),
-                ("bias".into(), self.bias.clone()),
-            ]
-        } else {
-            Vec::new()
-        }
-    }
-    fn named_buffers(&self) -> Vec<(String, Tensor)> {
-        if self.track_running {
-            vec![
-                ("running_mean".into(), self.running_mean.clone()),
-                ("running_var".into(), self.running_var.clone()),
-                (
-                    "num_batches_tracked".into(),
-                    self.num_batches_tracked.clone(),
-                ),
-            ]
-        } else {
-            Vec::new()
-        }
-    }
-    fn train(&mut self) {
-        self.training = true;
-    }
-    fn eval(&mut self) {
-        self.training = false;
-    }
-    fn is_training(&self) -> bool {
-        self.training
-    }
-}
+impl_channel_norm!(InstanceNorm);
 
 macro_rules! instance_wrapper {
     ($name:ident,$dim:expr) => {
@@ -1027,56 +1030,13 @@ macro_rules! instance_wrapper {
             pub fn new(channels: usize, eps: f64) -> Result<Self> {
                 Ok(Self(InstanceNorm::new_dims(channels, eps, $dim)?))
             }
-            pub fn affine(mut self, enabled: bool) -> Self {
-                self.0.affine = enabled;
-                self
-            }
-            pub fn track_running_stats(mut self, enabled: bool) -> Self {
-                self.0.track_running = enabled;
-                self
-            }
             pub fn momentum(mut self, momentum: f64) -> Result<Self> {
                 validate_momentum(Some(momentum))?;
                 self.0.momentum = momentum;
                 Ok(self)
             }
         }
-        impl std::ops::Deref for $name {
-            type Target = InstanceNorm;
-            fn deref(&self) -> &Self::Target {
-                &self.0
-            }
-        }
-        impl Module for $name {
-            fn forward(&self, x: &Tensor) -> Result<Tensor> {
-                self.0.forward(x)
-            }
-            fn forward_with_state(
-                &self,
-                input: &Tensor,
-                state: &FunctionalState<'_>,
-            ) -> Result<Tensor> {
-                self.0.forward_with_state(input, state)
-            }
-            fn parameters(&self) -> Vec<Tensor> {
-                self.0.parameters()
-            }
-            fn named_parameters(&self) -> Vec<(String, Tensor)> {
-                self.0.named_parameters()
-            }
-            fn named_buffers(&self) -> Vec<(String, Tensor)> {
-                self.0.named_buffers()
-            }
-            fn train(&mut self) {
-                self.0.train();
-            }
-            fn eval(&mut self) {
-                self.0.eval();
-            }
-            fn is_training(&self) -> bool {
-                self.0.is_training()
-            }
-        }
+        channel_wrapper!($name, InstanceNorm);
     };
 }
 instance_wrapper!(InstanceNorm1d, 1);

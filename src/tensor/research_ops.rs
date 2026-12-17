@@ -17,37 +17,21 @@ fn log_add(a: &Tensor, b: &Tensor, base2: bool) -> Result<Tensor> {
     let dtype = a.dtype().promote(b.dtype());
     let a = a.to_dtype(dtype)?;
     let b = b.to_dtype(dtype)?;
-    let shape = broadcast_shape(&a.shape(), &b.shape())?;
-    let am = broadcast_map(&shape, &a.shape());
-    let bm = broadcast_map(&shape, &b.shape());
-    let av = a.data();
-    let bv = b.data();
     let factor = if base2 { std::f64::consts::LN_2 } else { 1. };
-    let data = am
-        .iter()
-        .zip(&bm)
-        .map(|(&i, &j)| {
-            let (x, y) = (av[i], bv[j]);
-            if x.is_nan() || y.is_nan() {
-                f64::NAN
-            } else if x == y {
-                x + std::f64::consts::LN_2 / factor
-            } else {
-                x.max(y) + (-(x - y).abs() * factor).exp().ln_1p() / factor
-            }
-        })
-        .collect();
     let ga = a.clone();
     let gb = b.clone();
-    Tensor::operation_with_dtype(data, shape, dtype, vec![a, b], move |g| {
-        let mut da = vec![0.; av.len()];
-        let mut db = vec![0.; bv.len()];
-        for ((&i, &j), &seed) in am.iter().zip(&bm).zip(g) {
-            da[i] += seed / (1. + ((bv[j] - av[i]) * factor).exp());
-            db[j] += seed / (1. + ((av[i] - bv[j]) * factor).exp());
-        }
-        Ok(vec![da, db])
-    })
+    super::elementary::floating_binary(
+        a,
+        b,
+        |x, y| Tensor::logaddexp_value(x, y, base2),
+        move |x, y, seed| {
+            (
+                seed / (1. + ((y - x) * factor).exp()),
+                seed / (1. + ((x - y) * factor).exp()),
+            )
+        },
+        |v| v,
+    )
     .map(|out| {
         out.with_graph_backward(move |g| {
             Ok(vec![
@@ -61,6 +45,18 @@ fn log_add(a: &Tensor, b: &Tensor, base2: bool) -> Result<Tensor> {
 }
 
 impl Tensor {
+    #[inline]
+    pub(crate) fn logaddexp_value(x: f64, y: f64, base2: bool) -> f64 {
+        let factor = if base2 { std::f64::consts::LN_2 } else { 1. };
+        if x.is_nan() || y.is_nan() {
+            f64::NAN
+        } else if x == y {
+            x + std::f64::consts::LN_2 / factor
+        } else {
+            x.max(y) + (-(x - y).abs() * factor).exp().ln_1p() / factor
+        }
+    }
+
     /// Stable log(exp(self) + exp(other)), with broadcasting and float promotion.
     /// Equal +/-infinities preserve the forward limit and have NaN gradients,
     /// following the CPU reference. Finite smooth paths support graph VJPs.

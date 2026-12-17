@@ -33,13 +33,12 @@ class EnglishPage(HTMLParser):
             attrs["href"] = attrs["href"].rstrip("/") + "/en/"
 
         classes = attrs.get("class", "").split()
-        if "doc-link" in classes or "model-doc" in classes:
-            guide = attrs["href"].split("#", 1)[0].replace("/README.md", "/README.en.md")
-            attrs["href"] = guide + ("#3-create-an-offline-rust-project" if "model-doc" in classes else "")
+        if "doc-link" in classes:
+            attrs["href"] = attrs["href"].replace("/README.md", "/README.en.md")
         if "brand" in classes and "aria-label" in attrs:
             attrs["aria-label"] = "XiyiML"
         if attrs.get("id") == "language":
-            attrs.update(href="../", lang="zh-CN")
+            attrs.update(href="../index.html", lang="zh-CN")
             attrs["aria-label"] = "切换至简体中文"
             text = "中文"
 

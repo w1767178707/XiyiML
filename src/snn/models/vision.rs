@@ -73,13 +73,7 @@ struct Branch {
 }
 impl Branch {
     fn run(&self, x: &Tensor, state: Option<&FunctionalState<'_>>) -> Result<Tensor> {
-        let apply = |name: &str, x: &Tensor| -> Result<Tensor> {
-            let layer = self.layers.get_named(name).ok_or_else(invalid)?;
-            match state {
-                Some(s) => layer.forward_with_state(x, &s.child(name)),
-                None => layer.forward(x),
-            }
-        };
+        let apply = |name: &str, input: &Tensor| apply_named(&self.layers, state, name, input);
         match self.path {
             Path::Snas(config, channels) => config.run(channels, x, apply),
             Path::Sum => apply("main", x)?.add(&apply("shortcut", x)?),
@@ -113,41 +107,7 @@ impl Branch {
         }
     }
 }
-impl Module for Branch {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.run(x, None)
-    }
-    fn forward_with_state(&self, x: &Tensor, s: &FunctionalState<'_>) -> Result<Tensor> {
-        self.run(x, Some(s))
-    }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.layers.parameters()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.layers.named_parameters()
-    }
-    fn named_buffers(&self) -> Vec<(String, Tensor)> {
-        self.layers.named_buffers()
-    }
-    fn named_children(&self) -> Vec<(String, &dyn Module)> {
-        self.layers.named_children()
-    }
-    fn named_mode_states(&self) -> Vec<(String, bool)> {
-        self.layers.named_mode_states()
-    }
-    fn load_mode_states(&mut self, s: &[(String, bool)]) -> Result<()> {
-        self.layers.load_mode_states(s)
-    }
-    fn train(&mut self) {
-        self.layers.train()
-    }
-    fn eval(&mut self) {
-        self.layers.eval()
-    }
-    fn is_training(&self) -> bool {
-        self.layers.is_training()
-    }
-}
+impl_branch_module!(Branch);
 fn sum(main: Sequential, shortcut: Sequential) -> Result<Branch> {
     let layers = Sequential::new()
         .add_named("main", main)?

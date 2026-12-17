@@ -291,6 +291,14 @@ impl<const D: usize> ConfiguredConv<D> {
     pub fn options(&self) -> ConfiguredConvOptions<D> {
         self.options
     }
+
+    /// Effective [before, after] padding per spatial axis, in kernel order.
+    pub fn padding_pairs(&self) -> Result<[[usize; 2]; D]> {
+        if self.weight.shape() != self.expected_weight {
+            return Err(invalid("configured convolution weight shape changed"));
+        }
+        self.options.pairs(&self.expected_weight[2..])
+    }
 }
 impl<const D: usize> Module for ConfiguredConv<D> {
     fn forward_with_state(

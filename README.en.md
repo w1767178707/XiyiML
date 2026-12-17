@@ -1,213 +1,128 @@
-# XiyiML (希夷) v0.1.3-alpha
+# XiyiML (希夷) v0.1.4-alpha
 
-[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Download v0.1.3-alpha](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.3-alpha)
+[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.4-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.4-alpha) · [API](https://docs.rs/xiyiml/0.1.4-alpha/xiyiml/)
 
-XiyiML is a pure Rust AI research framework for CPU tensors, automatic differentiation, model training, and inference. The runtime has no third-party dependencies and forbids `unsafe` code. **SafeTensors** is the default weight format.
+XiyiML is a Rust framework for research with artificial neural networks (ANNs) and spiking neural networks (SNNs). Both use the same tensors, automatic differentiation, training interfaces and SafeTensors weight files. The default CPU library has no third-party crate dependencies and forbids `unsafe` code. The full source tree also includes an optional Vulkan GPU module.
 
-## Start with real data
+| Goal | Where to start |
+| --- | --- |
+| Train your first model | Follow the offline denoising example below using bundled handwritten digits |
+| Inspect weights or create a project | Use the Windows or Linux command-line tool (CLI) |
+| Define a network in Rust | [CPU operators](docs/ann-operators.md) · [Spiking networks](docs/snn.md) · [Datasets](docs/datasets.md) |
+| Run a custom model on a GPU | [Devices and graphs](docs/gpu.md) · [Supported operations](docs/gpu-coverage.md) |
 
-[Download the offline examples project](https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-examples.zip) · [All tasks and reproduction guide](docs/real-world.md) · [Sequences and text](docs/real-sequences.md) · [Spoken digits and time series](docs/real-spikes.md)
+## 1. Train your first model
 
-**Train a model without downloading data.** Install Rust, extract the examples ZIP and open the directory containing `Cargo.toml`. The first command trains a denoising autoencoder on the bundled SEMEION digits, saves the weights and verifies the reload. The second command starts a fresh process and evaluates the saved model. Both commands also work in the source ZIP or unpacked crate.
+Download the [example project](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-examples.zip) for this tutorial, or the [full source](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-source.zip) for all examples, the CLI and the optional GPU module. Verify the archive with `SHA256SUMS` from the same release, then open a terminal in the extracted folder containing `Cargo.toml`.
+
+Install [rustup](https://rustup.rs/) and a system linker. On Windows, install the [MSVC build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the Windows SDK. On Ubuntu, install `gcc` and `libc6-dev`. The initial toolchain installation needs an internet connection.
+
+```sh
+rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+```
+
+This autoencoder reconstructs handwritten digits from noisy SEMEION images. The data ships with the project. Both commands work offline without Python.
 
 ```sh
 cargo run --release --locked --offline --example real_vision -- denoise train data runs/denoise.safetensors
 cargo run --release --locked --offline --example real_vision -- denoise eval data runs/denoise.safetensors
 ```
 
-On 319 held-out digits, the reference run reduced mean squared error from about 0.199 to 0.117. The message `reload_exact=true` means that all predictions matched after reloading.
+The training command prints `reload_exact=true` when every prediction matches after reloading the saved weights. The second command opens `runs/denoise.safetensors` in a new process and evaluates the model. [Read the model and data preparation code](examples/real_vision.rs).
 
-| Task | Example | Single-thread CPU result |
-|---|---|---|
-| Image classification | [CNN and PLIF](examples/real_vision.rs) | Full Fashion-MNIST with 8,757 and 8,407 correct out of 10,000 |
-| Regression and classification | [Tabular models](examples/real_tabular.rs) | Airfoil MAE 1.694 dB, wheat classification 39/42 |
-| Time series and language | [Mamba-3, GRU, Transformer and LSTM](examples/real_sequences.rs) | Passenger forecast MAE 15.38 thousand, spam F1 0.898 |
-| Neuromorphic speech and forecasting | [IF, LIF and PLIF](examples/real_spikes.rs) | SHD 1,796/2,264, daily temperature MAE 1.737 °C |
-| Neuron response comparison | [30 fixed encoders](examples/real_tabular/cells.rs) | Linear readouts scored 21 to 39 out of 42 on one wheat split |
+The autoencoder compresses 256 pixels to 40 features through a 128-unit layer, then reconstructs 256 pixels through another 128-unit layer. On 319 held-out images, mean squared error (MSE) fell from 0.198925 for the noisy inputs to 0.117293 for the reconstructions in the reference run.
 
-**Reproduce the complete study.** Python 3.11+ standard library tools prepare external data. Rust runs training and evaluation. Only the first command requires network access. On Windows you can substitute `py -3.11` for `python`. For the library or CLI alone, skip to the installation guide below.
+### Example models and results
 
-```sh
-python tools/real_world.py --prepare-only
-python tools/real_world.py --offline --out runs/first
-python tools/real_world.py --offline --out runs/first --eval
-```
+[All tasks and reproduction steps](docs/real-world.md) · [Sequences and text](docs/real-sequences.md) · [Spoken digits and time series](docs/real-spikes.md) · [Run log and weight SHA-256 hashes](docs/real-results.json)
 
-The 13 training tasks and 30 readout experiments across 11 complete sources produce 43 weight files. Look in `runs/first/train.json` and `runs/first/eval.json`. Use a new empty output directory for another training run. [Reference losses, timing and SHA-256 hashes](docs/real-results.json) are available for comparison. Keep the original data and run folders private.
+We trained each example on one CPU thread with v0.1.4-alpha and evaluated the saved weights in a separate process. Results apply to the documented data splits. Section 7 shows how to use the task IDs below.
 
-## Choose a download
+| Task | Data and model architecture | Held-out result |
+| --- | --- | --- |
+| `denoise` | SEMEION denoising autoencoder, 256 → 128 → 40 → 128 → 256 | MSE 0.117293 |
+| `cnn` | Fashion-MNIST, 4×4 convolution (stride 4, 12 channels) → 64 dense units → 10 classes | 8,757/10,000, 87.57% |
+| `plif` | Fashion-MNIST, four horizontal strips → 128 PLIF units → mean firing rates → 10 classes | 8,407/10,000, 84.07% |
+| `airfoil` | Airfoil noise regression, MLP with 32 and 16 hidden units | Mean absolute error (MAE) 1.694 dB |
+| `seeds` | Three wheat varieties, MLP with 32 and 16 hidden units | 39/42, macro F1 0.9129 |
+| `skin` | Binary classification of individual BGR pixels, MLP with 32 and 16 hidden units | 48,168/48,222, 99.89% |
+| `air` | Monthly passenger forecasts, Mamba-3 → flatten → linear regression | MAE 15.382 thousand passengers |
+| `power` | Electricity demand, 24 time points → 8-unit GRU → two classes | 992/1,029, 96.40% |
+| `sms` | Message classification, 16-dimensional embeddings → two-head Transformer → mean readout | Accuracy 97.36%, spam F1 0.8978 |
+| `alice` | Next-character prediction, 16-dimensional embeddings → 24-unit LSTM → linear layer | Perplexity 10.6867 |
+| `semeion` | Handwritten digits, four frames → 96 IF units → flatten → 10 classes | 292/319, 91.54% |
+| `weather` | Melbourne daily low forecasts, 32 LIF units → linear regression | MAE 1.737 °C |
+| `shd` | SHD spoken digits, 12 frames → 96 PLIF units → 20 classes | 1,796/2,264, 79.33% |
+| `cells` | Same wheat split, 30 fixed encoders → 14 features → linear readout | 21 to 39 correct out of 42 |
 
-| Goal | Release file |
+## 2. Install and use the CLI
+
+A prebuilt executable is sufficient for the built-in demo and weight inspection. Install the Rust toolchain from section 1 to compile your own models.
+
+| Distribution | Instructions |
 | --- | --- |
-| Run the training study and edit the models | `xiyiml-0.1.3-alpha-examples.zip` |
-| Install the CLI on Windows x86_64 | `xiyiml-0.1.3-alpha-windows-x86_64.msi` |
-| Install on Ubuntu or Debian x86_64 | `xiyiml_0.1.3.alpha-1_amd64.deb` |
-| Run without installing | The Windows `-portable.zip` or Linux `.tar.gz` includes the executable and license. You can also download the standalone executable for your platform |
-| Build or modify the framework and CLI | `xiyiml-0.1.3-alpha-source.zip` |
-| Use the library in an existing Rust application | [xiyiml on crates.io](https://crates.io/crates/xiyiml/0.1.3-alpha), the offline `xiyiml-0.1.3-alpha.crate` package, or the source ZIP |
-
-The CLI embeds the complete Rust library source and a runnable training example. The platform binary is all you need to run the CLI, inspect weights, or try the example. Compiling your own Rust model requires a Rust toolchain. The accompanying `SHA256SUMS` lists the SHA-256 digest for each release file.
-
-## 1. Start the CLI
-
-Choose one of the following options. The commands use `$xiyi` to refer to the executable you selected.
-
-### Windows installer or portable binary
-
-Double-click the MSI to install for the current user. In PowerShell, run the program from its default location.
-
-```powershell
-$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
-& $xiyi --version
-```
-
-For the portable ZIP, run these commands from the download directory.
-
-```powershell
-Expand-Archive .\xiyiml-0.1.3-alpha-windows-x86_64-portable.zip -DestinationPath .\xiyiml-portable
-$xiyi = (Resolve-Path .\xiyiml-portable\xiyiml.exe).Path
-& $xiyi --version
-```
-
-For the standalone EXE, set `$xiyi` to `(Resolve-Path .\xiyiml-0.1.3-alpha-windows-x86_64.exe).Path`. To uninstall the MSI, open **Installed apps** in Windows.
-
-### Linux installer or portable binary
-
-On Ubuntu or Debian, install the local DEB from the download directory. You can then run `xiyiml` from any directory. The command uses the GitHub Releases filename.
+| Windows x86-64 | Run the MSI installer or extract the portable ZIP. The default installation path is `%LOCALAPPDATA%\Programs\XiyiML\xiyiml.exe` |
+| Debian / Ubuntu x86-64 | Run `sudo apt install ./xiyiml_0.1.4.alpha-1_amd64.deb` from the download directory |
+| Portable Linux x86-64 | Extract `-linux-x86_64.tar.gz` and run `./xiyiml --version` from the extracted directory |
+| Full source | Run the command below from the source root to build the CLI and check its version |
 
 ```sh
-sudo apt install ./xiyiml_0.1.3.alpha-1_amd64.deb
-xiyi=xiyiml
-"$xiyi" --version
-```
-
-The portable archive contains a static x86_64 Linux executable that also runs on Alpine.
-
-```sh
-tar -xzf xiyiml-0.1.3-alpha-linux-x86_64.tar.gz
-xiyi="$PWD/xiyiml-0.1.3-alpha-linux-x86_64/xiyiml"
-"$xiyi" --version
-```
-
-For the standalone Linux binary, run these commands in its directory.
-
-```sh
-chmod +x xiyiml-0.1.3-alpha-linux-x86_64
-xiyi="$PWD/xiyiml-0.1.3-alpha-linux-x86_64"
-"$xiyi" --version
-```
-
-Remove the DEB with `sudo apt remove xiyiml`. Your model projects and weight files live in your working directories.
-
-### Build and run directly from source
-
-Extract the source ZIP and enter `xiyiml-0.1.3-alpha`. The project uses the Rust 2024 edition and pins Rust 1.100.1. Install rustup before your first build. Windows also needs the MSVC build tools and Windows SDK. On minimal Ubuntu installations, `sudo apt install gcc libc6-dev` supplies the system linker and development files. [Install rustup](https://rustup.rs/) · [Windows build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-
-```sh
-rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
-cargo build --release --locked --offline
-cargo build --release --locked --offline --manifest-path cli/Cargo.toml
 cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- --version
-cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo train from-source.safetensors
-cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo predict from-source.safetensors
 ```
 
-These commands build the library and CLI, print `XiyiML 0.1.3-alpha`, then train and run inference directly from source. The first run writes `from-source.safetensors` and predicts `5.0000`. The current workspace builds into the root target directory. Set `$xiyi = (Resolve-Path .\target\release\xiyiml.exe).Path` in Windows PowerShell, or `xiyi="$PWD/target/release/xiyiml"` on Linux.
-
-## 2. Train, inspect weights, and run inference
-
-Run the three commands below in a writable directory. The built-in example fits `y = 2x + 1` to three samples using SGD, saves the linear layer’s parameters, then constructs a fresh model in another process to predict the value at `x = 2`.
+The following commands use the executable built from source. For a packaged installation, change the first line to point to your executable. The Windows default is `$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"`. For the DEB, use `xiyi=xiyiml`.
 
 **Windows PowerShell**
 
 ```powershell
+$xiyi = (Resolve-Path .\target\release\xiyiml.exe).Path
 & $xiyi demo train demo.safetensors
 & $xiyi inspect demo.safetensors
 & $xiyi demo predict demo.safetensors
 ```
 
-**Linux**
+**Linux / macOS shell**
 
 ```sh
+xiyi="$PWD/target/release/xiyiml"
 "$xiyi" demo train demo.safetensors
 "$xiyi" inspect demo.safetensors
 "$xiyi" demo predict demo.safetensors
 ```
 
-`inspect` reads only the SafeTensors header. This model has `bias` (F64, shape `[1]`) and `weight` (F64, shape `[1, 1]`). The final prediction is **`5.0000`**. Choose a new filename to train again. `demo train` protects existing files. `demo predict` uses the built-in linear model architecture. `inspect` also works with other compatible weight files. Use `--help` for commands and `--license` for the license text.
+`demo train` fits `y = 2x + 1` and creates a new weight file. Choose an unused filename if you repeat the demo. `inspect` reads the SafeTensors header and lists parameter names, types and shapes. `demo predict` loads the built-in model and prints `5.0000` for `x = 2`.
 
 ## 3. Create an offline Rust project
 
-Create a new project in a writable directory with `& $xiyi new my-model` on Windows or `"$xiyi" new my-model` on Linux. Once the Rust toolchain described above is installed, run the project.
+Keep the `$xiyi` setting from section 2. In a writable directory, run `& $xiyi new my-model` in PowerShell or `"$xiyi" new my-model` on Linux or macOS. Choose a project directory that does not already exist.
 
 ```sh
 cd my-model
 cargo run --offline
 ```
 
-The application writes `linear.safetensors` and prints `5.0000`. Edit `src/model.rs` to change the training data, layer, optimizer, or prediction logic. `src/main.rs` handles saving and reloading. The complete library lives in `vendor/xiyiml/` and uses a relative path dependency. You can move the whole project or continue building it after uninstalling the CLI.
+Edit `src/model.rs` to change the network, training data and optimizer. `src/main.rs` saves and loads `linear.safetensors`. The project uses the local CPU library in `vendor/xiyiml/`, so you can move the directory as a unit. Add `--example semeion`, `--example fashion-mnist` or `--example spiking` to the `new` command to choose a template. Run `xiyiml datasets` to list other datasets and readers.
 
-### Run a model from any directory
-
-With the Rust toolchain installed, use `init-model` to create a standalone Rust program at a path of your choice. Edit the layers, data and optimizer in that file. Run the following commands from a writable directory. Linux users can set `xiyi` as in step 1.
+You can also edit a single Rust file. These commands create the model source, compile and train it, then load its weights for prediction. In PowerShell, replace `"$xiyi"` at the start of each line with `& $xiyi`.
 
 ```sh
-"$xiyi" init-model "my models/regressor.rs"
-"$xiyi" train "my models/regressor.rs" "saved weights/run 1.safetensors"
-"$xiyi" predict "my models/regressor.rs" "saved weights/run 1.safetensors"
+"$xiyi" init-model models/regressor.rs
+"$xiyi" train models/regressor.rs runs/regressor.safetensors
+"$xiyi" predict models/regressor.rs runs/regressor.safetensors
 ```
-
-In PowerShell, use the executable selected in step 1.
-
-```powershell
-& $xiyi init-model "my models/regressor.rs"
-& $xiyi train "my models/regressor.rs" "saved weights/run 1.safetensors"
-& $xiyi predict "my models/regressor.rs" "saved weights/run 1.safetensors"
-```
-
-Choose the source and weight paths independently. Both accept absolute paths or paths relative to the current directory, with any filename or extension. `init-model` and `train` create missing parent directories. The generated model reads and writes SafeTensors weights by default.
-
-The CLI compiles the model offline and passes the action and weights path to its `main`. Subsequent runs reuse the build cache. Set `XIYIML_CACHE_DIR` to choose its location. If an existing project's `src/model.rs` only defines `train` and `predict`, you can move it anywhere and append `--module` to both commands. For models with additional Cargo dependencies, use their own manifest with `cargo run --manifest-path`.
-
-### Train on bundled datasets
-
-| Dataset | Included offline | Sample project |
-| --- | --- | --- |
-| SEMEION | All 1,593 binary 16 × 16 handwritten digits | [Handwritten digit classification](https://github.com/w1767178707/XiyiML/tree/v0.1.3-alpha/tutorials/semeion) |
-| Fashion-MNIST | 1,000 training and 200 test images, balanced across the ten original classes | [Fashion classification](https://github.com/w1767178707/XiyiML/tree/v0.1.3-alpha/tutorials/fashion-mnist) |
-
-Generate an editable project with the installed or portable CLI. In PowerShell, replace `"$xiyi"` with `& $xiyi`.
-
-```sh
-"$xiyi" new digits --example semeion
-cargo run --release --offline --manifest-path digits/Cargo.toml -- train digits.safetensors
-cargo run --release --offline --manifest-path digits/Cargo.toml -- predict digits.safetensors
-"$xiyi" new fashion --example fashion-mnist
-cargo run --release --offline --manifest-path fashion/Cargo.toml -- train clothes.safetensors
-cargo run --release --offline --manifest-path fashion/Cargo.toml -- predict clothes.safetensors
-```
-
-For all 60,000 training and 10,000 test images, extract the full Fashion-MNIST ZIP and set `XIYIML_FASHION_MNIST_DIR` to the directory containing the four uncompressed IDX files before running the fashion project. The library also accepts individual uncompressed MNIST-format image and label paths via `datasets::load_mnist_idx`. [Full Fashion-MNIST ZIP](https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-fashion-mnist-idx.zip) · [Torchvision datasets](https://docs.pytorch.org/vision/stable/datasets.html)
 
 ## 4. Use XiyiML in an existing Rust application
 
-In this source workspace, run `cargo run --locked --offline -p xiyiml-cli -- datasets` to find vision, text and audio readers. Generate editable training projects with `new <directory> --example ag-news` or `new <directory> --example yesno`. [Dataset guide](docs/datasets.md) · [CPU operator coverage](docs/ann-operators.md) · [Workspace layout](docs/workspace.md)
+Run `cargo add xiyiml@=0.1.4-alpha` in your Rust project to use the CPU library from crates.io.
 
-Run these commands from your application root to add the exact library version from crates.io and fetch the dependencies for the offline example below.
-
-```sh
-cargo add xiyiml@=0.1.3-alpha
-cargo fetch --locked
-```
-
-For offline use, extract the source ZIP beside your application, or unpack the library with `tar -xf xiyiml-0.1.3-alpha.crate`. Both give you a directory named `xiyiml-0.1.3-alpha`. Add the dependency below to the existing `[dependencies]` section of your application’s `Cargo.toml`. Adjust `path` if you use a different layout.
+For a local dependency, extract the full source archive or the standalone `.crate` next to your application directory. Merge the dependency below into your application’s `Cargo.toml` and adjust the path as needed.
 
 ```toml
 [dependencies]
-xiyiml = { path = "../xiyiml-0.1.3-alpha", version = "=0.1.3-alpha" }
+xiyiml = { path = "../xiyiml-0.1.4-alpha", version = "=0.1.4-alpha" }
 ```
 
-To use the model trained in step 2 in your own application, place `demo.safetensors` at the application root and create `examples/predict.rs` with the following code.
+Copy `demo.safetensors` from section 2 into the application root and create `examples/predict.rs`. Parameter names, shapes and data types must match the saved weights.
 
 ```rust
 use xiyiml::nn::{Linear, ModuleExt};
@@ -224,72 +139,84 @@ fn main() -> Result<()> {
 }
 ```
 
-Run `cargo run --offline --example predict` from the application root. It should print `5.0000`. The shape `[1, 1]` represents one sample with one input feature.
+Run `cargo run --offline --example predict` from the application root. The shape `[1, 1]` represents one sample with one feature. `Tensor::new` and `Linear::new` default to F64. To use F32, convert both the model and its floating-point inputs.
 
-Use `save_weights` to export a model. Build the receiving model with matching parameter names, shapes, and data types. `Tensor::new` and `Linear::new` default to F64. For F32, select F32 for the inputs, targets, training model, and inference model. To resume the optimizer and training progress, save a full checkpoint with `checkpoint::save_training_checkpoint_with_metadata`.
+## 5. Build ANNs and SNNs
 
-From the extracted framework directory, try F32 deployment and generate the local API reference.
+Run the following examples from the full source root.
 
-```sh
-cargo run --release --locked --offline --example deploy_weights -- export model.safetensors
-cargo run --release --locked --offline --example deploy_weights -- predict model.safetensors
-cargo doc --locked --offline --no-deps --open
-```
-
-## CPU capabilities
-
-The [Mamba-3 guide](docs/mamba3.md) covers SISO and MIMO mixers, packed sequences and streaming inference. Run `cargo run --release --example mamba3 -- train mamba3.safetensors` and repeat with `predict` to verify the saved weights.
-
-[Event and speech data](docs/snn-events.md) · [Transformer conversion](docs/snn-conversion.md) · [Monitoring and workload counts](docs/snn-stats.md)
-
-The CPU backend supports IF, LIF, PIF, PLIF, QIF, EIF, AdEx, Izhikevich, IFB, conductance-based neurons and a trainable spike response model (SRM). Hodgkin–Huxley, Wang–Buzsáki, Morris–Lecar and Hindmarsh–Rose cells expose full state trajectories and support training synaptic weights through time.
-
-The [spiking network guide](docs/snn.md) covers signed, resonant, gated and parallel spiking neurons, plus spiking RNNs, GRUs and LSTMs. Read local N-MNIST, CIFAR10-DVS and DVS128 Gesture events, group them by time or count, and train with surrogate gradients, online learning or STDP. Binary convolutions can select sparse execution based on activity. Explicit graphs support calibration and conversion of networks with residual connections and concatenation.
-
-Train a classifier from mean firing rates or supervise every time step with `TemporalCrossEntropy`. This example trains an event-sequence classifier through time with Adam, saves its weights in SafeTensors format and loads them in a separate process.
+- **ANNs** use `Sequential` to combine linear layers, convolutions and activations. Explore [regression](examples/regression.rs), [weight deployment](examples/deploy_weights.rs) and [Mamba-3 sequence modeling](docs/mamba3.md).
+- **SNNs** can include `SpikingLayer` in the same `Sequential` model. The example below projects two-channel event sequences into LIF neurons with a learned time constant and uses mean firing rates for classification.
 
 ```sh
 cargo run --release --locked --offline --example spiking_classifier -- train spiking.safetensors
 cargo run --release --locked --offline --example spiking_classifier -- predict spiking.safetensors
 ```
 
-With the CLI built from this source tree, run `xiyiml new my-spiking --example spiking` to generate the same offline project. Linear and spiking layers compose in the same `Sequential` model. For streaming inference, supply one frame at a time and retain the membrane potential between calls. [Spiking models, training and state management](docs/snn.md)
+Reset neuron state between independent sequences. You can carry membrane voltage between consecutive chunks of a single sequence. See [state and training](docs/snn.md), [event framing](docs/snn-events.md) and [ANN-to-SNN conversion](docs/snn-conversion.md).
 
-To train a PLIF voting network on [N-MNIST](https://www.garrickorchard.com/datasets/n-mnist), point the example at the extracted train and test directories. Keep the numbered class folders. The first command trains for eight epochs. The second loads the saved weights in a new process and evaluates them.
+## 6. Switch between CPU and Vulkan GPU
+
+The full source tree includes `crates/xiyiml-gpu` with its own Cargo workspace and lockfile. The standalone CPU library, CLI-generated offline projects and examples ZIP omit this module. You need a GPU and driver with Vulkan compute support. Fetch dependencies online once to build the extension offline.
 
 ```sh
-cargo run --release --locked --offline --example spiking_events -- train ./Train digits.safetensors 8
-cargo run --release --locked --offline --example spiking_events -- eval ./Test digits.safetensors
+cargo fetch --locked --manifest-path crates/xiyiml-gpu/Cargo.toml
+cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example placement
+cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example placement -- --gpu
 ```
 
-Run `xiyiml new my-events --example spiking-events` to generate an editable project. The [model guide](docs/snn.md) also covers spiking VGG, ResNet, SEW-ResNet, Spikformer, custom multi-state neurons and per-layer timing.
+The `placement` example uses `model.on(device)?` with the same F32 parameters and inputs in both runs. The first run selects CPU. The `--gpu` flag selects Vulkan for the second run.
 
-Train on sparse timestamps with Tempotron, SRM or event convolutions. Online models can update after each frame or accumulate gradients. The [continuous-time and online examples](docs/snn.md#连续时间放电--continuous-time-spikes) cover differentiation, OTTT VGG and NIR exchange. Export spikes, voltages and event frames to SVG.
+**Custom models** can define branches, gates and residual connections with `ForwardGraph` in `Module::forward_graph`. This example trains a classifier on the GPU, saves its weights, then reloads them on the CPU and checks the predicted classes. Choose an unused output filename.
 
-The [streaming example](docs/snn.md#切换执行模式--switching-execution-modes) covers single steps, state reset and gradient truncation. Use [multi-state checkpointing](docs/snn.md#多状态重算--checkpointing-multiple-states) to manage memory during long sequences. Local SHD and SSC recordings, per-channel threshold calibration and multi-port NIR graphs with feedback are supported.
+```sh
+cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example custom -- custom.safetensors
+```
 
-| Area | Available features |
-| --- | --- |
-| Tensors and differentiation | F16, BF16, F32, F64, I64, and Bool, views, broadcasting, reverse-mode differentiation, Jacobians, Hessians, and vector products |
-| Models | Linear, convolutional, normalization, embedding, recurrent, and attention layers, Transformers, variable-length sequences, and KV caches |
-| Training | SGD, Adam, AdamW, learning-rate scheduling, mixed precision, data loading, gradient accumulation, validation, early stopping, and checkpoint recovery |
-| Inference and research | SafeTensors weight exchange, INT8 quantization, CPU profiling, sparse operations, linear algebra, FFTs, and probability distributions |
+Check `supports_training()` before training. Unregistered layers cause an error when building a device graph. If you explicitly choose `hybrid`, graphs containing CPU layers support inference only. Read the [GPU guide](docs/gpu.md) and [operator, data type and training requirements](docs/gpu-coverage.md).
 
-For minibatch training and early stopping, see the regression example. For deployment in separate processes, see the weights example. [Regression](examples/regression.rs) · [Weight deployment](examples/deploy_weights.rs)
+## 7. Reproduce real-data tasks
 
-Call `xiyiml::cpu::set_num_threads(4)?` at startup to let parallel kernels use up to four threads. Small inputs usually run on the calling thread. Set data prefetch workers separately with `ParallelLoaderConfig::workers`. For multiprocess training, wrap the entire model in `DistributedDataParallel` before passing it to `train::fit`. The trainer synchronizes gradients before each parameter update. [Parallel operators and supported configurations](docs/ann-operators.md)
+[Vision and tabular data](docs/real-world.md) · [Sequences and text](docs/real-sequences.md) · [Spoken digits and time series](docs/real-spikes.md)
 
-Run `cargo run --locked --offline --example cpu_operators` inside the extracted source or crate to try in-place ReLU, a forward and backward pass on two CPU workers, GRU state and an FP8 dot product. The FP8 example prints `1.25`. [Example source](examples/cpu_operators.rs)
+From the full source or examples project root, use the Python 3.11+ standard library to prepare external datasets. Rust handles CPU training and evaluation. The first command downloads and verifies data. The other two train and evaluate offline using the cache. On Windows you can replace `python` with `py -3.11`.
 
-## Verify the release
+```sh
+python tools/real_world.py --prepare-only
+python tools/real_world.py --offline --out runs/first
+python tools/real_world.py --offline --out runs/first --eval
+```
 
-The source ZIP ships workspace tests, examples and PyTorch reference data. Run these commands from the extracted directory to reproduce the checks offline. The crates.io package also includes the public library’s tests. [Testing guide](docs/testing.md)
+Use an empty output directory for each training run. The scripts write `runs/first/train.json` and `runs/first/eval.json`. Keep the data cache and run directories private because they may contain source text.
+
+### Run individual examples
+
+Use `--prepare-only` above to prepare the data. You can skip that step for `denoise` in section 1 and `semeion` below, which use bundled data. For full Fashion-MNIST, you can also [download the IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-fashion-mnist-idx.zip) and extract it to `data/fashion`.
+
+```sh
+cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors
+cargo run --release --locked --offline --example real_tabular -- seeds train data runs/seeds.safetensors
+cargo run --release --locked --offline --example real_tabular -- cells train data runs/cells
+cargo run --release --locked --offline --example real_sequences -- train data/sequences sms
+cargo run --release --locked --offline --example real_spikes -- shd data/spikes runs/spikes
+```
+
+- For [vision](examples/real_vision.rs) and [tabular data](examples/real_tabular.rs), the task ID precedes `train`. Replace `cnn` with `plif` or `seeds` with `airfoil` or `skin` and change the weight filename accordingly. The [30 encoders](examples/real_tabular/cells.rs) use `cells` and an output directory. Replace `train` with `eval` to evaluate saved weights.
+- For [sequences and text](examples/real_sequences.rs), the last argument can be `air`, `power`, `sms` or `alice`. Omit it to run all four. Replace `train` with `eval` to load weights from the same directory.
+- For [spiking models](examples/real_spikes.rs), replace `shd` with `semeion`, `weather` or `all`. Append `eval` to evaluate saved weights.
+
+The full workflow covers 11 data sources, 13 training tasks and 30 readout experiments, producing 43 weight files. Check the splits and evaluation metrics first. Versions, platforms and floating-point rounding can affect weight hashes.
+
+## Tests and documentation
+
+Run these commands from the full source root to test the CPU workspace and generate local API documentation. See the [workspace layout](docs/workspace.md) and [testing guide](docs/testing.md).
 
 ```sh
 cargo test --workspace --all-targets --locked --offline
 cargo test --workspace --doc --locked --offline
+cargo doc --locked --offline --no-deps --open
 ```
 
 ## License
 
-The framework code uses Apache License 2.0. SEMEION uses CC BY 4.0 and Fashion-MNIST uses the MIT license. The bundled datasets directory includes provenance, sampling details, and attribution. [License text](LICENSE)
+The framework code uses Apache License 2.0. SEMEION data uses CC BY 4.0 and Fashion-MNIST data uses the MIT license. See the [license](LICENSE) and the source and attribution notices in `datasets/`.

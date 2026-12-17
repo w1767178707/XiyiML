@@ -484,6 +484,13 @@ pub struct LpPoolNd {
     p: f64,
 }
 impl LpPoolNd {
+    pub fn config(&self) -> &PoolConfig {
+        &self.config
+    }
+    pub fn p(&self) -> f64 {
+        self.p
+    }
+
     pub fn new(p: f64, config: PoolConfig) -> Result<Self> {
         let d = config.kernel_size.len();
         if !p.is_finite()
@@ -585,6 +592,12 @@ macro_rules! lp_pool {
     ($name:ident,$d:expr) => {
         #[derive(Clone, Debug)]
         pub struct $name(LpPoolNd);
+        impl std::ops::Deref for $name {
+            type Target = LpPoolNd;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
         impl $name {
             pub fn new(p: f64, config: PoolConfig) -> Result<Self> {
                 if config.kernel_size.len() != $d {

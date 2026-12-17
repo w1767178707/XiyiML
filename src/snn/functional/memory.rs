@@ -120,7 +120,7 @@ struct Restore<'a> {
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.restore();
+            let _ = self.restore(Ok(()));
         }
     }
 }
@@ -138,21 +138,27 @@ impl<'a> Restore<'a> {
             slot.validate(value)?;
         }
         model.validate_rng_states(&state.rng)?;
-        let guard = Self {
+        let mut guard = Self {
             model,
             slots,
             rng: model.rng_states(),
             active: true,
         };
-        if !state.rng.is_empty() {
-            model.load_rng_states(&state.rng)?;
-        }
-        for (slot, value) in guard.slots.iter().zip(&state.values) {
-            slot.load(value)?;
+        if let Err(error) = guard.load(state) {
+            return guard.restore(Err(error));
         }
         Ok(guard)
     }
-    fn restore(&mut self) -> Result<()> {
+    fn load(&self, state: &Memories) -> Result<()> {
+        if !state.rng.is_empty() {
+            self.model.load_rng_states(&state.rng)?;
+        }
+        for (slot, value) in self.slots.iter().zip(&state.values) {
+            slot.load(value)?;
+        }
+        Ok(())
+    }
+    fn restore<R>(&mut self, result: Result<R>) -> Result<R> {
         self.active = false;
         let rng = if self.rng.is_empty() {
             Ok(())
@@ -163,7 +169,13 @@ impl<'a> Restore<'a> {
         for slot in &self.slots {
             slot.restore();
         }
-        rng
+        match (result, rng) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(restore)) => Err(Error::InvalidArgument(format!(
+                "{error}. Failed to restore RNG state: {restore}"
+            ))),
+        }
     }
 }
 
@@ -183,8 +195,7 @@ pub fn with_memories<R>(
 ) -> Result<(R, Memories)> {
     let mut guard = Restore::install(model, state)?;
     let result = f().and_then(|out| Ok((out, extract_memories(model)?)));
-    guard.restore()?;
-    result
+    guard.restore(result)
 }
 
 pub fn to_functional_forward(

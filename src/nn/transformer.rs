@@ -707,6 +707,15 @@ impl MultiheadAttention {
     }
 }
 impl Module for MultiheadAttention {
+    fn forward_graph(&self) -> Result<Option<super::ForwardGraph<'_>>> {
+        if self.dropout.is_active() {
+            return Ok(None);
+        }
+        let mut g = super::ForwardGraph::new();
+        let x = g.input();
+        g.multihead_attention(x, x, x, self, false)?;
+        Ok(Some(g))
+    }
     fn named_children(&self) -> Vec<(String, &dyn Module)> {
         self.children()
             .into_iter()
@@ -867,17 +876,22 @@ impl TransformerEncoderLayer {
         padding: Option<&Tensor>,
         causal: bool,
     ) -> Result<Tensor> {
+        self.encode(input, |x| {
+            self.self_attn.forward_qkv(x, x, x, mask, padding, causal)
+        })
+    }
+
+    fn encode(
+        &self,
+        input: &Tensor,
+        attention: impl FnOnce(&Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
         if self.config.norm_first {
-            let n = self.norm1.forward(input)?;
-            let a = self
-                .self_attn
-                .forward_qkv(&n, &n, &n, mask, padding, causal)?;
+            let a = attention(&self.norm1.forward(input)?)?;
             let x = input.add(&self.dropout1.forward(&a)?)?;
             x.add(&self.feedforward(&self.norm2.forward(&x)?)?)
         } else {
-            let a = self
-                .self_attn
-                .forward_qkv(input, input, input, mask, padding, causal)?;
+            let a = attention(input)?;
             let x = self
                 .norm1
                 .forward(&input.add(&self.dropout1.forward(&a)?)?)?;
@@ -899,22 +913,10 @@ impl TransformerEncoderLayer {
         }
         crate::no_grad(|| {
             let mut next = cache.clone();
-            let output = if self.config.norm_first {
-                let n = self.norm1.forward(input)?;
-                let a = self
-                    .self_attn
-                    .forward_cached_masked(&n, &mut next, mask, padding)?;
-                let x = input.add(&self.dropout1.forward(&a)?)?;
-                x.add(&self.feedforward(&self.norm2.forward(&x)?)?)?
-            } else {
-                let a = self
-                    .self_attn
-                    .forward_cached_masked(input, &mut next, mask, padding)?;
-                let x = self
-                    .norm1
-                    .forward(&input.add(&self.dropout1.forward(&a)?)?)?;
-                self.norm2.forward(&x.add(&self.feedforward(&x)?)?)?
-            };
+            let output = self.encode(input, |x| {
+                self.self_attn
+                    .forward_cached_masked(x, &mut next, mask, padding)
+            })?;
             *cache = next;
             Ok(output)
         })
@@ -944,73 +946,88 @@ impl TransformerEncoderLayer {
         ]
     }
 }
-impl Module for TransformerEncoderLayer {
-    fn named_children(&self) -> Vec<(String, &dyn Module)> {
-        self.children()
-            .into_iter()
-            .map(|(name, module)| (name.to_owned(), module))
-            .collect()
-    }
-    fn validate_state_dict(
-        &self,
-        state: &std::collections::BTreeMap<String, Tensor>,
-    ) -> Result<()> {
-        for (name, module) in self.children() {
-            module.validate_state_dict(&state_children(state, name))?;
+
+macro_rules! transformer_layer_state {
+    () => {
+        fn named_children(&self) -> Vec<(String, &dyn Module)> {
+            self.children()
+                .into_iter()
+                .map(|(name, module)| (name.to_owned(), module))
+                .collect()
         }
-        Ok(())
+        fn validate_state_dict(
+            &self,
+            state: &std::collections::BTreeMap<String, Tensor>,
+        ) -> Result<()> {
+            for (name, module) in self.children() {
+                module.validate_state_dict(&state_children(state, name))?;
+            }
+            Ok(())
+        }
+        fn parameters(&self) -> Vec<Tensor> {
+            self.named_parameters()
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        }
+        fn named_parameters(&self) -> Vec<(String, Tensor)> {
+            self.children()
+                .into_iter()
+                .flat_map(|(p, m)| {
+                    m.named_parameters()
+                        .into_iter()
+                        .map(move |(n, t)| (format!("{p}.{n}"), t))
+                })
+                .collect()
+        }
+        fn rng_states(&self) -> Vec<(String, RngState)> {
+            self.children()
+                .into_iter()
+                .flat_map(|(p, m)| {
+                    m.rng_states()
+                        .into_iter()
+                        .map(move |(n, t)| (format!("{p}.{n}"), t))
+                })
+                .collect()
+        }
+        fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
+            self.validate_rng_states(s)?;
+            for (p, m) in self.children() {
+                m.load_rng_states(&rng_children(s, p))?;
+            }
+            Ok(())
+        }
+        fn named_mode_states(&self) -> Vec<(String, bool)> {
+            let mut states = vec![(String::new(), self.training)];
+            for (prefix, module) in self.children() {
+                states.extend(prefix_mode_states(prefix, module.named_mode_states()));
+            }
+            states
+        }
+        fn load_mode_states(&mut self, states: &[(String, bool)]) -> Result<()> {
+            self.validate_mode_states(states)?;
+            self.training = own_mode(states);
+            for (prefix, module) in self.children_mut() {
+                module.load_mode_states(&mode_children(states, prefix))?;
+            }
+            Ok(())
+        }
+    };
+}
+
+impl Module for TransformerEncoderLayer {
+    fn forward_graph(&self) -> Result<Option<super::ForwardGraph<'_>>> {
+        if self.training && self.config.dropout > 0. {
+            return Ok(None);
+        }
+        let mut g = super::ForwardGraph::new();
+        g.encoder_layer(g.input(), self, false)?;
+        Ok(Some(g))
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.forward_masked(x, None, None, false)
     }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.named_parameters()
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.children()
-            .into_iter()
-            .flat_map(|(p, m)| {
-                m.named_parameters()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("{p}.{n}"), t))
-            })
-            .collect()
-    }
-    fn rng_states(&self) -> Vec<(String, RngState)> {
-        self.children()
-            .into_iter()
-            .flat_map(|(p, m)| {
-                m.rng_states()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("{p}.{n}"), t))
-            })
-            .collect()
-    }
-    fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
-        self.validate_rng_states(s)?;
-        for (p, m) in self.children() {
-            m.load_rng_states(&rng_children(s, p))?;
-        }
-        Ok(())
-    }
-    fn named_mode_states(&self) -> Vec<(String, bool)> {
-        let mut states = vec![(String::new(), self.training)];
-        for (prefix, module) in self.children() {
-            states.extend(prefix_mode_states(prefix, module.named_mode_states()));
-        }
-        states
-    }
-    fn load_mode_states(&mut self, states: &[(String, bool)]) -> Result<()> {
-        self.validate_mode_states(states)?;
-        self.training = own_mode(states);
-        for (prefix, module) in self.children_mut() {
-            module.load_mode_states(&mode_children(states, prefix))?;
-        }
-        Ok(())
-    }
+    transformer_layer_state!();
     fn train(&mut self) {
         self.training = true;
         self.self_attn.train();
@@ -1084,6 +1101,16 @@ impl TransformerDecoderLayer {
         memory: &Tensor,
         masks: DecoderMasks<'_>,
     ) -> Result<Tensor> {
+        self.decode(target, memory, masks, None)
+    }
+
+    fn decode(
+        &self,
+        target: &Tensor,
+        memory: &Tensor,
+        masks: DecoderMasks<'_>,
+        mut cache: Option<&mut KvCache>,
+    ) -> Result<Tensor> {
         let DecoderMasks {
             target_mask,
             memory_mask,
@@ -1100,9 +1127,22 @@ impl TransformerDecoderLayer {
                 x.clone()
             };
             let y = match stage {
-                0 => self
-                    .self_attn
-                    .forward_qkv(&n, &n, &n, target_mask, target_padding, causal)?,
+                0 => match cache.as_deref_mut() {
+                    Some(cache) => self.self_attn.forward_cached_masked(
+                        &n,
+                        cache,
+                        target_mask,
+                        target_padding,
+                    )?,
+                    None => self.self_attn.forward_qkv(
+                        &n,
+                        &n,
+                        &n,
+                        target_mask,
+                        target_padding,
+                        causal,
+                    )?,
+                },
                 1 => self.cross_attn.forward_qkv(
                     &n,
                     memory,
@@ -1156,42 +1196,7 @@ impl TransformerDecoderLayer {
         }
         crate::no_grad(|| {
             let mut next = cache.clone();
-            let mut x = target.clone();
-            for (stage, norm) in [&self.norm1, &self.norm2, &self.norm3].iter().enumerate() {
-                let n = if self.config.norm_first {
-                    norm.forward(&x)?
-                } else {
-                    x.clone()
-                };
-                let y = match stage {
-                    0 => self.self_attn.forward_cached_masked(
-                        &n,
-                        &mut next,
-                        masks.target_mask,
-                        masks.target_padding,
-                    )?,
-                    1 => self.cross_attn.forward_qkv(
-                        &n,
-                        memory,
-                        memory,
-                        masks.memory_mask,
-                        masks.memory_padding,
-                        false,
-                    )?,
-                    _ => {
-                        let y = self.linear1.forward(&n)?;
-                        let y = match self.config.activation {
-                            TransformerActivation::Relu => y.relu()?,
-                            TransformerActivation::Gelu => y.gelu()?,
-                        };
-                        self.linear2.forward(&self.dropout.forward(&y)?)?
-                    }
-                };
-                x = x.add(&self.residual[stage].forward(&y)?)?;
-                if !self.config.norm_first {
-                    x = norm.forward(&x)?;
-                }
-            }
+            let x = self.decode(target, memory, masks, Some(&mut next))?;
             *cache = next;
             Ok(x)
         })
@@ -1229,74 +1234,12 @@ impl TransformerDecoderLayer {
     }
 }
 impl Module for TransformerDecoderLayer {
-    fn named_children(&self) -> Vec<(String, &dyn Module)> {
-        self.children()
-            .into_iter()
-            .map(|(name, module)| (name.to_owned(), module))
-            .collect()
-    }
-    fn validate_state_dict(
-        &self,
-        state: &std::collections::BTreeMap<String, Tensor>,
-    ) -> Result<()> {
-        for (name, module) in self.children() {
-            module.validate_state_dict(&state_children(state, name))?;
-        }
-        Ok(())
-    }
     fn forward(&self, _: &Tensor) -> Result<Tensor> {
         Err(Error::InvalidArgument(
             "decoder requires explicit memory; use forward_with_memory".into(),
         ))
     }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.named_parameters()
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.children()
-            .into_iter()
-            .flat_map(|(p, m)| {
-                m.named_parameters()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("{p}.{n}"), t))
-            })
-            .collect()
-    }
-    fn rng_states(&self) -> Vec<(String, RngState)> {
-        self.children()
-            .into_iter()
-            .flat_map(|(p, m)| {
-                m.rng_states()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("{p}.{n}"), t))
-            })
-            .collect()
-    }
-    fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
-        self.validate_rng_states(s)?;
-        for (p, m) in self.children() {
-            m.load_rng_states(&rng_children(s, p))?;
-        }
-        Ok(())
-    }
-    fn named_mode_states(&self) -> Vec<(String, bool)> {
-        let mut states = vec![(String::new(), self.training)];
-        for (prefix, module) in self.children() {
-            states.extend(prefix_mode_states(prefix, module.named_mode_states()));
-        }
-        states
-    }
-    fn load_mode_states(&mut self, states: &[(String, bool)]) -> Result<()> {
-        self.validate_mode_states(states)?;
-        self.training = own_mode(states);
-        for (prefix, module) in self.children_mut() {
-            module.load_mode_states(&mode_children(states, prefix))?;
-        }
-        Ok(())
-    }
+    transformer_layer_state!();
     fn train(&mut self) {
         self.training = true;
         self.self_attn.train();
@@ -1395,105 +1338,123 @@ impl TransformerEncoder {
         })
     }
 }
+
+macro_rules! transformer_stack_state {
+    () => {
+        fn validate_state_dict(
+            &self,
+            state: &std::collections::BTreeMap<String, Tensor>,
+        ) -> Result<()> {
+            for (i, module) in self.layers.iter().enumerate() {
+                module.validate_state_dict(&state_children(state, &format!("layers.{i}")))?;
+            }
+            if let Some(norm) = &self.norm {
+                norm.validate_state_dict(&state_children(state, "norm"))?;
+            }
+            Ok(())
+        }
+        fn parameters(&self) -> Vec<Tensor> {
+            self.named_parameters()
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        }
+        fn named_parameters(&self) -> Vec<(String, Tensor)> {
+            let mut p = self
+                .layers
+                .iter()
+                .enumerate()
+                .flat_map(|(i, m)| {
+                    m.named_parameters()
+                        .into_iter()
+                        .map(move |(n, t)| (format!("layers.{i}.{n}"), t))
+                })
+                .collect::<Vec<_>>();
+            if let Some(n) = &self.norm {
+                p.extend(
+                    n.named_parameters()
+                        .into_iter()
+                        .map(|(n, t)| (format!("norm.{n}"), t)),
+                );
+            }
+            p
+        }
+        fn rng_states(&self) -> Vec<(String, RngState)> {
+            self.layers
+                .iter()
+                .enumerate()
+                .flat_map(|(i, m)| {
+                    m.rng_states()
+                        .into_iter()
+                        .map(move |(n, t)| (format!("layers.{i}.{n}"), t))
+                })
+                .collect()
+        }
+        fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
+            self.validate_rng_states(s)?;
+            for (i, m) in self.layers.iter().enumerate() {
+                m.load_rng_states(&rng_children(s, &format!("layers.{i}")))?;
+            }
+            Ok(())
+        }
+        fn named_mode_states(&self) -> Vec<(String, bool)> {
+            let mut states = vec![(String::new(), self.training)];
+            for (i, module) in self.layers.iter().enumerate() {
+                states.extend(prefix_mode_states(
+                    &format!("layers.{i}"),
+                    module.named_mode_states(),
+                ));
+            }
+            if let Some(norm) = &self.norm {
+                states.extend(prefix_mode_states("norm", norm.named_mode_states()));
+            }
+            states
+        }
+        fn load_mode_states(&mut self, states: &[(String, bool)]) -> Result<()> {
+            self.validate_mode_states(states)?;
+            self.training = own_mode(states);
+            for (i, module) in self.layers.iter_mut().enumerate() {
+                module.load_mode_states(&mode_children(states, &format!("layers.{i}")))?;
+            }
+            if let Some(norm) = &mut self.norm {
+                norm.load_mode_states(&mode_children(states, "norm"))?;
+            }
+            Ok(())
+        }
+        fn train(&mut self) {
+            self.training = true;
+            for m in &mut self.layers {
+                m.train();
+            }
+        }
+        fn eval(&mut self) {
+            self.training = false;
+            for m in &mut self.layers {
+                m.eval();
+            }
+        }
+        fn is_training(&self) -> bool {
+            self.training
+        }
+    };
+}
+
 impl Module for TransformerEncoder {
-    fn validate_state_dict(
-        &self,
-        state: &std::collections::BTreeMap<String, Tensor>,
-    ) -> Result<()> {
-        for (i, module) in self.layers.iter().enumerate() {
-            module.validate_state_dict(&state_children(state, &format!("layers.{i}")))?;
+    fn forward_graph(&self) -> Result<Option<super::ForwardGraph<'_>>> {
+        let mut g = super::ForwardGraph::new();
+        let mut x = g.input();
+        for layer in &self.layers {
+            x = g.apply(x, layer)?;
         }
         if let Some(norm) = &self.norm {
-            norm.validate_state_dict(&state_children(state, "norm"))?;
+            g.apply(x, norm)?;
         }
-        Ok(())
+        Ok(Some(g))
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.forward_masked(x, None, None, false)
     }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.named_parameters()
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        let mut p = self
-            .layers
-            .iter()
-            .enumerate()
-            .flat_map(|(i, m)| {
-                m.named_parameters()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("layers.{i}.{n}"), t))
-            })
-            .collect::<Vec<_>>();
-        if let Some(n) = &self.norm {
-            p.extend(
-                n.named_parameters()
-                    .into_iter()
-                    .map(|(n, t)| (format!("norm.{n}"), t)),
-            );
-        }
-        p
-    }
-    fn rng_states(&self) -> Vec<(String, RngState)> {
-        self.layers
-            .iter()
-            .enumerate()
-            .flat_map(|(i, m)| {
-                m.rng_states()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("layers.{i}.{n}"), t))
-            })
-            .collect()
-    }
-    fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
-        self.validate_rng_states(s)?;
-        for (i, m) in self.layers.iter().enumerate() {
-            m.load_rng_states(&rng_children(s, &format!("layers.{i}")))?;
-        }
-        Ok(())
-    }
-    fn named_mode_states(&self) -> Vec<(String, bool)> {
-        let mut states = vec![(String::new(), self.training)];
-        for (i, module) in self.layers.iter().enumerate() {
-            states.extend(prefix_mode_states(
-                &format!("layers.{i}"),
-                module.named_mode_states(),
-            ));
-        }
-        if let Some(norm) = &self.norm {
-            states.extend(prefix_mode_states("norm", norm.named_mode_states()));
-        }
-        states
-    }
-    fn load_mode_states(&mut self, states: &[(String, bool)]) -> Result<()> {
-        self.validate_mode_states(states)?;
-        self.training = own_mode(states);
-        for (i, module) in self.layers.iter_mut().enumerate() {
-            module.load_mode_states(&mode_children(states, &format!("layers.{i}")))?;
-        }
-        if let Some(norm) = &mut self.norm {
-            norm.load_mode_states(&mode_children(states, "norm"))?;
-        }
-        Ok(())
-    }
-    fn train(&mut self) {
-        self.training = true;
-        for m in &mut self.layers {
-            m.train();
-        }
-    }
-    fn eval(&mut self) {
-        self.training = false;
-        for m in &mut self.layers {
-            m.eval();
-        }
-    }
-    fn is_training(&self) -> bool {
-        self.training
-    }
+    transformer_stack_state!();
 }
 
 #[derive(Debug)]
@@ -1594,104 +1555,133 @@ impl TransformerDecoder {
     }
 }
 impl Module for TransformerDecoder {
-    fn validate_state_dict(
-        &self,
-        state: &std::collections::BTreeMap<String, Tensor>,
-    ) -> Result<()> {
-        for (i, module) in self.layers.iter().enumerate() {
-            module.validate_state_dict(&state_children(state, &format!("layers.{i}")))?;
-        }
-        if let Some(norm) = &self.norm {
-            norm.validate_state_dict(&state_children(state, "norm"))?;
-        }
-        Ok(())
-    }
     fn forward(&self, _: &Tensor) -> Result<Tensor> {
         Err(Error::InvalidArgument(
             "decoder requires explicit memory".into(),
         ))
     }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.named_parameters()
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        let mut p = self
-            .layers
-            .iter()
-            .enumerate()
-            .flat_map(|(i, m)| {
-                m.named_parameters()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("layers.{i}.{n}"), t))
-            })
-            .collect::<Vec<_>>();
-        if let Some(n) = &self.norm {
-            p.extend(
-                n.named_parameters()
-                    .into_iter()
-                    .map(|(n, t)| (format!("norm.{n}"), t)),
-            );
-        }
-        p
-    }
-    fn rng_states(&self) -> Vec<(String, RngState)> {
-        self.layers
-            .iter()
-            .enumerate()
-            .flat_map(|(i, m)| {
-                m.rng_states()
-                    .into_iter()
-                    .map(move |(n, t)| (format!("layers.{i}.{n}"), t))
-            })
-            .collect()
-    }
-    fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
-        self.validate_rng_states(s)?;
-        for (i, m) in self.layers.iter().enumerate() {
-            m.load_rng_states(&rng_children(s, &format!("layers.{i}")))?;
-        }
-        Ok(())
-    }
-    fn named_mode_states(&self) -> Vec<(String, bool)> {
-        let mut states = vec![(String::new(), self.training)];
-        for (i, module) in self.layers.iter().enumerate() {
-            states.extend(prefix_mode_states(
-                &format!("layers.{i}"),
-                module.named_mode_states(),
+    transformer_stack_state!();
+}
+
+impl<'a> super::ForwardGraph<'a> {
+    /// Project Q, K and V using the original parameters and a dynamic sequence length.
+    pub fn multihead_attention(
+        &mut self,
+        query: super::GraphValue,
+        key: super::GraphValue,
+        value: super::GraphValue,
+        layer: &'a MultiheadAttention,
+        causal: bool,
+    ) -> Result<super::GraphValue> {
+        if layer.dropout.is_active() {
+            return Err(Error::InvalidArgument(
+                "attention graphs require inactive dropout".into(),
             ));
         }
-        if let Some(norm) = &self.norm {
-            states.extend(prefix_mode_states("norm", norm.named_mode_states()));
-        }
-        states
+        let q = self.apply(query, &layer.q_proj)?;
+        let k = self.apply(key, &layer.k_proj)?;
+        let v = self.apply(value, &layer.v_proj)?;
+        let q = self.split_heads(q, layer.heads)?;
+        let k = self.split_heads(k, layer.kv_heads)?;
+        let v = self.split_heads(v, layer.kv_heads)?;
+        let out = self.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            super::AttentionOptions {
+                causal,
+                enable_gqa: layer.heads != layer.kv_heads,
+                ..Default::default()
+            },
+        )?;
+        let out = self.merge_heads(out)?;
+        self.apply(out, &layer.out_proj)
     }
-    fn load_mode_states(&mut self, states: &[(String, bool)]) -> Result<()> {
-        self.validate_mode_states(states)?;
-        self.training = own_mode(states);
-        for (i, module) in self.layers.iter_mut().enumerate() {
-            module.load_mode_states(&mode_children(states, &format!("layers.{i}")))?;
-        }
-        if let Some(norm) = &mut self.norm {
-            norm.load_mode_states(&mode_children(states, "norm"))?;
-        }
-        Ok(())
+
+    fn feed_forward(
+        &mut self,
+        input: super::GraphValue,
+        one: &'a Linear,
+        two: &'a Linear,
+        act: TransformerActivation,
+    ) -> Result<super::GraphValue> {
+        let h = self.apply(input, one)?;
+        let h = match act {
+            TransformerActivation::Relu => self.apply(h, &super::Relu)?,
+            TransformerActivation::Gelu => self.apply(h, &super::Gelu)?,
+        };
+        self.apply(h, two)
     }
-    fn train(&mut self) {
-        self.training = true;
-        for m in &mut self.layers {
-            m.train();
+
+    pub fn encoder_layer(
+        &mut self,
+        mut x: super::GraphValue,
+        layer: &'a TransformerEncoderLayer,
+        causal: bool,
+    ) -> Result<super::GraphValue> {
+        let c = &layer.config;
+        if layer.training && c.dropout > 0. {
+            return Err(Error::InvalidArgument(
+                "encoder graphs require inactive dropout".into(),
+            ));
         }
-    }
-    fn eval(&mut self) {
-        self.training = false;
-        for m in &mut self.layers {
-            m.eval();
+        for (i, norm) in [&layer.norm1, &layer.norm2].into_iter().enumerate() {
+            let h = if c.norm_first {
+                self.apply(x, norm)?
+            } else {
+                x
+            };
+            let y = if i == 0 {
+                self.multihead_attention(h, h, h, &layer.self_attn, causal)?
+            } else {
+                self.feed_forward(h, &layer.linear1, &layer.linear2, c.activation)?
+            };
+            x = self.add(x, y)?;
+            if !c.norm_first {
+                x = self.apply(x, norm)?;
+            }
         }
+        Ok(x)
     }
-    fn is_training(&self) -> bool {
-        self.training
+
+    /// Add a decoder with an explicit memory branch and optional causal self-attention.
+    pub fn decoder(
+        &mut self,
+        mut x: super::GraphValue,
+        memory: super::GraphValue,
+        decoder: &'a TransformerDecoder,
+        causal: bool,
+    ) -> Result<super::GraphValue> {
+        for layer in &decoder.layers {
+            let c = &layer.config;
+            if layer.training && c.dropout > 0. {
+                return Err(Error::InvalidArgument(
+                    "decoder graphs require inactive dropout".into(),
+                ));
+            }
+            for (i, norm) in [&layer.norm1, &layer.norm2, &layer.norm3]
+                .into_iter()
+                .enumerate()
+            {
+                let h = if c.norm_first {
+                    self.apply(x, norm)?
+                } else {
+                    x
+                };
+                let y = match i {
+                    0 => self.multihead_attention(h, h, h, &layer.self_attn, causal)?,
+                    1 => self.multihead_attention(h, memory, memory, &layer.cross_attn, false)?,
+                    _ => self.feed_forward(h, &layer.linear1, &layer.linear2, c.activation)?,
+                };
+                x = self.add(x, y)?;
+                if !c.norm_first {
+                    x = self.apply(x, norm)?;
+                }
+            }
+        }
+        if let Some(norm) = &decoder.norm {
+            x = self.apply(x, norm)?;
+        }
+        Ok(x)
     }
 }

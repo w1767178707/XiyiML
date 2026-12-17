@@ -10,6 +10,46 @@ use crate::{
     random::Rng,
 };
 
+macro_rules! impl_branch_module {
+    ($name:ident) => {
+        impl Module for $name {
+            fn forward(&self, x: &Tensor) -> Result<Tensor> {
+                self.run(x, None)
+            }
+            fn forward_with_state(&self, x: &Tensor, s: &FunctionalState<'_>) -> Result<Tensor> {
+                self.run(x, Some(s))
+            }
+            fn parameters(&self) -> Vec<Tensor> {
+                self.layers.parameters()
+            }
+            fn named_parameters(&self) -> Vec<(String, Tensor)> {
+                self.layers.named_parameters()
+            }
+            fn named_buffers(&self) -> Vec<(String, Tensor)> {
+                self.layers.named_buffers()
+            }
+            fn named_children(&self) -> Vec<(String, &dyn Module)> {
+                self.layers.named_children()
+            }
+            fn named_mode_states(&self) -> Vec<(String, bool)> {
+                self.layers.named_mode_states()
+            }
+            fn load_mode_states(&mut self, s: &[(String, bool)]) -> Result<()> {
+                self.layers.load_mode_states(s)
+            }
+            fn train(&mut self) {
+                self.layers.train()
+            }
+            fn eval(&mut self) {
+                self.layers.eval()
+            }
+            fn is_training(&self) -> bool {
+                self.layers.is_training()
+            }
+        }
+    };
+}
+
 mod ottt_vgg;
 mod residual;
 pub use ottt_vgg::{OtttVggConfig, OtttVggLayout};
@@ -48,6 +88,19 @@ fn initialize(net: Sequential, mode: Initialization, rng: &mut Rng) -> Result<Se
 fn invalid() -> Error {
     Error::InvalidArgument("invalid spiking model configuration or input".into())
 }
+fn apply_named(
+    layers: &Sequential,
+    state: Option<&FunctionalState<'_>>,
+    name: &str,
+    input: &Tensor,
+) -> Result<Tensor> {
+    let layer = layers.get_named(name).ok_or_else(invalid)?;
+    match state {
+        Some(s) => layer.forward_with_state(input, &s.child(name)),
+        None => layer.forward(input),
+    }
+}
+
 fn product(dims: &[usize]) -> Result<usize> {
     dims.iter()
         .try_fold(1usize, |a, &b| a.checked_mul(b))

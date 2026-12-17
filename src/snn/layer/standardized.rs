@@ -31,6 +31,10 @@ impl WsConv2d {
 }
 
 impl<M: Module> WeightStandardized<M> {
+    pub fn eps(&self) -> f64 {
+        self.eps
+    }
+
     fn build(module: M, gain: bool, eps: f64) -> Result<Self> {
         let w = module
             .named_parameters()

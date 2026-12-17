@@ -224,3 +224,33 @@ fn partial_topk_matches_full_stable_order_and_gathers_gradients() -> Result<()> 
     assert!(train::predict_topk(&mut Identity, &scores, 2, 3).is_err());
     Ok(())
 }
+
+#[test]
+fn first_extrema_inference_preserves_nan_order_signed_zero_and_view_shape() -> Result<()> {
+    for dtype in [DType::F32, DType::F64] {
+        let x = Tensor::new_with_dtype(
+            vec![-0., 2., f64::NAN, 1., 0., f64::NAN, 4., 7., 0., 9., 0., -1.],
+            vec![3, 2, 2],
+            dtype,
+        )?;
+        x.set_requires_grad(true)?;
+        for view in [x.clone(), x.transpose(0, 1)?] {
+            for dim in [0, -2] {
+                for keep in [false, true] {
+                    for op in [Tensor::max_first, Tensor::min_first] {
+                        let expected = op(&view, dim, keep)?;
+                        let y = no_grad(|| op(&view, dim, keep))?;
+                        assert_eq!(y.shape(), expected.shape());
+                        assert_eq!(y.dtype(), dtype);
+                        assert!(!y.requires_grad());
+                        for (a, b) in y.data().into_iter().zip(expected.data()) {
+                            assert_eq!(a.to_bits(), b.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(no_grad(|| x.max_first(3, false)).is_err());
+    }
+    Ok(())
+}

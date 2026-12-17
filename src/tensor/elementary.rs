@@ -32,6 +32,83 @@ fn atan2_reciprocal(x: &Tensor) -> Result<Tensor> {
     .map(|out| out.with_graph_backward(move |g| Ok(vec![g.div(&input.square()?)?.neg()?])))
 }
 
+// Inputs have already been promoted. Read matching layouts in logical order
+// without materializing index maps or widened copies of the F32 operands.
+fn visit_pair(
+    a: &Tensor,
+    b: &Tensor,
+    count: usize,
+    indices: &[BinaryIndices; 2],
+    visit: impl FnMut(usize, usize, usize, f64, f64),
+) {
+    fn walk<T: Copy + Into<f64>>(
+        x: &[T],
+        y: &[T],
+        count: usize,
+        [am, bm]: &[BinaryIndices; 2],
+        mut visit: impl FnMut(usize, usize, usize, f64, f64),
+    ) {
+        if matches!((am, bm), (BinaryIndices::Linear, BinaryIndices::Linear)) {
+            for (i, (&x, &y)) in x.iter().zip(y).take(count).enumerate() {
+                visit(i, i, i, x.into(), y.into());
+            }
+        } else {
+            for p in 0..count {
+                let (i, j) = (am.at(p), bm.at(p));
+                visit(p, i, j, x[i].into(), y[j].into());
+            }
+        }
+    }
+    if a.dtype() == DType::F32 {
+        a.with_f32_data(|x| b.with_f32_data(|y| walk(x, y, count, indices, visit)))
+    } else {
+        a.with_f64_data(|x| b.with_f64_data(|y| walk(x, y, count, indices, visit)))
+    }
+}
+
+pub(super) fn floating_binary(
+    a: Tensor,
+    b: Tensor,
+    evaluate: impl Fn(f64, f64) -> f64,
+    derivative: impl Fn(f64, f64, f64) -> (f64, f64) + 'static,
+    finish: impl Fn(f64) -> f64 + 'static,
+) -> Result<Tensor> {
+    let dtype = a.dtype();
+    let shape = broadcast_shape(a.shape_ref(), b.shape_ref())?;
+    let count = logical_len(&shape);
+    let indices = [&a, &b].map(|x| BinaryIndices::new(&shape, x.shape_ref(), count));
+    let out = if dtype == DType::F32 {
+        let mut values = Vec::with_capacity(count);
+        visit_pair(&a, &b, count, &indices, |_, _, _, x, y| {
+            values.push(evaluate(x, y) as f32)
+        });
+        Tensor::from_f32_values(values, shape)?
+    } else {
+        let mut values = Vec::with_capacity(count);
+        visit_pair(&a, &b, count, &indices, |_, _, _, x, y| {
+            values.push(evaluate(x, y))
+        });
+        Tensor::new_with_dtype(values, shape, dtype)?
+    };
+    if !is_grad_enabled() || (!a.requires_grad() && !b.requires_grad()) {
+        return Ok(out);
+    }
+    // The engine checks both parent versions before invoking the VJP.
+    Ok(out.with_backward(vec![a.clone(), b.clone()], move |g| {
+        let mut da = vec![0.; a.numel()];
+        let mut db = vec![0.; b.numel()];
+        visit_pair(&a, &b, count, &indices, |p, i, j, x, y| {
+            let (dx, dy) = derivative(x, y, g[p]);
+            da[i] += dx;
+            db[j] += dy;
+        });
+        for value in da.iter_mut().chain(&mut db) {
+            *value = finish(*value);
+        }
+        Ok(vec![da, db])
+    }))
+}
+
 fn binary_elementary(a: &Tensor, b: &Tensor, hypot: bool) -> Result<Tensor> {
     if a.dtype() == DType::Bool
         || b.dtype() == DType::Bool
@@ -49,51 +126,34 @@ fn binary_elementary(a: &Tensor, b: &Tensor, hypot: bool) -> Result<Tensor> {
     };
     let a = a.to_dtype(dtype)?;
     let b = b.to_dtype(dtype)?;
-    let shape = broadcast_shape(&a.shape(), &b.shape())?;
-    let am = broadcast_map(&shape, &a.shape());
-    let bm = broadcast_map(&shape, &b.shape());
-    let av = a.data();
-    let bv = b.data();
-    let data = am
-        .iter()
-        .zip(&bm)
-        .map(|(&i, &j)| {
-            if hypot {
-                av[i].hypot(bv[j])
-            } else {
-                av[i].atan2(bv[j])
-            }
-        })
-        .collect();
     let ga = a.clone();
     let gb = b.clone();
-    Tensor::operation_with_dtype(data, shape, dtype, vec![a, b], move |g| {
-        let mut da = vec![0.; av.len()];
-        let mut db = vec![0.; bv.len()];
-        for ((&i, &j), &seed) in am.iter().zip(&bm).zip(g) {
+    floating_binary(
+        a,
+        b,
+        |x, y| if hypot { x.hypot(y) } else { x.atan2(y) },
+        move |x, y, seed| {
             if hypot {
-                let norm = rounded(av[i].hypot(bv[j]), dtype);
-                da[i] += rounded(seed * rounded(av[i] / norm, dtype), dtype);
-                db[j] += rounded(seed * rounded(bv[j] / norm, dtype), dtype);
+                let norm = rounded(x.hypot(y), dtype);
+                (
+                    rounded(seed * rounded(x / norm, dtype), dtype),
+                    rounded(seed * rounded(y / norm, dtype), dtype),
+                )
             } else {
-                let radius = rounded(
-                    rounded(av[i] * av[i], dtype) + rounded(bv[j] * bv[j], dtype),
-                    dtype,
-                );
+                let radius = rounded(rounded(x * x, dtype) + rounded(y * y, dtype), dtype);
                 let reciprocal = if radius == 0. {
                     0.
                 } else {
                     rounded(1. / radius, dtype)
                 };
-                da[i] += rounded(rounded(seed * bv[j], dtype) * reciprocal, dtype);
-                db[j] -= rounded(rounded(seed * av[i], dtype) * reciprocal, dtype);
+                (
+                    rounded(rounded(seed * y, dtype) * reciprocal, dtype),
+                    -rounded(rounded(seed * x, dtype) * reciprocal, dtype),
+                )
             }
-        }
-        for value in da.iter_mut().chain(&mut db) {
-            *value = rounded(*value, dtype);
-        }
-        Ok(vec![da, db])
-    })
+        },
+        move |x| rounded(x, dtype),
+    )
     .map(|out| {
         out.with_graph_backward(move |g| {
             let (da, db) = if hypot {

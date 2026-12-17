@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = {"README.md", "README.en.md", "LICENSE", "rust-toolchain.toml"}
-LIBRARY = {"docs/mamba3.md", "examples/mamba3.rs", "docs/snn-conversion.md", "docs/snn-events.md", "docs/snn-stats.md",
+LIBRARY = {"docs/gpu-coverage.md", "docs/gpu.md", "docs/mamba3.md", "examples/mamba3.rs", "docs/snn-conversion.md", "docs/snn-events.md", "docs/snn-stats.md",
            "docs/real-world.md", "docs/real-sequences.md", "docs/real-spikes.md", "docs/real-results.json",
            "examples/real_vision.rs", "examples/real_tabular.rs", "examples/real_tabular/cells.rs",
            "examples/real_spikes.rs", "examples/real_sequences.rs", "packaging/fashion_mnist.py",
@@ -26,7 +26,7 @@ LIBRARY = {"docs/mamba3.md", "examples/mamba3.rs", "docs/snn-conversion.md", "do
 SOURCE_TOOLS = {
     "cli/Cargo.toml", "cli/build.rs", "packaging/standalone.rs",
     "packaging/source.py", "packaging/fashion_mnist.py", "packaging/linux/build.sh", "packaging/windows/build.py",
-    "tools/check_source_quickstart.py", "tools/compare_cpu_models.py",
+    "tools/check_source_quickstart.py", "tools/compare_cpu_models.py", "tools/compare_devices.py",
     "tools/check_distribution.py", "tools/check_packaged_weights.py", "tools/check_weight_interop.py",
 }
 
@@ -71,6 +71,12 @@ def source_files():
     members = set(metadata["workspace_members"])
     files = GUIDES | LIBRARY | SOURCE_TOOLS | {"Cargo.lock"} | tutorial_files() | rust_files("cli/template") | dataset_files()
     files.update(regression_files() | rust_files("examples"))
+    # Keep the optional GPU workspace in source archives only.
+    gpu = Path("crates/xiyiml-gpu")
+    files.update((gpu / name).as_posix() for name in ("Cargo.toml", "Cargo.lock"))
+    for directory in ("src", "examples", "tests"):
+        files.update(rust_files(gpu / directory))
+    files.update(p.relative_to(ROOT).as_posix() for p in (ROOT / gpu / "src").rglob("*.wgsl"))
     for package in metadata["packages"]:
         if package["id"] in members:
             manifest = Path(package["manifest_path"]).relative_to(ROOT)

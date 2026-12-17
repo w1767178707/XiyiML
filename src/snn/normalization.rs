@@ -1,7 +1,7 @@
 //! Temporal normalization. Module forwards are batch-first, explicit methods time-first.
 use super::{Neuron, NeuronConfig, Reset};
 use crate::{
-    Error, Result, Tensor,
+    DType, Error, Result, Tensor,
     func::FunctionalState,
     nn::{
         BatchNorm1d, Module,
@@ -21,14 +21,16 @@ fn invalid() -> Error {
 fn finite(t: &Tensor) -> bool {
     t.data().iter().all(|v| v.is_finite())
 }
-fn shape(x: &Tensor, c: usize) -> Result<usize> {
+fn dimensions(x: &Tensor, c: usize) -> Result<Vec<usize>> {
     let s = x.shape();
-    if !(3..=6).contains(&s.len())
-        || s[2] != c
-        || s.contains(&0)
-        || !x.dtype().is_floating()
-        || !finite(x)
-    {
+    if !(3..=6).contains(&s.len()) || s[2] != c || s.contains(&0) || !x.dtype().is_floating() {
+        return Err(invalid());
+    }
+    Ok(s)
+}
+fn shape(x: &Tensor, c: usize) -> Result<usize> {
+    let s = dimensions(x, c)?;
+    if !finite(x) {
         return Err(invalid());
     }
     Ok(s[0])
@@ -112,8 +114,8 @@ impl Norm {
                 return Err(invalid());
             }
             Some(Stats {
-                mean: mean.copy(),
-                var: var.copy(),
+                mean: if training { mean.copy() } else { mean.clone() },
+                var: if training { var.copy() } else { var.clone() },
                 count: count.data_i64()?[0],
                 dest: [mean, var, count],
             })
@@ -184,6 +186,87 @@ impl Stage {
     }
 }
 
+fn direct_eval(x: &Tensor, training: bool, norm: &Norm) -> bool {
+    !training
+        && norm.cfg.track_running_stats
+        && !crate::is_grad_enabled()
+        && matches!(x.dtype(), DType::F32 | DType::F64)
+}
+
+// Preserve each dtype's rounding between subtraction, division and affine operations.
+fn eval_sequence(x: &Tensor, norms: &[Norm], scale: Option<&Tensor>) -> Result<Tensor> {
+    let c = norms[0].bn.num_features();
+    let shape = dimensions(x, c)?;
+    let (time, batch) = (shape[0], shape[1]);
+    let gains = scale.map(Tensor::data);
+    let mut params = Vec::with_capacity(norms.len() * c);
+    for norm in norms {
+        let stage = norm.stage(None, false)?;
+        let stats = stage.stats.ok_or_else(invalid)?;
+        for p in [&stats.mean, &stats.var]
+            .into_iter()
+            .chain(stage.weight.iter())
+            .chain(stage.bias.iter())
+        {
+            if p.dtype() != x.dtype() || p.shape() != [c] {
+                return Err(invalid());
+            }
+        }
+        let mean = stats.mean.data();
+        let std = stats.var.add_scalar(norm.cfg.eps)?.sqrt()?.data();
+        let weight = stage.weight.map(|t| t.data());
+        let bias = stage.bias.map(|t| t.data());
+        for j in 0..c {
+            params.push((
+                mean[j],
+                std[j],
+                weight
+                    .as_ref()
+                    .map(|v| (v[j], bias.as_ref().map_or(0., |v| v[j]))),
+            ));
+        }
+    }
+    let swapped = x.transpose(0, 1)?;
+    let batch_first = !x.is_contiguous() && swapped.is_contiguous();
+    let source = if batch_first { &swapped } else { x };
+    let spatial = x.numel() / (batch * time * c);
+    macro_rules! kernel {
+        ($ty:ty) => {
+            |values: &mut [$ty]| {
+                for (i, frame) in values.chunks_exact_mut(c * spatial).enumerate() {
+                    let t = if batch_first { i % time } else { i / batch };
+                    let offset = if gains.is_some() { 0 } else { t * c };
+                    let gain = gains.as_ref().map_or(1., |v| v[t]) as $ty;
+                    for (slice, &(mean, std, affine)) in
+                        frame.chunks_exact_mut(spatial).zip(&params[offset..])
+                    {
+                        let normalize = |v: $ty| (v - mean as $ty) / std as $ty;
+                        if let Some((w, b)) = affine {
+                            for v in slice {
+                                *v = (normalize(*v) * w as $ty + b as $ty) * gain;
+                            }
+                        } else {
+                            for v in slice {
+                                *v = normalize(*v) * gain;
+                            }
+                        }
+                    }
+                }
+                if !values.iter().fold(true, |ok, v| ok & v.is_finite()) {
+                    return Err(invalid());
+                }
+                Ok(())
+            }
+        };
+    }
+    let out = source.cpu_map_detached(kernel!(f32), kernel!(f64))?;
+    if batch_first {
+        out.transpose(0, 1)
+    } else {
+        Ok(out)
+    }
+}
+
 fn checked_steps(t: usize, c: usize) -> Result<()> {
     if t == 0
         || c == 0
@@ -203,6 +286,11 @@ pub struct TemporalEffectiveBatchNorm {
     training: bool,
 }
 impl TemporalEffectiveBatchNorm {
+    /// Number of channels and normalization settings.
+    pub fn config(&self) -> (usize, TemporalNormConfig) {
+        (self.norm.bn.num_features(), self.norm.cfg)
+    }
+
     pub fn new(steps: usize, channels: usize) -> Result<Self> {
         Self::with_config(steps, channels, Default::default())
     }
@@ -218,9 +306,15 @@ impl TemporalEffectiveBatchNorm {
         self.run(x, None)
     }
     fn run(&self, x: &Tensor, s: Option<&FunctionalState<'_>>) -> Result<Tensor> {
-        let steps = shape(x, self.norm.bn.num_features())?;
+        let steps = dimensions(x, self.norm.bn.num_features())?[0];
         let scale = get(s, "scale", &self.scale, false)?;
         if scale.shape() != [steps] || scale.dtype() != x.dtype() {
+            return Err(invalid());
+        }
+        if s.is_none() && direct_eval(x, self.training, &self.norm) {
+            return eval_sequence(x, std::slice::from_ref(&self.norm), Some(&scale));
+        }
+        if !finite(x) {
             return Err(invalid());
         }
         let mut bn = self.norm.stage(s, self.training)?;
@@ -292,6 +386,12 @@ pub struct BatchNormThroughTime {
     training: bool,
 }
 impl BatchNormThroughTime {
+    /// Maximum sequence length, channels and normalization settings.
+    pub fn config(&self) -> (usize, usize, TemporalNormConfig) {
+        let first = &self.norms[0];
+        (self.norms.len(), first.bn.num_features(), first.cfg)
+    }
+
     pub fn new(steps: usize, channels: usize) -> Result<Self> {
         Self::with_config(steps, channels, Default::default())
     }
@@ -328,11 +428,17 @@ impl BatchNormThroughTime {
         self.multi_step(&x.unsqueeze(0)?)?.squeeze(Some(0))
     }
     fn run(&self, x: &Tensor, start: usize, s: Option<&FunctionalState<'_>>) -> Result<Tensor> {
-        let t = shape(x, self.norms[0].bn.num_features())?;
+        let t = dimensions(x, self.norms[0].bn.num_features())?[0];
         if start
             .checked_add(t)
             .is_none_or(|end| end > self.norms.len())
         {
+            return Err(invalid());
+        }
+        if s.is_none() && direct_eval(x, self.training, &self.norms[0]) {
+            return eval_sequence(x, &self.norms[start..start + t], None);
+        }
+        if !finite(x) {
             return Err(invalid());
         }
         let mut stages = Vec::with_capacity(t);

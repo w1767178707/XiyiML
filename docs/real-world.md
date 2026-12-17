@@ -24,27 +24,27 @@ Set `--data` to relocate the input cache. The default is `data`. A single `pytho
 
 ## 留出集实测 · Held-out results
 
-Windows x86-64 · Intel Core i7-12700H · Rust 1.100.1 · release · 1 CPU thread · LTO off · 8 codegen units
+XiyiML v0.1.4-alpha · Windows x86-64 · Intel Core i7-12700H · Rust 1.100.1 · release · 1 CPU thread · ThinLTO · 1 codegen unit
 
 | 数据与任务 / Data and task | 网络 / Model | 训练 / 测试目标 · Train / test | 轮数 / Epochs | 测试结果 / Held-out metric | 训练秒 / Train s |
 |---|---|---:|---:|---|---:|
-| Fashion-MNIST 衣物分类 / Clothing | CNN | 60,000 / 10,000 | 4 | 87.57% | 15.154 |
-| Fashion-MNIST 行带分类 / Image strips | PLIF | 60,000 / 10,000 | 5 | 84.07% | 13.515 |
-| SEMEION 去噪 / Denoising | Autoencoder | 1,274 / 319 | 45 | MSE 0.198925 → 0.117293 | 3.427 |
-| SEMEION 数字识别 / Digits | IF | 1,274 / 319 | 20 | 91.54% | 0.720 |
-| Airfoil 噪声回归 / Noise | MLP | 1,191 / 312 | 100 | MAE 1.69416 dB, RMSE 2.31755 dB | 0.100 |
-| Seeds 籽粒三分类 / Wheat variety | MLP | 168 / 42 | 60 | 92.86%, macro F1 0.9129 | 0.011 |
-| Skin 颜色二分类 / Pixel labels | MLP | 196,835 / 48,222 | 5 | 99.89%, macro F1 0.9983 | 0.491 |
-| AirPassengers 客流预测 / Passengers | Mamba-3 | 96 / 24 | 36 | MAE 15.382 千人 / thousand | 0.184 |
-| ItalyPowerDemand 用电时序 / Demand | GRU | 67 / 1,029 | 25 | 96.40% | 0.050 |
-| SMS 垃圾短信 / Spam | Transformer | 4,513 / 1,061 | 5 | 97.36%, spam F1 0.8978 | 3.966 |
-| Alice 字符语言建模 / Next character | LSTM | 132,657 / 11,683 | 3 | perplexity 10.6867 | 4.369 |
-| Melbourne 最低气温 / Daily low | LIF | 2,906 / 730 | 15 | MAE 1.737 °C | 0.614 |
-| SHD 脉冲语音 / Spoken digits | PLIF | 8,156 / 2,264 | 12 | 79.33% | 7.072 |
+| Fashion-MNIST 衣物分类 / Clothing | CNN | 60,000 / 10,000 | 4 | 87.57% | 6.089 |
+| Fashion-MNIST 行带分类 / Image strips | PLIF | 60,000 / 10,000 | 5 | 84.07% | 9.232 |
+| SEMEION 去噪 / Denoising | Autoencoder | 1,274 / 319 | 45 | MSE 0.198925 → 0.117293 | 1.721 |
+| SEMEION 数字识别 / Digits | IF | 1,274 / 319 | 20 | 91.54% | 0.434 |
+| Airfoil 噪声回归 / Noise | MLP | 1,191 / 312 | 100 | MAE 1.69416 dB, RMSE 2.31755 dB | 0.077 |
+| Seeds 籽粒三分类 / Wheat variety | MLP | 168 / 42 | 60 | 92.86%, macro F1 0.9129 | 0.009 |
+| Skin 颜色二分类 / Pixel labels | MLP | 196,835 / 48,222 | 5 | 99.89%, macro F1 0.9983 | 0.457 |
+| AirPassengers 客流预测 / Passengers | Mamba-3 | 96 / 24 | 36 | MAE 15.382 千人 / thousand | 0.119 |
+| ItalyPowerDemand 用电时序 / Demand | GRU | 67 / 1,029 | 25 | 96.40% | 0.037 |
+| SMS 垃圾短信 / Spam | Transformer | 4,513 / 1,061 | 5 | 97.36%, spam F1 0.8978 | 2.791 |
+| Alice 字符语言建模 / Next character | LSTM | 132,657 / 11,683 | 3 | perplexity 10.6867 | 2.848 |
+| Melbourne 最低气温 / Daily low | LIF | 2,906 / 730 | 15 | MAE 1.737 °C | 0.377 |
+| SHD 脉冲语音 / Spoken digits | PLIF | 8,156 / 2,264 | 12 | 79.33% | 5.329 |
 
-训练时间来自一次整套执行，各任务的训练循环单独计时。编译、下载和测试耗时单列或排除。独立指南给出另一次运行的计时。后台负载、指令集、编译参数和浮点舍入都会改变耗时或权重哈希。复现时先核对样本数、损失和留出指标，再在相同环境下比较权重哈希。
+表中记录各个示例一次训练循环的时间，不含下载、编译与独立复评。43 份权重在训练结束与独立复评后的 SHA-256 一致。复现时先核对数据划分、样本数和留出指标。构建参数和浮点舍入可能影响权重哈希。
 
-Training times come from one suite run. They exclude compilation, downloads and held-out scoring. Individual guides report separate runs. Background load, architecture and floating-point rounding can affect timing or binary identity. Match sample counts, loss and metrics first, then compare weight hashes on the same setup.
+The training columns cover one run of each loop, excluding downloads, compilation and separate evaluation. All 43 weight files retained the same SHA-256 digest after independent evaluation. Check the split, sample counts and held-out metrics first. Build settings and floating-point rounding can affect the weight hashes.
 
 ## 视觉 · Vision
 

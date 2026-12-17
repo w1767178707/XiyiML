@@ -431,9 +431,6 @@ impl<M: Module> Module for Monitored<M> {
     fn visit_step_children(&mut self, visit: &mut dyn FnMut(&mut dyn Module)) {
         visit(&mut self.module)
     }
-    fn temporal_memory(&self) -> Option<&dyn nn::TemporalMemory> {
-        self.module.temporal_memory()
-    }
     fn set_step_mode(&mut self, mode: nn::StepMode) {
         self.module.set_step_mode(mode)
     }
@@ -450,54 +447,7 @@ impl<M: Module> Module for Monitored<M> {
     fn forward_with_state(&self, x: &Tensor, s: &FunctionalState<'_>) -> Result<Tensor> {
         self.module.forward_with_state(x, s)
     }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.module.parameters()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.module.named_parameters()
-    }
-    fn named_buffers(&self) -> Vec<(String, Tensor)> {
-        self.module.named_buffers()
-    }
-    fn named_children(&self) -> Vec<(String, &dyn Module)> {
-        self.module.named_children()
-    }
-    fn validate_initialized(&self) -> Result<()> {
-        self.module.validate_initialized()
-    }
-    fn apply_dtype_preference(&self, d: DType) -> Result<()> {
-        self.module.apply_dtype_preference(d)
-    }
-    fn validate_state_dict(&self, s: &BTreeMap<String, Tensor>) -> Result<()> {
-        self.module.validate_state_dict(s)
-    }
-    fn rng_states(&self) -> Vec<(String, RngState)> {
-        self.module.rng_states()
-    }
-    fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
-        self.module.load_rng_states(s)
-    }
-    fn named_mode_states(&self) -> Vec<(String, bool)> {
-        self.module.named_mode_states()
-    }
-    fn load_mode_states(&mut self, s: &[(String, bool)]) -> Result<()> {
-        self.module.load_mode_states(s)
-    }
-    fn train(&mut self) {
-        self.module.train()
-    }
-    fn eval(&mut self) {
-        self.module.eval()
-    }
-    fn is_training(&self) -> bool {
-        self.module.is_training()
-    }
-    fn training_process_group(&self) -> Option<&nn::CpuProcessGroup> {
-        self.module.training_process_group()
-    }
-    fn synchronize_training_gradients(&self) -> Result<()> {
-        self.module.synchronize_training_gradients()
-    }
+    super::layer::delegate_module_state!();
 }
 
 #[cfg(test)]

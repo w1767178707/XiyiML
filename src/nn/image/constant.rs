@@ -61,8 +61,17 @@ impl Window {
         }
     }
     fn copy<T: Copy>(&self, from: &[T], count: usize, fill: T) -> Vec<T> {
+        let mut out = vec![fill; count];
+        self.write(from, &mut out);
+        out
+    }
+    fn write<T: Copy>(&self, from: &[T], out: &mut [T]) {
         fn rows<T: Copy>(axes: &[Axis], x: &[T], y: &mut [T], block: usize) {
-            if let Some((a, rest)) = axes.split_last() {
+            if let [a] = axes {
+                for i in 0..a.count {
+                    y[i * a.output..][..block].copy_from_slice(&x[i * a.input..][..block]);
+                }
+            } else if let Some((a, rest)) = axes.split_last() {
                 for i in 0..a.count {
                     rows(rest, &x[i * a.input..], &mut y[i * a.output..], block);
                 }
@@ -70,7 +79,6 @@ impl Window {
                 y[..block].copy_from_slice(&x[..block]);
             }
         }
-        let mut out = vec![fill; count];
         if self.block > 0 {
             rows(
                 &self.axes,
@@ -79,7 +87,6 @@ impl Window {
                 self.block,
             );
         }
-        out
     }
 }
 pub(super) fn pad(
@@ -95,10 +102,10 @@ pub(super) fn pad(
     let mut window = Window::new(&input.shape(), &output, starts, left, cropped);
     let y = match input.dtype() {
         DType::F64 => Tensor::new(input.with_f64_data(|v| window.copy(v, n, fill)), output)?,
-        DType::F32 => Tensor::from_f32_values(
-            input.with_f32_data(|v| window.copy(v, n, fill as f32)),
-            output,
-        )?,
+        DType::F32 => Tensor::cpu_f32_destination(output, |out| {
+            out.fill(fill as f32);
+            input.with_f32_data(|v| window.write(v, out));
+        })?,
         DType::F16 => Tensor::from_f16_bits(
             window.copy(&input.data_f16_bits()?, n, half::encode(fill, false)),
             output,

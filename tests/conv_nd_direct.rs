@@ -1,8 +1,31 @@
 use xiyiml::{
     DType, Result, Tensor,
-    nn::{ConvNd, ConvNdConfig, Module},
+    nn::{ConvNd, ConvNdConfig, LazyConv2d, LazyConvConfig, LazyConvTranspose2d, Module},
     random::Rng,
 };
+
+#[test]
+fn output_padding_requires_transpose_in_eager_and_lazy_layers() -> Result<()> {
+    let mut cfg = ConvNdConfig::new(4, 4, [3, 3]);
+    cfg.stride = vec![2, 2];
+    cfg.output_padding = vec![1, 0];
+    let mut rng = Rng::new(7);
+    let before = rng.snapshot();
+    assert!(ConvNd::new(cfg.clone(), &mut rng).is_err());
+    assert_eq!(before, rng.snapshot());
+    cfg.transposed = true;
+    let x = Tensor::ones(&[1, 4, 3, 3])?;
+    let expected = ConvNd::new(cfg, &mut rng)?.forward(&x)?;
+    assert_eq!(expected.shape(), [1, 4, 8, 7]);
+
+    let mut lazy = LazyConvConfig::new(4, [3, 3]);
+    lazy.stride = [2, 2];
+    lazy.output_padding = [1, 0];
+    assert!(LazyConv2d::new(lazy.clone(), 7).is_err());
+    let actual = LazyConvTranspose2d::new(lazy, 7)?.forward(&x)?;
+    assert_eq!(actual.shape(), expected.shape());
+    Ok(())
+}
 
 fn coordinates(mut offset: usize, shape: &[usize]) -> Vec<usize> {
     let mut result = vec![0; shape.len()];

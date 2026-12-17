@@ -1,4 +1,4 @@
-//! Single-thread CPU classification operators. Run the same driver against
+//! CPU classification operators. Run the same driver against
 //! each revision. Tensor creation and example verification are outside timing.
 use std::{hint::black_box, time::Instant};
 use xiyiml::{DType, Result, Tensor, loss, no_grad};

@@ -169,6 +169,19 @@ impl EmbeddingBag {
         self.max_norm = Some((max_norm, norm_type));
         Ok(self)
     }
+    pub fn options(&self) -> EmbeddingBagOptions {
+        EmbeddingBagOptions {
+            mode: self.mode,
+            padding_idx: self.padding.map(|i| i as isize),
+            include_last_offset: self.include_last_offset,
+            scale_grad_by_freq: self.scale_grad_by_freq,
+        }
+    }
+
+    pub fn norm_limit(&self) -> Option<(f64, f64)> {
+        self.max_norm
+    }
+
     /// 1D IDs require 1D I64 offsets; 2D IDs use rows as bags and forbid offsets.
     /// With include_last_offset, the final offset must equal the number of IDs.
     /// Per-sample weights match the ID shape and are supported only for sum bags.

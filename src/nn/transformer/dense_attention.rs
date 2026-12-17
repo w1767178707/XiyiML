@@ -1,7 +1,9 @@
 //! Dense and grouped-query attention heads with a fused first-order VJP.
-//! The training tape holds a single probability matrix. Inference reuses bounded per-head scratch space.
+//! Long F32 heads recompute probabilities in blocks during backward.
+mod checkpoint;
 mod tile;
-use tile::{backward_four, four_dots, four_weighted, full_dots};
+mod wide;
+use tile::{backward_tiles, four_dots, four_weighted, full_dots};
 
 use super::{
     attention_probabilities_with_options,
@@ -129,16 +131,29 @@ pub(super) fn short_unmasked_f32(q: &[f64], k: &[f64], v: &[f64], out: &mut [f64
 
 /// Consecutive lanes are independent keys, so the compiler can vectorize a
 /// dot product without reassociating its ordered feature reduction.
-fn pack_rows(rows: &[f64], features: usize, packed: &mut [f64]) {
+fn pack_rows(rows: &[impl Copy + Into<f64>], features: usize, packed: &mut [f64]) {
     for (group, dest) in rows
         .chunks(8 * features)
         .zip(packed.chunks_exact_mut(8 * features))
     {
         for (lane, row) in group.chunks_exact(features).enumerate() {
             for (&x, tile) in row.iter().zip(dest.as_chunks_mut::<8>().0) {
-                tile[lane] = x;
+                tile[lane] = x.into();
             }
         }
+    }
+}
+
+// Eight contiguous features per key form a streaming panel for both P·V
+// in the forward pass and dS·K in the backward pass.
+fn pack_columns(rows: &[f32], features: usize, packed: &mut Vec<[f64; 8]>) {
+    packed.clear();
+    packed.reserve_exact(rows.len() / 8);
+    for col in (0..features).step_by(8) {
+        packed.extend(rows.chunks_exact(features).map(|row| {
+            let block: &[f32; 8] = row[col..col + 8].try_into().unwrap();
+            block.map(f64::from)
+        }));
     }
 }
 
@@ -242,6 +257,44 @@ impl Layout {
         })
     }
 
+    // Scan valid logits while scaling them. The common finite range can
+    // skip the mask checks and writes to the unused score suffix.
+    fn f32_probabilities(
+        self,
+        scores: &mut [f64],
+        probs: &mut [f64],
+        mask: Option<(&RowMask, usize)>,
+        row: usize,
+    ) {
+        let valid = self.allowed(row);
+        let round = |v: f64| f64::from(v as f32);
+        let mut bounded = mask.is_none() && valid != 0;
+        // For a scale exactly representable as F32, the widened product is
+        // exact in F64. Round at the same two points with fewer conversions.
+        let scale = self.scale as f32;
+        if f64::from(scale) == self.scale {
+            for x in &mut scores[..valid] {
+                *x = f64::from((*x as f32) * scale);
+                bounded &= x.abs() <= 4.0;
+            }
+        } else {
+            for x in &mut scores[..valid] {
+                *x = round(round(*x) * self.scale);
+                bounded &= x.abs() <= 4.0;
+            }
+        }
+        if bounded {
+            bounded_probabilities::<false>(&scores[..valid], &mut probs[..valid]);
+            probs[valid..].fill(0.);
+            return;
+        }
+        if let Some((mask, base)) = mask {
+            mask.add(base, row, &mut scores[..valid], &round);
+        }
+        scores[valid..].fill(f64::NEG_INFINITY);
+        probabilities(scores, probs, valid, self.dtype);
+    }
+
     fn forward(
         self,
         q: &Tensor,
@@ -259,7 +312,36 @@ impl Layout {
             .map(|m| RowMask::new(m, &shape, self.dtype))
             .transpose()?;
         shape[n - 1] = self.values;
-        let mut output = vec![0.; crate::nn::checked_elements(&shape)?];
+        let elements = crate::nn::checked_elements(&shape)?;
+        let checkpoint = training && self.checkpoint_scores(q, k);
+        if (!training || checkpoint)
+            && self.dtype == DType::F32
+            && self.features >= 16
+            && self.values >= 16
+            && self.values.is_multiple_of(8)
+        {
+            if !checkpoint {
+                return Tensor::cpu_f32_destination(shape, |out| {
+                    self.wide_inference([q, k, v], row_mask.as_ref(), out);
+                });
+            }
+            let mut output = vec![0.; elements];
+            let heads = q.numel() / (self.queries * self.features);
+            crate::nn::checked_elements(&[heads, self.keys, self.features])?;
+            let copy = |t: &Tensor| t.with_f32_data(<[f32]>::to_vec);
+            let snapshots = [copy(q), copy(k), copy(v)];
+            self.wide_training(&snapshots, row_mask.as_ref(), &mut output);
+            let [q, k, v] = [q, k, v].map(Tensor::clone);
+            let graph_mask = mask.map(Tensor::copy);
+            return Tensor::operation_f32_with_graph(
+                output,
+                shape,
+                vec![q.clone(), k.clone(), v.clone()],
+                move |g| Ok(self.recompute_vjp(&snapshots, row_mask.as_ref(), g)),
+                move |g| self.graph_vjp([&q, &k, &v], graph_mask.as_ref(), options, g),
+            );
+        }
+        let mut output = vec![0.; elements];
         let heads = q.numel() / (self.queries * self.features);
         let count = if training {
             if self.group > 1 {
@@ -348,26 +430,34 @@ impl Layout {
                     self.backward(&query, &key, &value, &saved, g, |x| x)
                 })
             },
-            move |g| {
-                let k = self.repeated_heads(&k)?;
-                let v = self.repeated_heads(&v)?;
-                let p = attention_probabilities_with_options(&q, &k, graph_mask.as_ref(), options)?;
-                let dp = g.matmul(&v.transpose_dim(-2, -1)?)?;
-                let correction = dp.mul(&p)?.sum_axis(p.ndim() - 1, true)?;
-                let ds = p.mul(&dp.sub(&correction)?)?;
-                let ds = if let Some(offset) = self.causal {
-                    ds.tril(offset)?
-                } else {
-                    ds
-                };
-                let ds = ds.scale(self.scale)?;
-                Ok(vec![
-                    ds.matmul(&k)?,
-                    self.sum_group_tensor(ds.transpose_dim(-2, -1)?.matmul(&q)?)?,
-                    self.sum_group_tensor(p.transpose_dim(-2, -1)?.matmul(g)?)?,
-                ])
-            },
+            move |g| self.graph_vjp([&q, &k, &v], graph_mask.as_ref(), options, g),
         )
+    }
+
+    fn graph_vjp(
+        self,
+        [q, k, v]: [&Tensor; 3],
+        mask: Option<&Tensor>,
+        options: AttentionOptions,
+        g: &Tensor,
+    ) -> Result<Vec<Tensor>> {
+        let k = self.repeated_heads(k)?;
+        let v = self.repeated_heads(v)?;
+        let p = attention_probabilities_with_options(q, &k, mask, options)?;
+        let dp = g.matmul(&v.transpose_dim(-2, -1)?)?;
+        let correction = dp.mul(&p)?.sum_axis(p.ndim() - 1, true)?;
+        let ds = p.mul(&dp.sub(&correction)?)?;
+        let ds = if let Some(offset) = self.causal {
+            ds.tril(offset)?
+        } else {
+            ds
+        };
+        let ds = ds.scale(self.scale)?;
+        Ok(vec![
+            ds.matmul(&k)?,
+            self.sum_group_tensor(ds.transpose_dim(-2, -1)?.matmul(q)?)?,
+            self.sum_group_tensor(p.transpose_dim(-2, -1)?.matmul(g)?)?,
+        ])
     }
 
     fn value_vjp<T: Copy + Into<f64>>(self, probabilities: &[T], gradient: &[f64]) -> Vec<f64> {
@@ -534,16 +624,14 @@ impl Layout {
             std::thread::scope(|scope| {
                 let mut chunks = out.chunks_mut(step * per_head).enumerate();
                 // Let the caller process a head group while its peers run.
-                let local = if self.full_tile() {
+                let local = {
                     let (_, chunk) = chunks.next().unwrap();
                     let count = if saved.is_empty() {
                         0
                     } else {
                         chunk.len() / self.values * self.keys
                     };
-                    Some((chunk, saved.split_off_mut(..count).unwrap()))
-                } else {
-                    None
+                    (chunk, saved.split_off_mut(..count).unwrap())
                 };
                 for (i, chunk) in chunks {
                     let saved_count = if saved.is_empty() {
@@ -555,9 +643,7 @@ impl Layout {
                     let run = &run;
                     scope.spawn(move || run(i * step, chunk, tape));
                 }
-                if let Some((out, tape)) = local {
-                    run(0, out, tape);
-                }
+                run(0, local.0, local.1);
             });
         }
     }
@@ -630,14 +716,26 @@ impl Layout {
                         [&mut ds, &mut pv],
                     );
                 } else if tiled {
-                    backward_four::<8>(
-                        self,
-                        [queries, keys, &packed],
-                        [probs, grad],
-                        [dq, dk, dv],
-                        [&mut ds, &mut pv],
-                        &round,
-                    );
+                    for (i, (saved, out)) in probs
+                        .chunks_exact(4 * self.keys)
+                        .zip(dq.as_chunks_mut::<32>().0.iter_mut())
+                        .enumerate()
+                    {
+                        let start = i * 32;
+                        let block = Self {
+                            causal: self.causal.map(|x| x.saturating_add_unsigned(4 * i)),
+                            ..self
+                        };
+                        pv.copy_from_slice(saved);
+                        backward_tiles::<8>(
+                            block,
+                            [&queries[start..start + 32], keys, &packed],
+                            &grad[start..start + 32],
+                            [out, dk, dv],
+                            [&mut ds, &mut pv],
+                            &round,
+                        );
+                    }
                 }
                 let ds = &mut ds[..self.keys];
                 let pv = &mut pv[..self.keys];
@@ -671,18 +769,12 @@ impl Layout {
                     .zip(dk.chunks_mut(step * self.keys * self.features))
                     .zip(dv.chunks_mut(step * self.keys * self.values))
                     .enumerate();
-                let local = if self.full_tile() {
-                    chunks.next()
-                } else {
-                    None
-                };
+                let (_, ((dq, dk), dv)) = chunks.next().unwrap();
                 for (i, ((dq, dk), dv)) in chunks {
                     let run = &run;
                     scope.spawn(move || run(i * step, dq, dk, dv));
                 }
-                if let Some((_, ((dq, dk), dv))) = local {
-                    run(0, dq, dk, dv);
-                }
+                run(0, dq, dk, dv);
             });
         }
         vec![
@@ -780,17 +872,20 @@ fn bounded_probabilities<const MAY_BE_MASKED: bool>(row: &[f64], out: &mut [f64]
             power16 * power16
         }
     };
-    for (d, &v) in out.iter_mut().zip(row) {
-        *d = exponential(v);
-    }
-    let (blocks, tail) = out.as_chunks::<8>();
+    // Sum exactly the same eight lanes as before while they are in registers.
+    let (blocks, tail) = out.as_chunks_mut::<8>();
+    let (inputs, rem) = row.as_chunks::<8>();
     let mut partial = [0.; 8];
-    for block in blocks {
-        for (s, &v) in partial.iter_mut().zip(block) {
-            *s += v;
+    for (dst, src) in blocks.iter_mut().zip(inputs) {
+        for i in 0..8 {
+            dst[i] = exponential(src[i]);
+            partial[i] += dst[i];
         }
     }
-    let sum = partial.iter().chain(tail).sum::<f64>();
+    for (dst, &x) in tail.iter_mut().zip(rem) {
+        *dst = exponential(x);
+    }
+    let sum = partial.iter().chain(tail.iter()).sum::<f64>();
     if sum != 0.0 {
         let inv = 1.0 / sum;
         for p in out {
@@ -802,6 +897,37 @@ fn bounded_probabilities<const MAY_BE_MASKED: bool>(row: &[f64], out: &mut [f64]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_probabilities_match_two_pass_rounding_and_fallbacks() {
+        let layout = Layout {
+            group: 1,
+            queries: 12,
+            keys: 11,
+            features: 64,
+            values: 64,
+            scale: 0.125,
+            dtype: DType::F32,
+            causal: Some(-1),
+            bounded_causal: false,
+        };
+        for first in [32., 32.00001, f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            for valid in 0..=layout.keys {
+                let mut raw = [first, -32., 5.1, 0., -0., 1e-20, 2.3, 16.7, -9., 19., 3.];
+                let mut scaled = [f64::NEG_INFINITY; 11];
+                for (s, &x) in scaled[..valid].iter_mut().zip(&raw) {
+                    *s = f64::from((f64::from(x as f32) * layout.scale) as f32);
+                }
+                let mut expected = [0.; 11];
+                let mut actual = [f64::NAN; 11];
+                probabilities(&scaled, &mut expected, valid, layout.dtype);
+                layout.f32_probabilities(&mut raw, &mut actual, None, valid);
+                for (x, y) in actual.into_iter().zip(expected) {
+                    assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn finite_single_key_prefix_has_unit_probability() {

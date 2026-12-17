@@ -191,6 +191,15 @@ impl<M: Model<N>, const N: usize> StatefulNeuron<M, N> {
     pub fn model(&self) -> &M {
         &self.step.model
     }
+    pub fn solver(&self) -> Solver {
+        self.step.solver
+    }
+    pub fn surrogate(&self) -> Surrogate {
+        self.step.surrogate
+    }
+    pub fn detach_reset(&self) -> bool {
+        self.step.detach_reset
+    }
     pub fn substeps(&self) -> usize {
         self.step.substeps
     }

@@ -14,6 +14,9 @@ pub struct AlphaDropout {
     feature: bool,
 }
 impl AlphaDropout {
+    pub fn probability(&self) -> f64 {
+        self.probability
+    }
     pub fn new(probability: f64, seed: u64) -> Result<Self> {
         if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
             return Err(Error::InvalidArgument(
@@ -73,6 +76,9 @@ pub struct FeatureAlphaDropout {
     inner: AlphaDropout,
 }
 impl FeatureAlphaDropout {
+    pub fn probability(&self) -> f64 {
+        self.inner.probability()
+    }
     pub fn new(probability: f64, seed: u64) -> Result<Self> {
         let mut inner = AlphaDropout::new(probability, seed)?;
         inner.feature = true;

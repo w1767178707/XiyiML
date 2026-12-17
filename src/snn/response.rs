@@ -120,6 +120,21 @@ fn invalid() -> Error {
 }
 
 impl Srm {
+    pub fn resting(&self) -> f64 {
+        self.resting
+    }
+    pub fn threshold(&self) -> f64 {
+        self.threshold
+    }
+    pub fn absolute_refractory(&self) -> usize {
+        self.refractory
+    }
+    pub fn surrogate(&self) -> Surrogate {
+        self.surrogate
+    }
+    pub fn detach_reset(&self) -> bool {
+        self.detach_reset
+    }
     pub fn state(&self) -> Option<SrmState> {
         self.state.borrow().clone()
     }

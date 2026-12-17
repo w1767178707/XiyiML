@@ -248,6 +248,13 @@ pub struct PopulationEncoder {
     sampler: std::cell::RefCell<PoissonEncoder>,
 }
 impl PopulationEncoder {
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+    pub fn mode(&self) -> PopulationMode {
+        self.mode
+    }
+
     pub fn new(
         features: usize,
         population: usize,

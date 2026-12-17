@@ -82,6 +82,10 @@ pub struct RnnCell {
 }
 
 impl RnnCell {
+    pub fn options(&self) -> RnnOptions {
+        self.options
+    }
+
     pub fn new(input_size: usize, hidden_size: usize, rng: &mut Rng) -> Result<Self> {
         Self::with_options(input_size, hidden_size, RnnOptions::default(), rng)
     }

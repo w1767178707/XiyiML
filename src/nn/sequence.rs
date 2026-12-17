@@ -623,44 +623,17 @@ macro_rules! recurrent_wrapper {
                 self.forward_packed(input, initial)
             }
         }
-        impl Module for $name {
-            fn forward(&self, input: &Tensor) -> Result<Tensor> {
-                Ok(self.0.run(input, None, None)?.0)
-            }
-            fn parameters(&self) -> Vec<Tensor> {
-                self.0.named().into_iter().map(|(_, t)| t).collect()
-            }
-            fn named_parameters(&self) -> Vec<(String, Tensor)> {
-                self.0.named()
-            }
-            fn rng_states(&self) -> Vec<(String, RngState)> {
-                self.0
-                    .dropout
-                    .rng_states()
-                    .into_iter()
-                    .map(|(n, s)| (format!("dropout.{n}"), s))
-                    .collect()
-            }
-            fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
-                self.validate_rng_states(s)?;
-                self.0.dropout.load_rng_states(&rng_children(s, "dropout"))
-            }
-            fn train(&mut self) {
-                self.0.training = true;
-                self.0.dropout.train();
-            }
-            fn eval(&mut self) {
-                self.0.training = false;
-                self.0.dropout.eval();
-            }
-            fn is_training(&self) -> bool {
-                self.0.training
-            }
-        }
     };
 }
 recurrent_wrapper!(Rnn, Kind::Rnn(RnnOptions::default()));
 impl Rnn {
+    pub fn options(&self) -> RnnOptions {
+        let Kind::Rnn(options) = self.0.kind else {
+            unreachable!()
+        };
+        options
+    }
+
     /// Configure the Elman activation and bias without changing GRU/LSTM config.
     pub fn with_options(
         config: RecurrentConfig,
@@ -746,37 +719,44 @@ impl RnnBase for Lstm {
     }
 }
 
-impl Module for Lstm {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(self.0.run(x, None, None)?.0)
-    }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.0.named().into_iter().map(|(_, t)| t).collect()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.0.named()
-    }
-    fn rng_states(&self) -> Vec<(String, RngState)> {
-        self.0
-            .dropout
-            .rng_states()
-            .into_iter()
-            .map(|(n, s)| (format!("dropout.{n}"), s))
-            .collect()
-    }
-    fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
-        self.validate_rng_states(s)?;
-        self.0.dropout.load_rng_states(&rng_children(s, "dropout"))
-    }
-    fn train(&mut self) {
-        self.0.training = true;
-        self.0.dropout.train();
-    }
-    fn eval(&mut self) {
-        self.0.training = false;
-        self.0.dropout.eval();
-    }
-    fn is_training(&self) -> bool {
-        self.0.training
-    }
+macro_rules! recurrent_module {
+    ($name:ident) => {
+        impl Module for $name {
+            fn forward(&self, input: &Tensor) -> Result<Tensor> {
+                Ok(self.0.run(input, None, None)?.0)
+            }
+            fn parameters(&self) -> Vec<Tensor> {
+                self.0.named().into_iter().map(|(_, t)| t).collect()
+            }
+            fn named_parameters(&self) -> Vec<(String, Tensor)> {
+                self.0.named()
+            }
+            fn rng_states(&self) -> Vec<(String, RngState)> {
+                self.0
+                    .dropout
+                    .rng_states()
+                    .into_iter()
+                    .map(|(n, s)| (format!("dropout.{n}"), s))
+                    .collect()
+            }
+            fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
+                self.validate_rng_states(s)?;
+                self.0.dropout.load_rng_states(&rng_children(s, "dropout"))
+            }
+            fn train(&mut self) {
+                self.0.training = true;
+                self.0.dropout.train();
+            }
+            fn eval(&mut self) {
+                self.0.training = false;
+                self.0.dropout.eval();
+            }
+            fn is_training(&self) -> bool {
+                self.0.training
+            }
+        }
+    };
 }
+recurrent_module!(Rnn);
+recurrent_module!(Gru);
+recurrent_module!(Lstm);

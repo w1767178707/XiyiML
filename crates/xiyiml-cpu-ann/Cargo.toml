@@ -1,6 +1,6 @@
 [package]
 name = "xiyiml-cpu-ann"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -14,7 +14,7 @@ path = "../../src/cpu_ann.rs"
 unsafe_code = "forbid"
 
 [dependencies]
-xiyiml-core = { path = "../xiyiml-core", version = "=0.1.3-alpha" }
+xiyiml-core = { path = "../xiyiml-core", version = "=0.1.4-alpha" }
 
 [dev-dependencies]
 xiyiml = { path = "../.." }

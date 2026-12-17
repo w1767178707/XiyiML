@@ -42,6 +42,10 @@ impl ChannelVoltageScaler {
         self.scale.copy()
     }
 
+    pub fn channel_dim(&self) -> isize {
+        self.channel_dim
+    }
+
     pub fn multi_step(&self, x: &Tensor) -> Result<Tensor> {
         if x.ndim() < 2 || x.shape()[0] == 0 {
             return Err(invalid("expected [T,B,...]"));

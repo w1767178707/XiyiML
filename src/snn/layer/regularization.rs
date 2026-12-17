@@ -9,6 +9,12 @@ pub struct Dropout {
     mask: RefCell<Option<Tensor>>,
 }
 impl Dropout {
+    pub fn probability(&self) -> f64 {
+        self.dropout.probability()
+    }
+    pub fn is_channelwise(&self) -> bool {
+        self.channel
+    }
     pub fn new(probability: f64, seed: u64) -> Result<Self> {
         if probability >= 1. {
             return Err(invalid(

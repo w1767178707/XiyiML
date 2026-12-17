@@ -1,5 +1,5 @@
 //! Pointwise GRU update after the two affine projections.
-use crate::{DType, Result, Tensor, is_grad_enabled};
+use crate::{DType, Result, Tensor, is_grad_enabled, tensor::gate_block};
 
 fn gates(
     x: &Tensor,
@@ -32,16 +32,7 @@ struct SavedGate {
     next_slope: f64,
 }
 
-fn sigmoid(v: f64) -> f64 {
-    if v >= 0.0 {
-        1.0 / (1.0 + (-v).exp())
-    } else {
-        let e = v.exp();
-        e / (1.0 + e)
-    }
-}
-
-fn forward(
+fn forward<const N: usize>(
     x: &[impl Copy + Into<f64>],
     h: &[f64],
     p: &[f64],
@@ -55,27 +46,50 @@ fn forward(
         .zip(h.chunks_exact(3 * d))
         .zip(p.chunks_exact(d))
     {
-        for i in 0..d {
-            let sr = sigmoid(round(x[i].into() + h[i]));
-            let sz = sigmoid(round(x[d + i].into() + h[d + i]));
-            let (reset, update) = (round(sr), round(sz));
-            let hidden_next = h[2 * d + i];
-            let tn = round(x[2 * d + i].into() + round(reset * hidden_next)).tanh();
-            let next = round(tn);
-            let keep_next = round(1.0 - update);
-            output.push(round(round(keep_next * next) + round(update * p[i])));
-            // Unary numeric backward uses its unrounded activation for the slope.
-            save(SavedGate {
-                reset,
-                update,
-                next,
-                keep_next,
-                hidden_next,
-                previous: p[i],
-                reset_slope: sr * (1.0 - sr),
-                update_slope: sz * (1.0 - sz),
-                next_slope: 1.0 - tn * tn,
-            });
+        // F32 uses independent gates in groups of eight. F64 retains the
+        // scalar library functions. Round every intermediate at the same
+        // boundaries as the corresponding sequence of Tensor operations.
+        for first in (0..d).step_by(N) {
+            let count = N.min(d - first);
+            let load = |offset: usize| {
+                std::array::from_fn(|j| {
+                    if j >= count {
+                        return 0.;
+                    }
+                    let i = first + j + offset;
+                    round(x[i].into() + h[i])
+                })
+            };
+            let sr = gate_block::<true, N>(load(0));
+            let sz = gate_block::<true, N>(load(d));
+            let tn = gate_block::<false, N>(std::array::from_fn(|j| {
+                if j >= count {
+                    return 0.;
+                }
+                let i = first + j + 2 * d;
+                round(x[i].into() + round(round(sr[j]) * h[i]))
+            }));
+            for j in 0..count {
+                let i = first + j;
+                let (sr, sz, tn) = (sr[j], sz[j], tn[j]);
+                let (reset, update) = (round(sr), round(sz));
+                let hidden_next = h[2 * d + i];
+                let next = round(tn);
+                let keep_next = round(1.0 - update);
+                output.push(round(round(keep_next * next) + round(update * p[i])));
+                // Unary numeric backward uses its unrounded activation for the slope.
+                save(SavedGate {
+                    reset,
+                    update,
+                    next,
+                    keep_next,
+                    hidden_next,
+                    previous: p[i],
+                    reset_slope: sr * (1.0 - sr),
+                    update_slope: sz * (1.0 - sz),
+                    next_slope: 1.0 - tn * tn,
+                });
+            }
         }
     }
 }
@@ -101,7 +115,7 @@ pub(super) fn scan(
         next.clear();
         if projection.dtype() == DType::F32 {
             projection.with_f32_data(|x| {
-                forward(
+                forward::<8>(
                     &x[range],
                     &hidden,
                     &state,
@@ -113,7 +127,7 @@ pub(super) fn scan(
             });
         } else {
             projection.with_f64_data(|x| {
-                forward(&x[range], &hidden, &state, d, |v| v, |_| (), &mut next)
+                forward::<1>(&x[range], &hidden, &state, d, |v| v, |_| (), &mut next)
             });
         }
         std::mem::swap(&mut state, &mut next);
@@ -148,7 +162,7 @@ pub(super) fn update(x: &Tensor, h: &Tensor, p: &Tensor, d: usize) -> Result<Ten
     x.with_f64_data(|x| {
         h.with_f64_data(|h| {
             p.with_f64_data(|p| match (dtype, track) {
-                (DType::F32, true) => forward(
+                (DType::F32, true) => forward::<8>(
                     x,
                     h,
                     p,
@@ -158,10 +172,10 @@ pub(super) fn update(x: &Tensor, h: &Tensor, p: &Tensor, d: usize) -> Result<Ten
                     &mut output,
                 ),
                 (DType::F32, false) => {
-                    forward(x, h, p, d, |v| f64::from(v as f32), |_| (), &mut output)
+                    forward::<8>(x, h, p, d, |v| f64::from(v as f32), |_| (), &mut output)
                 }
-                (_, true) => forward(x, h, p, d, |v| v, |s| saved.push(s), &mut output),
-                (_, false) => forward(x, h, p, d, |v| v, |_| (), &mut output),
+                (_, true) => forward::<1>(x, h, p, d, |v| v, |s| saved.push(s), &mut output),
+                (_, false) => forward::<1>(x, h, p, d, |v| v, |_| (), &mut output),
             })
         })
     });

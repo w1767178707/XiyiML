@@ -17,6 +17,7 @@
   }
 
   const context = canvas.getContext('2d');
+  if (!context) return;
   const background = document.createElement('canvas');
   const maxLoss = 10;
   const wRadius = Math.sqrt(1.5 * maxLoss);
@@ -260,8 +261,6 @@
     controls();
   });
   document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
-  document.addEventListener('xiyi-language', controls);
-  window.addEventListener('xiyi-language', controls);
   window.addEventListener('resize', resize);
   if (window.ResizeObserver) new ResizeObserver(resize).observe(canvas);
   update(step);

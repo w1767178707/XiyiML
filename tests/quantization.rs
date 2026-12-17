@@ -373,6 +373,53 @@ fn fake_quantize_flags_empty_inputs_and_invalid_storage_contracts() -> Result<()
     Ok(())
 }
 #[test]
+fn qat_restores_mixed_modes_by_name_and_rejects_partial_updates() -> Result<()> {
+    let mut rng = Rng::new(42);
+    let mut linear = QatLinear::new(2, 1, true, &mut rng)?;
+    let mut conv = QatConvNd::new(xiyiml::nn::ConvNdConfig::new(2, 1, vec![1]), &mut rng)?;
+    let mixed = [
+        (String::new(), false),
+        ("activation_fake_quant".to_owned(), true),
+        ("weight_fake_quant".to_owned(), false),
+    ];
+    for model in [&mut linear as &mut dyn Module, &mut conv] {
+        model.eval();
+        assert!(model.named_mode_states().iter().all(|(_, mode)| !mode));
+        let mut reordered = mixed.clone();
+        reordered.reverse();
+        model.load_mode_states(&reordered)?;
+        assert_eq!(model.named_mode_states(), mixed);
+        let saved = model.named_mode_states();
+        model.train();
+        assert!(model.named_mode_states().iter().all(|(_, mode)| *mode));
+        model.load_mode_states(&saved)?;
+
+        let root = (String::new(), true);
+        let act = ("activation_fake_quant".to_owned(), false);
+        for invalid in [
+            vec![root.clone(), act.clone()],
+            vec![root.clone(), act.clone(), act.clone()],
+            vec![root, act, ("unknown".to_owned(), true)],
+        ] {
+            assert!(model.load_mode_states(&invalid).is_err());
+            assert_eq!(model.named_mode_states(), mixed);
+        }
+
+        let mut state = model.state_dict();
+        let flag = "activation_fake_quant.observer_enabled";
+        state.insert(flag.into(), Tensor::from_bool(vec![false], [])?);
+        state.insert(
+            "weight_fake_quant.fake_quant_enabled".into(),
+            Tensor::ones(&[])?,
+        );
+        assert!(model.load_state_dict(&state).is_err());
+        assert_eq!(model.state_dict()[flag].data_bool()?, [true]);
+        assert_eq!(model.named_mode_states(), mixed);
+    }
+    Ok(())
+}
+
+#[test]
 fn qat_linear_trains_converts_and_restores_full_training_state() -> Result<()> {
     let model = QatLinear::new(2, 1, true, &mut Rng::new(42))?;
     assert!(model.convert().is_err());

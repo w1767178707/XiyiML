@@ -455,3 +455,21 @@ fn abs_and_where_preserve_broadcast_subgradients_and_higher_order_graphs() -> Re
     assert_eq!(gradient.data(), [1., 0.]);
     Ok(())
 }
+
+#[test]
+fn diagonal_embedding_f32_last_axes_matches_graded_scatter() -> Result<()> {
+    let x = Tensor::from_f32_values((0..24).map(|v| v as f32 - 11.).collect(), vec![2, 3, 4])?;
+    x.set_requires_grad(true)?;
+    let view = x.transpose(0, 2)?;
+    for offset in [-3, 0, 2] {
+        for (a, b) in [(-1, -2), (-2, -1), (1, 2)] {
+            let expected = view.diag_embed(offset, a, b)?;
+            let actual = xiyiml::no_grad(|| view.diag_embed(offset, a, b))?;
+            assert_eq!(actual.shape(), expected.shape());
+            assert_eq!(actual.data_f32_bits()?, expected.data_f32_bits()?);
+        }
+    }
+    let empty = Tensor::from_f32_values(vec![], vec![2, 0])?;
+    assert_eq!(empty.diag_embed(2, -2, -1)?.shape(), [2, 2, 2]);
+    Ok(())
+}

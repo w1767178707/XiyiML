@@ -222,7 +222,7 @@ fn run_frames(
     }
 }
 
-macro_rules! delegate_frame_state {
+macro_rules! delegate_module_state {
     () => {
         fn temporal_memory(&self) -> Option<&dyn crate::nn::TemporalMemory> {
             self.module.temporal_memory()
@@ -275,11 +275,9 @@ macro_rules! delegate_frame_state {
         fn synchronize_training_gradients(&self) -> Result<()> {
             self.module.synchronize_training_gradients()
         }
-        fn reusable_inference_replica(&self) -> bool {
-            self.module.reusable_inference_replica()
-        }
     };
 }
+pub(super) use delegate_module_state;
 
 impl<M: Module, const FOLD: bool, const LAST: bool> Module for FrameMap<M, FOLD, LAST> {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -289,7 +287,10 @@ impl<M: Module, const FOLD: bool, const LAST: bool> Module for FrameMap<M, FOLD,
         self.run(x, Some(state), false)
     }
 
-    delegate_frame_state!();
+    fn reusable_inference_replica(&self) -> bool {
+        self.module.reusable_inference_replica()
+    }
+    delegate_module_state!();
 }
 
 impl<M: Module> Module for StepModeContainer<M> {
@@ -314,7 +315,10 @@ impl<M: Module> Module for StepModeContainer<M> {
     fn forward_with_state(&self, x: &Tensor, state: &FunctionalState<'_>) -> Result<Tensor> {
         self.run(x, Some(state))
     }
-    delegate_frame_state!();
+    fn reusable_inference_replica(&self) -> bool {
+        self.module.reusable_inference_replica()
+    }
+    delegate_module_state!();
 }
 
 macro_rules! threshold_batch_norm {
@@ -345,6 +349,10 @@ threshold_batch_norm!(threshold_batch_norm3d, BatchNorm3d);
 #[derive(Debug)]
 pub struct VotingLayer(usize);
 impl VotingLayer {
+    pub fn group_size(&self) -> usize {
+        self.0
+    }
+
     pub fn new(size: usize) -> Result<Self> {
         if size == 0 {
             return Err(invalid("voting group must be positive"));

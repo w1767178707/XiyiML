@@ -20,14 +20,16 @@ To run a single task, append the same task ID to all three commands. Use a dedic
 
 | 任务 / ID | 网络 / Model | 训练及测试目标 / Train and test targets | 评估 / Held-out result | 训练秒数 / Train s |
 |---|---|---:|---|---:|
-| `air` | Mamba-3 | 96 / 24 | MAE 15.38170 · RMSE 17.79575 | 0.268 |
-| `power` | GRU | 67 / 1,029 | 992/1,029 · 96.40% | 0.065 |
-| `sms` | Transformer | 4,513 / 1,061 | 1,033/1,061 · 97.36% · spam F1 0.89781 | 5.136 |
-| `alice` | LSTM | 132,657 / 11,683 | Perplexity 10.68667 · 3.41774 bits/char | 5.071 |
+| `air` | Mamba-3 | 96 / 24 | MAE 15.38170 · RMSE 17.79575 | 0.119 |
+| `power` | GRU | 67 / 1,029 | 992/1,029 · 96.40% | 0.037 |
+| `sms` | Transformer | 4,513 / 1,061 | 1,033/1,061 · 97.36% · spam F1 0.89781 | 2.791 |
+| `alice` | LSTM | 132,657 / 11,683 | Perplexity 10.68667 · 3.41774 bits/char | 2.848 |
 
-本次在 Windows x86-64、i7-12700H、Rust 1.100.1 上运行，使用 release 构建，关闭 LTO，代码生成单元数为 8。训练耗时从首轮到末轮，包含 Adam 更新，排除数据读取、编译、保存和评估。另一次从空目录下载重训，四个文件的哈希均与首次相同。其他平台的浮点末位和耗时可能不同。
+XiyiML v0.1.4-alpha · Windows x86-64 · Intel Core i7-12700H · Rust 1.100.1 · release · 1 CPU thread · ThinLTO · 1 codegen unit
 
-Recorded on Windows x86-64 with an i7-12700H and Rust 1.100.1 in release mode, LTO disabled and eight codegen units. Timings include Adam updates across all epochs and exclude loading, compilation, saving and evaluation. A second download and training run in a clean directory reproduced all four weight hashes. Floating-point rounding and timings may vary across platforms.
+各示例在独立进程中加载保存的权重进行复评。参阅[本次训练记录和权重摘要](real-results.json)。
+
+Each model was evaluated in a separate process using its saved weights. See the [training log and weight hashes](real-results.json).
 
 | 任务 / ID | 轮数 / Epochs | 批量 / Batch | Adam 学习率 / LR | 首末轮平均损失 / Mean loss, first → last |
 |---|---:|---:|---:|---:|

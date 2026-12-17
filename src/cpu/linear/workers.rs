@@ -46,19 +46,24 @@ pub(super) fn count(rows: usize, inputs: usize, outputs: usize) -> usize {
 
 /// Keep separate output slices in their original row order. The first block
 /// runs on the caller while the pool completes the remaining independent rows.
-pub(super) fn collect<T: Send + 'static>(
+pub(crate) fn collect<T: Send + 'static>(
     rows: usize,
     width: usize,
     tile: usize,
     count: usize,
     compute: impl Fn(Range<usize>) -> Vec<T> + Send + Sync + 'static,
 ) -> Vec<T> {
-    let block = rows.div_ceil(count).next_multiple_of(tile);
+    let tiles = rows.div_ceil(tile);
+    let count = count.min(tiles).max(1);
+    if count == 1 {
+        return super::super::with_thread_budget(1, || compute(0..rows));
+    }
+    let offset = |i: usize| ((tiles / count * i + i.min(tiles % count)) * tile).min(rows);
     let compute = Arc::new(compute);
     let mut pending = Vec::with_capacity(count - 1);
     {
         let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
-        for (i, start) in (block..rows).step_by(block).enumerate() {
+        for i in 0..count - 1 {
             if i == workers.len() {
                 let (tx, rx) = mpsc::channel::<Job>();
                 std::thread::spawn(move || {
@@ -70,18 +75,21 @@ pub(super) fn collect<T: Send + 'static>(
             }
             let compute = Arc::clone(&compute);
             let (tx, rx) = mpsc::sync_channel(1);
-            let range = start..(start + block).min(rows);
+            let range = offset(i + 1)..offset(i + 2);
             workers[i]
                 .send(Box::new(move || {
-                    let _ = tx.send(catch_unwind(AssertUnwindSafe(|| {
+                    let result = catch_unwind(AssertUnwindSafe(|| {
                         super::super::with_thread_budget(1, || compute(range))
-                    })));
+                    }));
+                    // The caller can immediately refill shared weight panels.
+                    drop(compute);
+                    let _ = tx.send(result);
                 }))
                 .expect("matrix worker stopped");
             pending.push(rx);
         }
     }
-    let mut output = super::super::with_thread_budget(1, || compute(0..block.min(rows)));
+    let mut output = super::super::with_thread_budget(1, || compute(0..offset(1)));
     output.reserve_exact(rows * width - output.len());
     for rx in pending {
         match rx.recv().expect("matrix worker stopped") {

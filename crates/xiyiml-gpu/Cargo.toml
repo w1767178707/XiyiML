@@ -1,0 +1,22 @@
+[package]
+name = "xiyiml-gpu"
+version = "0.1.4-alpha"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+description = "Optional Vulkan compute for XiyiML tensors"
+publish = false
+
+# Keep the CPU distribution and its offline lockfile independent.
+[workspace]
+resolver = "3"
+
+[dependencies]
+xiyiml = { path = "../.." }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+pollster = "0.4"
+bytemuck = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"

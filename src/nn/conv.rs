@@ -1,6 +1,7 @@
 use super::{Module, checked_elements};
 mod average_pool;
 mod direct;
+mod tiled;
 use crate::{Error, Result, Tensor, random::Rng};
 pub(super) use direct::{Span, three_tap_row, three_tap_weight_row};
 
@@ -167,7 +168,7 @@ impl Module for Conv2d {
             c.padding[1],
             c.dilation[1],
         )?;
-        forward_2d(
+        forward_rows(
             input,
             &self.weight,
             self.bias.as_ref(),
@@ -191,7 +192,7 @@ impl Module for Conv2d {
     }
 }
 
-pub(super) fn forward_2d(
+pub(super) fn forward_rows(
     input: &Tensor,
     weight: &Tensor,
     bias: Option<&Tensor>,
@@ -199,52 +200,91 @@ pub(super) fn forward_2d(
     [n, h, w]: [usize; 3],
     [oh, ow]: [usize; 2],
 ) -> Result<Tensor> {
-    if weight.shape()
-        != [
-            c.out_channels,
-            c.in_channels / c.groups,
-            c.kernel_size[0],
-            c.kernel_size[1],
-        ]
-        || bias.is_some_and(|b| b.shape() != [c.out_channels])
+    // Conv1d is a single image row. Keep the original rank in outputs and graph VJPs.
+    let offset = usize::from(input.ndim() == 3);
+    let shape = weight.shape_ref();
+    if shape.get(..2) != Some(&[c.out_channels, c.in_channels / c.groups])
+        || shape.get(2..) != Some(&c.kernel_size[offset..])
+        || bias.is_some_and(|b| b.shape_ref() != [c.out_channels])
     {
         return Err(Error::InvalidShape(
             "convolution parameters disagree with configured dimensions".into(),
         ));
     }
-    let output_shape = vec![n, c.out_channels, oh, ow];
+    let mut output_shape = vec![n, c.out_channels];
+    output_shape.extend_from_slice(&[oh, ow][offset..]);
     let count = checked_elements(&output_shape)?;
     let biases = bias.map(Tensor::data);
-    let mut output = vec![0.0; count];
-    if !output.is_empty()
-        && let Some(bias) = &biases
-    {
-        for (plane, values) in output.chunks_exact_mut(oh * ow).enumerate() {
-            values.fill(bias[plane % c.out_channels]);
+    let track = crate::is_grad_enabled()
+        && (input.requires_grad()
+            || weight.requires_grad()
+            || bias.is_some_and(Tensor::requires_grad));
+    if !track && input.dtype() == crate::DType::F32 && count > 0 {
+        let pointwise = c.kernel_size == [1, 1] && c.padding == [0, 0] && c.stride == [1, 1];
+        let depthwise = c.groups == c.in_channels
+            && c.kernel_size[1] == 3
+            && c.stride == [1, 1]
+            && c.dilation == [1, 1]
+            && c.padding[1] <= 1
+            && w >= 3;
+        if pointwise || depthwise {
+            let weights = weight.data();
+            let b = biases.as_deref();
+            let y = input.with_f32_data(|x| {
+                if pointwise {
+                    tiled::pointwise(x, &weights, b, c, oh * ow, count)
+                } else {
+                    direct::depthwise(x, &weights, b, c, [h, w], [oh, ow], count)
+                }
+            });
+            return Tensor::from_f32_values(y, output_shape);
         }
     }
     let kernel = direct::ConvRows::new(c, [n, h, w], [oh, ow]);
-    if !crate::is_grad_enabled()
-        || !(input.requires_grad()
-            || weight.requires_grad()
-            || bias.is_some_and(Tensor::requires_grad))
-    {
-        input.with_f64_data(|x| {
-            weight.with_f64_data(|w| kernel.forward(x, w, &mut output));
+    let run = |x: &[f64], weights: &[f64]| -> Result<_> {
+        // Explicit padding is equivalent to skipped taps for finite weights,
+        // except when adding zero would change a negative zero bias.
+        let plan = tiled::Layout::new(c, [n, h, w], [oh, ow]).filter(|_| {
+            tiled::finite(weights)
+                && !biases
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|v| v.to_bits() == (-0f64).to_bits()))
         });
-        return Tensor::new_with_dtype(output, output_shape, input.dtype());
+        let output = if let Some(layout) = plan {
+            layout.forward(x, weights, biases.as_deref(), output_shape, input.dtype())?
+        } else {
+            let mut output = vec![0.0; count];
+            if !output.is_empty()
+                && let Some(bias) = &biases
+            {
+                for (plane, values) in output.chunks_exact_mut(oh * ow).enumerate() {
+                    values.fill(bias[plane % c.out_channels]);
+                }
+            }
+            kernel.forward(x, weights, &mut output);
+            Tensor::new_with_dtype(output, output_shape, input.dtype())?
+        };
+        Ok((output, plan))
+    };
+    if !track {
+        return input
+            .with_f64_data(|x| weight.with_f64_data(|w| run(x, w)))
+            .map(|(output, _)| output);
     }
     let x = input.data();
     let weights = weight.data();
-    kernel.forward(&x, &weights, &mut output);
+    let (output, plan) = run(&x, &weights)?;
     let has_bias = bias.is_some();
     let graph_input = input.clone();
     let graph_weight = weight.clone();
-    let mut graph_config =
-        super::ConvNdConfig::new(c.in_channels, c.out_channels, c.kernel_size.to_vec());
-    graph_config.stride = c.stride.to_vec();
-    graph_config.padding = c.padding.to_vec();
-    graph_config.dilation = c.dilation.to_vec();
+    let mut graph_config = super::ConvNdConfig::new(
+        c.in_channels,
+        c.out_channels,
+        c.kernel_size[offset..].to_vec(),
+    );
+    graph_config.stride = c.stride[offset..].to_vec();
+    graph_config.padding = c.padding[offset..].to_vec();
+    graph_config.dilation = c.dilation[offset..].to_vec();
     graph_config.groups = c.groups;
     let mut parents = vec![input.clone(), weight.clone()];
     if let Some(bias) = bias {
@@ -255,26 +295,32 @@ pub(super) fn forward_2d(
         weight.requires_grad(),
         bias.is_some_and(Tensor::requires_grad),
     ];
-    Tensor::operation_with_optional_vjp(
-        output,
-        output_shape,
-        input.dtype(),
+    Ok(output.with_optional_vjp(
         parents,
         move |gradient| {
             let mut gx = needs[0].then(|| vec![0.0; x.len()]);
             let mut gw = needs[1].then(|| vec![0.0; weights.len()]);
-            kernel.backward(&x, &weights, gradient, gx.as_deref_mut(), gw.as_deref_mut());
+            let mut dx = gx.as_deref_mut();
+            let mut dw = gw.as_deref_mut();
+            if let Some(layout) = plan {
+                if let Some(buf) = dx.as_deref_mut()
+                    && layout.grad_input(gradient, &weights, buf)
+                {
+                    dx = None;
+                }
+                if let Some(buf) = dw.as_deref_mut()
+                    && layout.grad_weight(&x, gradient, buf)
+                {
+                    dw = None;
+                }
+            }
+            kernel.backward(&x, &weights, gradient, dx, dw);
             let mut result = vec![gx, gw];
             if has_bias {
                 result.push(needs[2].then(|| {
                     let mut gb = vec![0.0; c.out_channels];
                     if !gradient.is_empty() {
-                        for (plane, row) in gradient.chunks_exact(oh * ow).enumerate() {
-                            let bias = &mut gb[plane % c.out_channels];
-                            for &g in row {
-                                *bias += g;
-                            }
-                        }
+                        tiled::grad_bias(gradient, &mut gb, oh * ow);
                     }
                     gb
                 }));
@@ -293,7 +339,7 @@ pub(super) fn forward_2d(
             .map(Some)
             .collect())
         },
-    )
+    ))
 }
 
 /// CHW or NCHW maximum pooling. Equal maxima send their gradient to the first occurrence.
@@ -304,6 +350,10 @@ pub struct MaxPool2d {
     padding: [usize; 2],
 }
 impl MaxPool2d {
+    pub fn pool_config(&self) -> ([usize; 2], [usize; 2], [usize; 2]) {
+        (self.kernel, self.stride, self.padding)
+    }
+
     fn pooled_f32(value: f32) -> f32 {
         if value.is_nan() {
             f32::from_bits(value.to_bits() | 0x0040_0000)
@@ -338,9 +388,9 @@ impl MaxPool2d {
             match input.dtype() {
                 crate::DType::I64 => windows.maxima(&input.data_i64()?, |a, b| a > b, |i, _| i)?,
                 crate::DType::F32 => input
-                    .with_f32_data(|x| windows.maxima(x, |a, b| a > b || a.is_nan(), |i, _| i))?,
+                    .with_f32_data(|x| windows.maxima(x, |a, b| (a > b) | a.is_nan(), |i, _| i))?,
                 _ => input
-                    .with_f64_data(|x| windows.maxima(x, |a, b| a > b || a.is_nan(), |i, _| i))?,
+                    .with_f64_data(|x| windows.maxima(x, |a, b| (a > b) | a.is_nan(), |i, _| i))?,
             };
         Ok((windows, selected))
     }
@@ -353,12 +403,12 @@ impl Module for MaxPool2d {
             let windows = PoolWindows::new(input, self.kernel, self.stride, self.padding)?;
             if input.dtype() == crate::DType::F32 {
                 let values = input.with_f32_data(|x| {
-                    windows.maxima(x, |a, b| a > b || a.is_nan(), |_, v| Self::pooled_f32(v))
+                    windows.maxima(x, |a, b| (a > b) | a.is_nan(), |_, v| Self::pooled_f32(v))
                 })?;
                 return Tensor::from_f32_values(values, windows.output_shape);
             }
-            let values =
-                input.with_f64_data(|x| windows.maxima(x, |a, b| a > b || a.is_nan(), |_, v| v))?;
+            let values = input
+                .with_f64_data(|x| windows.maxima(x, |a, b| (a > b) | a.is_nan(), |_, v| v))?;
             return Tensor::new_with_dtype(values, windows.output_shape, input.dtype());
         }
         let (windows, selected) = self.selections(input)?;
@@ -488,7 +538,7 @@ impl PoolWindows {
             .collect()
     }
 
-    fn maxima<T: Copy, U>(
+    fn maxima<T: Copy, U: Copy + Default>(
         &self,
         x: &[T],
         better: impl Fn(T, T) -> bool,
@@ -501,16 +551,20 @@ impl PoolWindows {
         // complete horizontal window. Read both rows in pairs and retain the
         // same selection order, including ties and NaNs.
         if self.kernel == [2, 2] && self.padding == [0, 0] && self.stride[1] == 2 {
-            let mut result = Vec::with_capacity(self.count);
+            let mut result = vec![U::default(); self.count];
             let size = self.height * self.width;
-            for (p, plane) in x.chunks_exact(size).enumerate() {
-                for oy in 0..self.output_height {
+            for (p, (plane, block)) in x
+                .chunks_exact(size)
+                .zip(result.chunks_exact_mut(self.output_height * self.output_width))
+                .enumerate()
+            {
+                for (oy, out) in block.chunks_exact_mut(self.output_width).enumerate() {
                     let row = oy * self.stride[0] * self.width;
                     let top = &plane[row..row + self.width];
                     let bottom = &plane[row + self.width..row + 2 * self.width];
                     let (top, _) = top.as_chunks::<2>();
                     let (bottom, _) = bottom.as_chunks::<2>();
-                    for (ox, (a, b)) in top.iter().zip(bottom).enumerate() {
+                    for (ox, ((a, b), dst)) in top.iter().zip(bottom).zip(out).enumerate() {
                         let mut index = 0;
                         let mut best = a[0];
                         for (offset, value) in
@@ -521,7 +575,7 @@ impl PoolWindows {
                                 index = offset;
                             }
                         }
-                        result.push(emit(p * size + row + ox * 2 + index, best));
+                        *dst = emit(p * size + row + ox * 2 + index, best);
                     }
                 }
             }

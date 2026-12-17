@@ -331,27 +331,7 @@ impl EventStream {
         let mut ranges = Vec::new();
         let count = bins.shape[0];
         ranges.try_reserve_exact(count).map_err(|_| invalid())?;
-        let mut left = 0;
-        let steps = count as u128;
-        for i in 1..count {
-            let right = if let Binning::Count(_) = binning {
-                i * (self.events.len() / count)
-            } else {
-                let offset = match binning {
-                    Binning::Time(_) => (bins.duration * i as u128).div_ceil(steps),
-                    Binning::SpikingJellyTime(_) => (bins.duration - 1) / steps * i as u128,
-                    Binning::Duration(us) | Binning::SpikingJellyDuration(us) => {
-                        u128::from(us) * i as u128
-                    }
-                    Binning::Count(_) => unreachable!(),
-                };
-                let boundary = u128::from(bins.start) + offset;
-                left + self.events[left..].partition_point(|e| u128::from(e.time) < boundary)
-            };
-            ranges.push(left..right);
-            left = right;
-        }
-        ranges.push(left..self.events.len());
+        ranges.extend(bins.ranges());
         Ok(ranges)
     }
     /// Integrate an index range into one [polarity, height, width] frame.
@@ -394,61 +374,118 @@ impl EventStream {
             weights.narrow(0, bins.first, bins.events.len())?
         };
         let shape = bins.shape;
-        let mut data = zeros(shape.iter().product())?;
+        let len = shape.iter().product();
         let record = crate::is_grad_enabled() && w.requires_grad();
         let mut map = if record {
             Vec::with_capacity(bins.events.len())
         } else {
             Vec::new()
         };
-        for (index, value) in bins.indices().zip(w.data()) {
-            if !value.is_finite() {
+        enum Values {
+            F32(Vec<f32>),
+            F64(Vec<f64>),
+        }
+        let output = if dtype == DType::F32 {
+            let values = w.cpu_read(
+                |weights| {
+                    let mut result = Vec::new();
+                    result.try_reserve_exact(len).map_err(|_| invalid())?;
+                    let stride = len / shape[0];
+                    let mut sums = zeros::<f64>(stride)?;
+                    for (t, range) in bins.ranges().enumerate() {
+                        sums.fill(0.);
+                        for (index, &value) in bins.pixels(range.clone()).zip(&weights[range]) {
+                            sums[index] += f64::from(value);
+                            if record {
+                                map.push(t * stride + index);
+                            }
+                        }
+                        result.extend(sums.iter().map(|&x| x as f32));
+                    }
+                    Ok::<_, Error>(result)
+                },
+                |_| unreachable!("validated F32 weights"),
+            )??;
+            if values.iter().any(|x| !x.is_finite()) {
                 return Err(invalid());
             }
-            data[index] += value;
-            if record {
-                map.push(index);
+            if !record {
+                return Tensor::from_f32_values(values, shape.to_vec());
             }
-        }
-        if data
-            .iter()
-            .any(|&v| !super::storage_scalar(v, dtype).is_finite())
-        {
-            return Err(invalid());
-        }
-        if !record {
-            return Tensor::new_with_dtype(data, shape, dtype);
-        }
+            Values::F32(values)
+        } else {
+            let mut data = zeros::<f64>(len)?;
+            let mut accumulate = |weights: &[f64]| {
+                let stride = len / shape[0];
+                for (t, range) in bins.ranges().enumerate() {
+                    for (index, &value) in bins.pixels(range.clone()).zip(&weights[range]) {
+                        let index = t * stride + index;
+                        data[index] += value;
+                        if record {
+                            map.push(index);
+                        }
+                    }
+                }
+            };
+            if dtype == DType::F64 {
+                w.cpu_read(|_| unreachable!("validated F64 weights"), accumulate)?;
+            } else {
+                accumulate(&w.data());
+            }
+            if data
+                .iter()
+                .any(|&v| !super::storage_scalar(v, dtype).is_finite())
+            {
+                return Err(invalid());
+            }
+            if !record {
+                return Tensor::new_with_dtype(data, shape, dtype);
+            }
+            Values::F64(data)
+        };
         let graph = std::rc::Rc::new(map);
         let numeric = graph.clone();
-        Tensor::operation_with_graph(
-            data,
-            shape.to_vec(),
-            vec![w],
-            move |g| Ok(vec![numeric.iter().map(|&i| g[i]).collect()]),
-            move |g| Ok(vec![g.reshape(&[g.numel()])?.index_select(0, &graph)?]),
-        )
+        let backward = move |g: &[f64]| Ok(vec![numeric.iter().map(|&i| g[i]).collect()]);
+        let replay = move |g: &Tensor| Ok(vec![g.reshape(&[g.numel()])?.index_select(0, &graph)?]);
+        match output {
+            Values::F32(v) => {
+                Tensor::operation_f32_with_graph(v, shape.to_vec(), vec![w], backward, replay)
+            }
+            Values::F64(v) => {
+                Tensor::operation_with_graph(v, shape.to_vec(), vec![w], backward, replay)
+            }
+        }
     }
     /// Exponentially decayed last event, inclusive at 'at', in microseconds.
     pub fn time_surface(&self, at: u64, tau: f64, dtype: DType) -> Result<Tensor> {
         if !tau.is_finite() || tau <= 0. || !dtype.is_floating() {
             return Err(invalid());
         }
-        let plane = self.height * self.width;
-        let mut data = zeros(2 * plane)?;
-        let end = self.events.partition_point(|e| e.time <= at);
-        for e in &self.events[..end] {
-            data[usize::from(e.positive) * plane + e.y * self.width + e.x] =
-                (-((at - e.time) as f64) / tau).exp();
+        let shape = [2, self.height, self.width];
+        if dtype == DType::F32 {
+            Tensor::from_f32_values(self.surface(at, tau)?, shape.to_vec())
+        } else {
+            Tensor::new_with_dtype(self.surface(at, tau)?, shape, dtype)
         }
-        Tensor::new_with_dtype(data, [2, self.height, self.width], dtype)
+    }
+    fn surface<T: super::charge::Lane + Default>(&self, at: u64, tau: f64) -> Result<Vec<T>> {
+        let plane = self.height * self.width;
+        let mut data = zeros::<T>(2 * plane)?;
+        let end = self.events.partition_point(|e| e.time <= at);
+        for e in self.events[..end].iter().rev() {
+            let pixel = &mut data[usize::from(e.positive) * plane + e.y * self.width + e.x];
+            if *pixel == T::default() {
+                *pixel = T::from_f64((-((at - e.time) as f64) / tau).exp());
+            }
+        }
+        Ok(data)
     }
 }
 
-fn zeros(n: usize) -> Result<Vec<f64>> {
+fn zeros<T: Copy + Default>(n: usize) -> Result<Vec<T>> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(|_| invalid())?;
-    v.resize(n, 0.);
+    v.resize(n, T::default());
     Ok(v)
 }
 struct FrameBins<'a> {
@@ -460,45 +497,99 @@ struct FrameBins<'a> {
     events: &'a [Event],
 }
 impl FrameBins<'_> {
-    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
-        let [steps, _, height, width] = self.shape;
-        let per_step = self.events.len() / steps;
-        let dt = ((self.duration - 1) / steps as u128) as u64;
-        self.events.iter().enumerate().map(move |(i, e)| {
-            let delta = e.time - self.start;
-            let t = match self.binning {
-                Binning::Time(_) => ((u128::from(delta) * steps as u128) / self.duration) as usize,
-                Binning::SpikingJellyTime(_) => delta
-                    .checked_div(dt)
-                    .map_or(steps - 1, |t| t.min((steps - 1) as u64) as usize),
-                Binning::Count(_) => i.checked_div(per_step).unwrap_or(steps - 1).min(steps - 1),
-                Binning::Duration(us) => (delta / us) as usize,
-                Binning::SpikingJellyDuration(us) => ((delta / us) as usize).min(steps - 1),
+    fn ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let count = self.shape[0];
+        let steps = count as u128;
+        let per_step = self.events.len() / count;
+        let mut left = 0;
+        (1..=count).map(move |i| {
+            let right = if i == count {
+                self.events.len()
+            } else if let Binning::Count(_) = self.binning {
+                i * per_step
+            } else {
+                let offset = match self.binning {
+                    Binning::Time(_) => (self.duration * i as u128).div_ceil(steps),
+                    Binning::SpikingJellyTime(_) => (self.duration - 1) / steps * i as u128,
+                    Binning::Duration(us) | Binning::SpikingJellyDuration(us) => {
+                        u128::from(us) * i as u128
+                    }
+                    Binning::Count(_) => unreachable!(),
+                };
+                let boundary = u128::from(self.start) + offset;
+                left + self.events[left..].partition_point(|e| u128::from(e.time) < boundary)
             };
-            ((2 * t + usize::from(e.positive)) * height + e.y) * width + e.x
+            let range = left..right;
+            left = right;
+            range
         })
     }
-    fn accumulate(&self, v: &mut [f64], dtype: DType) -> Result<()> {
-        for i in self.indices() {
-            v[i] += 1.;
-        }
-        if matches!(dtype, DType::F16 | DType::BF16)
-            && v.iter().any(|&x| super::storage_scalar(x, dtype) != x)
-            || dtype == DType::F32
-                && self.events.len() > (1 << 24)
-                && v.iter().any(|&x| f64::from(x as f32) != x)
-        {
-            return Err(invalid());
-        }
-        Ok(())
+    fn pixels(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        let [_, _, height, width] = self.shape;
+        let plane = height * width;
+        self.events[range]
+            .iter()
+            .map(move |e| usize::from(e.positive) * plane + e.y * width + e.x)
+    }
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let [_, _, height, width] = self.shape;
+        let stride = height * width * 2;
+        self.ranges()
+            .enumerate()
+            .flat_map(move |(t, range)| self.pixels(range).map(move |pixel| t * stride + pixel))
     }
     fn counts(&self, dtype: DType) -> Result<Tensor> {
         if !dtype.is_floating() {
             return Err(invalid());
         }
-        let mut data = zeros(self.shape.iter().product())?;
-        self.accumulate(&mut data, dtype)?;
-        Tensor::new_with_dtype(data, self.shape, dtype)
+        let len = self.shape.iter().product();
+        if dtype == DType::F32 {
+            let mut data = zeros::<f32>(len)?;
+            f32::accumulate(self, &mut data, dtype)?;
+            Tensor::from_f32_values(data, self.shape.to_vec())
+        } else {
+            let mut data = zeros::<f64>(len)?;
+            f64::accumulate(self, &mut data, dtype)?;
+            Tensor::new_with_dtype(data, self.shape, dtype)
+        }
+    }
+}
+
+trait FrameValue: Copy + Default {
+    fn accumulate(bins: &FrameBins<'_>, data: &mut [Self], dtype: DType) -> Result<()>;
+    fn tensor(data: Vec<Self>, shape: [usize; 5], dtype: DType) -> Result<Tensor>;
+}
+impl FrameValue for f32 {
+    fn accumulate(bins: &FrameBins<'_>, data: &mut [Self], dtype: DType) -> Result<()> {
+        // Every integer through 2^24 is exactly representable in a float.
+        if bins.events.len() <= 1 << 24 {
+            bins.indices().for_each(|i| data[i] += 1.);
+        } else {
+            let mut exact = zeros::<f64>(data.len())?;
+            f64::accumulate(bins, &mut exact, dtype)?;
+            for (dst, v) in data.iter_mut().zip(exact) {
+                *dst = v as f32;
+            }
+        }
+        Ok(())
+    }
+    fn tensor(data: Vec<Self>, shape: [usize; 5], _: DType) -> Result<Tensor> {
+        Tensor::from_f32_values(data, shape.to_vec())
+    }
+}
+impl FrameValue for f64 {
+    fn accumulate(bins: &FrameBins<'_>, data: &mut [Self], dtype: DType) -> Result<()> {
+        bins.indices().for_each(|i| data[i] += 1.);
+        if matches!(dtype, DType::F16 | DType::BF16)
+            && data.iter().any(|&x| super::storage_scalar(x, dtype) != x)
+            || dtype == DType::F32 && data.iter().any(|&x| f64::from(x as f32) != x)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn tensor(data: Vec<Self>, shape: [usize; 5], dtype: DType) -> Result<Tensor> {
+        Tensor::new_with_dtype(data, shape, dtype)
     }
 }
 

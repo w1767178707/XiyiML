@@ -297,6 +297,10 @@ pub struct Softmax {
     axis: usize,
 }
 impl Softmax {
+    pub fn axis(&self) -> usize {
+        self.axis
+    }
+
     pub fn new(axis: usize) -> Self {
         Self { axis }
     }
@@ -376,7 +380,10 @@ pub struct Dropout {
     training: bool,
 }
 impl Dropout {
-    pub(super) fn is_active(&self) -> bool {
+    pub fn probability(&self) -> f64 {
+        self.probability
+    }
+    pub fn is_active(&self) -> bool {
         self.training && self.probability != 0.0
     }
     pub fn new(probability: f64, seed: u64) -> Result<Self> {
@@ -490,6 +497,17 @@ impl Embedding {
     pub fn scale_grad_by_freq(mut self, enabled: bool) -> Self {
         self.scale_grad_by_freq = enabled;
         self
+    }
+
+    pub fn options(&self) -> super::functional_layers::EmbeddingOptions {
+        super::functional_layers::EmbeddingOptions {
+            padding_idx: self.padding_idx.map(|i| i as isize),
+            scale_grad_by_freq: self.scale_grad_by_freq,
+        }
+    }
+
+    pub fn norm_limit(&self) -> Option<(f64, f64)> {
+        self.max_norm.map(|m| (m, self.norm_type))
     }
 
     /// Lookup explicit integer indices without a floating-point conversion.

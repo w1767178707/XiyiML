@@ -1,4 +1,8 @@
-# Mamba-3 CPU
+# Mamba-3
+
+以下示例使用 CPU。可选 Vulkan 加速模块提供 [F32 整层、流式与变长接口](gpu.md)及[梯度对照](../crates/xiyiml-gpu/tests/mamba_layer.rs)。打包输入在 GPU 上支持推理，训练时使用稠密序列。
+
+The examples below use CPU. The optional [Vulkan module](gpu.md) supports the F32 layer and streaming. Use dense sequences for GPU training. Both packed layouts support inference. See the [gradient tests](../crates/xiyiml-gpu/tests/mamba_layer.rs).
 
 `nn::Mamba3` 是可训练的状态空间混合层。输入和输出都为 `[批量, 时间, 模型宽度]`，支持 F32、F64。每次普通 `forward` 从零状态开始。使用 `Sequential`、`Residual`、归一化层、嵌入和任务头组成完整模型。
 
@@ -78,6 +82,17 @@ fn main() -> Result<()> {
 `nn::functional` 提供 `heavy_tail_activation`、`mamba3_angles`、`mamba3_rotary`、`mamba3_coefficients`、`mamba3_scan`。扫描的 Q、K 为 `[B,T,H,R,N]`，V 为 `[B,T,H,R,P]`，系数为 `[B,T,H,3]`，初始状态与前一时刻 VᵀK 都为 `[B,H,P,N]`。计算按时间递推，每个头在反向传播时分块重算。二阶求导通过可微分运算重放。
 
 本模块采用[官方 Mamba-3 的参数布局](https://github.com/state-spaces/mamba/blob/e9594ce1c732d97440f0332fdc43170a2294dbfa/mamba_ssm/modules/mamba3.py)。[测试](../tests/ann_mamba3.rs)比较独立 CPU 方程的结果与梯度，覆盖合成小模型。未验证完整预训练语言模型的权重转换。混合精度上下文中按当前模型的 F32 或 F64 精度执行。
+
+## 变长训练 · Variable-length training
+
+连续的样本段用 `forward_packed_with_state`，按时间步压缩的数据用 `forward_packed_sequence_with_state`。CPU 直接在输出上反向传播。每条样本各有一份首末状态，顺序与打包前相同。GPU 使用 [GpuMamba3](gpu.md) 的显式反向接口。输出梯度与打包数据排列相同，最后一个参数可传每条样本的终态梯度。
+
+Use the offset layout for contiguous segments or a compact time-major sequence for a ragged batch. CPU outputs participate in autograd. Both layouts support initial states via the `_with_state` variants. On GPU, pass gradients in the same row order as the packed output. Initial states and optional final-state gradients follow the original sample order.
+
+```rust
+let grads = mixer.vjp_packed(&x, &offsets, None, &dy, None)?;
+let packed_grads = mixer.vjp_packed_sequence(&packed, None, &packed_dy, None)?;
+```
 
 ## English
 

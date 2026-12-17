@@ -1,14 +1,6 @@
 //! Additional tensor operators expressed through validated CPU kernels.
 use super::*;
 
-fn axis(axis: isize, rank: usize) -> Result<usize> {
-    let a = if axis < 0 { rank as isize + axis } else { axis };
-    if a < 0 || a as usize >= rank {
-        return Err(Error::InvalidShape("axis outside tensor rank".into()));
-    }
-    Ok(a as usize)
-}
-
 impl Tensor {
     pub(super) fn unbroadcast(&self, shape: &[usize]) -> Result<Self> {
         let mut out = self.clone();
@@ -140,6 +132,9 @@ impl Tensor {
             }
         }
         let mut grads = HashMap::<usize, Tensor>::new();
+        // A first-order VJP consumes f64 slices. Keep intermediate cotangents
+        // in that format, with the same rounding at every F32 edge and join.
+        let mut transient: Option<(usize, Vec<f64>)> = None;
         grads.insert(self.id(), seed);
         for t in topo.iter().rev() {
             if stop_at_inputs && stops.contains(&t.id()) {
@@ -155,13 +150,13 @@ impl Tensor {
             } else {
                 grads.remove(&t.id())
             };
-            let Some(g) = gradient else {
-                continue;
-            };
             if t.0.parents.is_empty() {
                 continue;
             }
             let contributions = if create_graph {
+                let Some(g) = gradient else {
+                    continue;
+                };
                 if let Some(rule) = &t.0.optional_graph_backward {
                     rule(&g)?
                 } else {
@@ -173,11 +168,18 @@ impl Tensor {
                     rule(&g)?.into_iter().map(Some).collect()
                 }
             } else {
+                let Some(g) = transient
+                    .take_if(|(id, _)| *id == t.id())
+                    .map(|(_, values)| values)
+                    .or_else(|| gradient.map(|g| g.data()))
+                else {
+                    continue;
+                };
                 let raw = if let Some(rule) = &t.0.optional_backward {
-                    rule(&g.data())?
+                    rule(&g)?
                 } else {
                     let rule = t.0.backward.as_ref().expect("operation backward");
-                    rule(&g.data())?.into_iter().map(Some).collect()
+                    rule(&g)?.into_iter().map(Some).collect()
                 };
                 if raw.len() != t.0.parents.len() {
                     return Err(Error::Autograd("backward gradient count mismatch".into()));
@@ -188,9 +190,48 @@ impl Tensor {
                         if !p.requires_grad() || !needed.contains(&p.id()) {
                             return Ok(None);
                         }
-                        values
-                            .map(|v| Self::new_with_dtype(v, p.shape(), p.dtype()))
-                            .transpose()
+                        let Some(mut v) = values else { return Ok(None) };
+                        let dtype = p.dtype();
+                        if !stops.contains(&p.id())
+                            && matches!(dtype, DType::F32 | DType::F64)
+                            && transient.as_ref().is_none_or(|(id, _)| *id == p.id())
+                            && !grads.contains_key(&p.id())
+                        {
+                            if v.len() != p.numel() {
+                                return Err(Error::InvalidShape(
+                                    "backward gradient length mismatch".into(),
+                                ));
+                            }
+                            if let Some((_, dst)) = &mut transient {
+                                if dtype == DType::F32 {
+                                    for (a, b) in dst.iter_mut().zip(v) {
+                                        *a = f64::from(*a as f32 + b as f32);
+                                    }
+                                } else {
+                                    for (a, b) in dst.iter_mut().zip(v) {
+                                        *a += b;
+                                    }
+                                }
+                            } else {
+                                if dtype == DType::F32 {
+                                    for x in &mut v {
+                                        *x = f64::from(*x as f32);
+                                    }
+                                }
+                                transient = Some((p.id(), v));
+                            }
+                            Ok(None)
+                        } else if dtype == DType::F32
+                            && (JoinGradients::LARGE..=JoinGradients::MAX).contains(&v.len())
+                        {
+                            // Round into independent F32 storage before releasing
+                            // the wider scratch. The returned tensor can stay live.
+                            let values = v.iter().map(|&x| x as f32).collect();
+                            JoinGradients::release(v);
+                            Self::from_f32_values(values, p.shape()).map(Some)
+                        } else {
+                            Self::new_with_dtype(v, p.shape(), dtype).map(Some)
+                        }
                     })
                     .collect::<Result<Vec<_>>>()?
             };
@@ -835,33 +876,6 @@ impl Tensor {
         }
         self.take_map(map, shape)
     }
-    pub fn repeat(&self, repeats: &[usize]) -> Result<Self> {
-        if repeats.len() < self.ndim() {
-            return Err(Error::InvalidShape("repeat rank too small".into()));
-        }
-        let mut padded = vec![1; repeats.len() - self.ndim()];
-        padded.extend(self.shape());
-        let mut shape = Vec::new();
-        for (&d, &r) in padded.iter().zip(repeats) {
-            shape.push(
-                d.checked_mul(r)
-                    .ok_or_else(|| Error::InvalidShape("repeat overflow".into()))?,
-            );
-        }
-        let n = elements(&shape)?;
-        let os = strides(&shape);
-        let ps = strides(&padded);
-        let map = (0..n)
-            .map(|i| {
-                padded
-                    .iter()
-                    .enumerate()
-                    .map(|(d, &size)| (i / os[d] % shape[d] % size) * ps[d])
-                    .sum()
-            })
-            .collect();
-        self.take_map(map, shape)
-    }
     pub fn sin(&self) -> Result<Self> {
         let x = self.clone();
         self.unary("tensor::sin", f64::sin, |x, _| x.cos())
@@ -912,28 +926,39 @@ impl Tensor {
             ));
         }
         let input = self.clone();
-        let linear = self
-            .scale(beta)?
-            .gt(&Self::full(&[], threshold, self.dtype())?)?;
         self.unary(
             "tensor::softplus",
             |x| {
-                if beta * x > threshold {
+                let z = beta * x;
+                if z > threshold {
                     x
+                } else if z > 0. {
+                    // A custom threshold may be above the overflow point of exp.
+                    x + (-z).exp().ln_1p() / beta
                 } else {
-                    (beta * x).exp().ln_1p() / beta
+                    z.exp().ln_1p() / beta
                 }
             },
             move |x, _| {
                 if beta * x > threshold {
                     1.0
                 } else {
-                    1.0 / (1.0 + (-beta * x).exp())
+                    super::activation::sigmoid(beta * x)
                 }
             },
         )
         .map(|out| {
             out.with_graph_backward(move |g| {
+                // Compare in the same precision as forward, without rounding
+                // the threshold or beta*x to the input dtype first.
+                let linear = Self::from_bool(
+                    input
+                        .data()
+                        .into_iter()
+                        .map(|x| beta * x > threshold)
+                        .collect(),
+                    input.shape(),
+                )?;
                 let slope = Self::where_cond(
                     &linear,
                     &Self::full(&[], 1.0, input.dtype())?,
@@ -1010,6 +1035,28 @@ impl Tensor {
             move |x, _| if x >= min && x <= max { 1.0 } else { 0.0 },
         )
         .map(|out| out.with_graph_backward(move |g| Ok(vec![g.mul(&mask)?])))
+    }
+    pub fn sign(&self) -> Result<Self> {
+        match self.dtype() {
+            DType::Bool => Ok(self.copy()),
+            DType::I64 => Tensor::from_i64(
+                self.data_i64()?.into_iter().map(i64::signum).collect(),
+                self.shape(),
+            ),
+            _ => self.unary(
+                "tensor::sign",
+                |x| {
+                    if x > 0. {
+                        1.
+                    } else if x < 0. {
+                        -1.
+                    } else {
+                        0.
+                    }
+                },
+                |_, _| 0.,
+            ),
+        }
     }
     pub fn floor(&self) -> Result<Self> {
         self.unary("tensor::floor", f64::floor, |_, _| 0.0)

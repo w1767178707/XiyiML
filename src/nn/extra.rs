@@ -261,6 +261,10 @@ pub struct PRelu {
     channels: usize,
 }
 impl PRelu {
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
     pub fn new(channels: usize, initial: f64) -> Result<Self> {
         if channels == 0 || !initial.is_finite() {
             return Err(Error::InvalidArgument(
@@ -325,6 +329,9 @@ pub struct ChannelDropout {
     dropout: Dropout,
 }
 impl ChannelDropout {
+    pub fn probability(&self) -> f64 {
+        self.dropout.probability()
+    }
     pub fn new(probability: f64, seed: u64) -> Result<Self> {
         Ok(Self {
             dropout: Dropout::new(probability, seed)?,

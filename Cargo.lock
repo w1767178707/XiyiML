@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "xiyiml"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 dependencies = [
  "xiyiml-cpu-ann",
  "xiyiml-cpu-snn",
@@ -27,18 +27,18 @@ dependencies = [
 
 [[package]]
 name = "xiyiml-cli"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 dependencies = [
  "xiyiml",
 ]
 
 [[package]]
 name = "xiyiml-core"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 
 [[package]]
 name = "xiyiml-cpu-ann"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 dependencies = [
  "xiyiml",
  "xiyiml-core",
@@ -46,14 +46,14 @@ dependencies = [
 
 [[package]]
 name = "xiyiml-cpu-snn"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 dependencies = [
  "xiyiml-cpu-ann",
 ]
 
 [[package]]
 name = "xiyiml-datasets"
-version = "0.1.3-alpha"
+version = "0.1.4-alpha"
 dependencies = [
  "xiyiml-cpu-ann",
 ]

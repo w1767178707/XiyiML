@@ -1,7 +1,8 @@
+use std::cell::Cell;
 use xiyiml::{
     Error, Result, Tensor,
     nn::{self, Module, Sequential, StepMode, TemporalMemory},
-    random::Rng,
+    random::{Rng, RngState},
     snn::{
         Neuron, NeuronConfig, Reset, SpikingLayer, Surrogate,
         base::MemoryModule,
@@ -143,6 +144,69 @@ fn named_registration_schema_and_unwind_restore_the_live_stream() -> Result<()> 
     net.0.set_reset_value("sum", Some(Tensor::scalar(8.)))?;
     reset_net(&net);
     assert_eq!(net.0.get("sum")?.unwrap().item()?, 8.);
+    Ok(())
+}
+
+#[test]
+fn restore_keeps_both_errors_and_restores_temporal_slots_once() -> Result<()> {
+    #[derive(Debug)]
+    struct FailingRng {
+        memory: MemoryModule,
+        calls: Cell<usize>,
+        fail_install: bool,
+    }
+    impl Module for FailingRng {
+        fn temporal_memory(&self) -> Option<&dyn TemporalMemory> {
+            Some(&self.memory)
+        }
+        fn parameters(&self) -> Vec<Tensor> {
+            vec![]
+        }
+        fn rng_states(&self) -> Vec<(String, RngState)> {
+            vec![("generator".into(), Rng::new(7).snapshot())]
+        }
+        fn load_rng_states(&self, _: &[(String, RngState)]) -> Result<()> {
+            self.calls.set(self.calls.get() + 1);
+            self.memory.set("sum", Some(Tensor::scalar(-1.)))?;
+            if self.calls.get() > 1 {
+                Err(Error::InvalidArgument("rollback failed".into()))
+            } else if self.fail_install {
+                Err(Error::InvalidArgument("install failed".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    for fail_install in [true, false] {
+        let mut memory = MemoryModule::new();
+        memory.register_memory("sum", Some(Tensor::scalar(2.)))?;
+        let net = FailingRng {
+            memory,
+            calls: Cell::new(0),
+            fail_install,
+        };
+        let state = extract_memories(&net)?;
+        net.memory.set("sum", Some(Tensor::scalar(3.)))?;
+        let error = if fail_install {
+            load_memories(&net, &state).unwrap_err()
+        } else {
+            with_memories(&net, &state, || -> Result<()> {
+                assert_eq!(net.memory.get("sum")?.unwrap().item()?, 2.);
+                Err(Error::Autograd("callback failed".into()))
+            })
+            .unwrap_err()
+        };
+        let message = error.to_string();
+        assert!(message.contains(if fail_install {
+            "install failed"
+        } else {
+            "callback failed"
+        }));
+        assert!(message.contains("rollback failed"));
+        assert_eq!(net.calls.get(), 2);
+        assert_eq!(net.memory.get("sum")?.unwrap().item()?, 3.);
+    }
     Ok(())
 }
 

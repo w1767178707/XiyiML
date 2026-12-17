@@ -1,15 +1,18 @@
 //! Shape conveniences composed from strided views and differentiable index maps.
 use super::*;
 
-fn axis(dim: isize, rank: usize) -> Result<usize> {
-    let d = if dim < 0 { rank as isize + dim } else { dim };
-    if d < 0 || d as usize >= rank {
-        return Err(Error::InvalidShape("axis outside tensor rank".into()));
-    }
-    Ok(d as usize)
-}
-
 impl Tensor {
+    /// Collapse an inclusive range of dimensions, preserving the other axes.
+    pub fn flatten_range(&self, start: isize, end: isize) -> Result<Self> {
+        let mut shape = self.shape();
+        let (a, b) = (axis(start, shape.len())?, axis(end, shape.len())?);
+        if a > b {
+            return Err(Error::InvalidShape("flatten start exceeds end".into()));
+        }
+        let width = elements(&shape[a..=b])?;
+        shape.splice(a..=b, [width]);
+        self.reshape(&shape)
+    }
     /// Move several axes simultaneously, preserving the relative order of all others.
     /// Sources and destinations must each be unique; negative axes are accepted.
     /// Like PyTorch, scalar axes 0 and -1 refer to its implicit singleton axis.
@@ -177,6 +180,18 @@ impl Tensor {
         }
         let inner: usize = shape[a + 1..].iter().product();
         let outer: usize = shape[..a].iter().product();
+        if input.dtype() == DType::F32 && (!is_grad_enabled() || !input.requires_grad()) {
+            return Self::cpu_f32_destination(shape, |dst| {
+                input.with_f32_data(|src| {
+                    let mut parts = dst.chunks_exact_mut(inner);
+                    for (i, segment) in src.chunks_exact(inner).enumerate() {
+                        for block in parts.by_ref().take(count_at(i % n)) {
+                            block.copy_from_slice(segment);
+                        }
+                    }
+                })
+            });
+        }
         let mut map = Vec::with_capacity(size);
         for o in 0..outer {
             for i in 0..n {

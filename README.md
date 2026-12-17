@@ -1,213 +1,128 @@
-# 希夷（XiyiML）v0.1.3-alpha
+# 希夷（XiyiML）v0.1.4-alpha
 
-**简体中文** · [English](README.en.md) · [项目主页](https://w1767178707.github.io/XiyiML/) · [下载 v0.1.3-alpha](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.3-alpha)
+**简体中文** · [English](README.en.md) · [项目主页](https://w1767178707.github.io/XiyiML/) · [发行文件](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.4-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.4-alpha) · [API](https://docs.rs/xiyiml/0.1.4-alpha/xiyiml/)
 
-希夷是用纯 Rust 构建的人工智能研究框架，在 CPU 上提供张量、自动求导、模型训练和推理。运行库零第三方依赖，禁止使用 `unsafe`。默认权重格式为 **SafeTensors**。
+希夷是一个用 Rust 构建的神经网络研究框架。常规神经网络（ANN）和脉冲神经网络（SNN）共用张量、自动求导、训练接口和 SafeTensors 权重格式。默认 CPU 库不依赖第三方 crate，禁止使用 `unsafe`。完整源码另含可选的 Vulkan GPU 模块。
 
-## 从真实数据开始
+| 你的目标 | 从这里开始 |
+| --- | --- |
+| 第一次训练模型 | 用随包的手写数字完成下方的离线去噪示例 |
+| 查看权重或创建工程 | 使用 Windows 或 Linux 的命令行工具（CLI） |
+| 在 Rust 应用中定义网络 | [CPU 算子](docs/ann-operators.md) · [脉冲网络](docs/snn.md) · [模型与数据集](docs/datasets.md) |
+| 在 GPU 上运行自定义模型 | [设备选择与计算图](docs/gpu.md) · [支持范围](docs/gpu-coverage.md) |
 
-[下载可离线构建的示例工程](https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-0.1.3-alpha-examples.zip) · [全部任务与复现记录](docs/real-world.md) · [序列与文本](docs/real-sequences.md) · [脉冲语音与时序](docs/real-spikes.md)
+## 1. 训练第一个模型
 
-**先跑一个不需要下载数据的模型。** 安装 Rust 工具链后解压示例 ZIP，在包含 `Cargo.toml` 的目录运行以下两条命令。第一条用 SEMEION 手写数字训练去噪自编码器，保存并核对权重。第二条启动独立进程，从指定文件加载模型。源码 ZIP 和解压的独立 crate 也支持这些命令。
+本节只需下载[示例工程](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-examples.zip)。如需全部示例、CLI 和可选 GPU 模块，请下载[完整源码](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-source.zip)。可用同一版本的 `SHA256SUMS` 校验下载文件。解压后进入含有 `Cargo.toml` 的目录。
+
+安装 [rustup](https://rustup.rs/) 和系统链接器。Windows 可安装带 Windows SDK 的 [MSVC 构建工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/)，Ubuntu 可安装 `gcc` 和 `libc6-dev`。首次准备工具链需要联网。
+
+```sh
+rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+```
+
+下面的自编码器从加入噪声的 SEMEION 手写数字图像重建原图。输入数据随包提供，两条命令均可离线运行，不需要 Python。
 
 ```sh
 cargo run --release --locked --offline --example real_vision -- denoise train data runs/denoise.safetensors
 cargo run --release --locked --offline --example real_vision -- denoise eval data runs/denoise.safetensors
 ```
 
-留出集含 319 张未参与训练的图像。参考运行中，输入均方误差约为 0.199，重构后约为 0.117。训练末尾的 `reload_exact=true` 表示重载后的所有预测值与保存前相同。
+训练完成后，`reload_exact=true` 表示保存前和重新加载后的预测逐项一致。第二条命令在新进程中读取 `runs/denoise.safetensors`，单独执行评估。查看[模型与数据处理代码](examples/real_vision.rs)。
 
-| 想完成的任务 | 示例 | 本机单线程 CPU 实测 |
-|---|---|---|
-| 衣物图像分类 | [卷积网络与 PLIF](examples/real_vision.rs) | 完整 Fashion-MNIST，10,000 张测试图分别答对 8,757 和 8,407 张 |
-| 回归与分类 | [表格模型](examples/real_tabular.rs) | 机翼噪声 MAE 1.694 dB，籽粒分类 39/42 |
-| 序列和语言建模 | [Mamba-3、GRU、Transformer、LSTM](examples/real_sequences.rs) | 客流预测 MAE 15.38 千人，垃圾短信 F1 为 0.898 |
-| 神经形态语音与时序 | [IF、LIF、PLIF](examples/real_spikes.rs) | SHD 语音识别 1,796/2,264，气温预测 MAE 1.737 °C |
-| 比较神经元响应 | [30 种固定编码配置](examples/real_tabular/cells.rs) | 同一籽粒划分，训练线性读出层，答对 21 至 39 条，共 42 条 |
+这个自编码器把 256 个像素经 128 个隐藏单元压缩到 40 维，再经 128 个隐藏单元还原为 256 个像素。在 319 张留出图像上，参考运行的均方误差（MSE）从加噪后的 0.198925 降至重建后的 0.117293。
 
-**复现全部实验。** 使用 Python 3.11+ 标准库准备外部数据，训练与评估均由 Rust 执行。第一步需联网，后两步可离线。Windows 可将 `python` 换成 `py -3.11`。仅需库或命令行时，可直接跳到下方的安装说明。
+### 示例工程的模型与结果
 
-```sh
-python tools/real_world.py --prepare-only
-python tools/real_world.py --offline --out runs/first
-python tools/real_world.py --offline --out runs/first --eval
-```
+[全部任务与复现步骤](docs/real-world.md) · [序列与文本](docs/real-sequences.md) · [脉冲语音与时序](docs/real-spikes.md) · [运行记录与权重 SHA-256](docs/real-results.json)
 
-11 份完整数据源、13 个训练任务和 30 组读出实验共生成 43 份权重。运行记录在 `runs/first/train.json` 和 `runs/first/eval.json`。再次训练时请换一个空目录。[参考运行的损失、耗时和 SHA-256](docs/real-results.json) 可用于复查。请将原始数据和运行目录保存在本地。
+以下结果来自 v0.1.4-alpha 的单线程 CPU 实测。每个示例训练后都在独立进程中重新加载权重并评估。结果对应指定的数据划分，任务名可直接用于第 7 节的复现命令。
 
-## 选择下载文件
+| 任务 | 数据与模型结构 | 留出结果 |
+| --- | --- | --- |
+| `denoise` | SEMEION 去噪自编码器，256 → 128 → 40 → 128 → 256 | MSE 0.117293 |
+| `cnn` | Fashion-MNIST，4×4 卷积（步幅 4，12 通道）→ 全连接 64 → 10 类 | 8,757/10,000，87.57% |
+| `plif` | Fashion-MNIST，4 帧行带 → 128 个 PLIF 单元 → 平均发放率 → 10 类 | 8,407/10,000，84.07% |
+| `airfoil` | 机翼噪声回归，MLP 隐藏层 32 → 16 | 平均绝对误差（MAE）1.694 dB |
+| `seeds` | 籽粒三分类，MLP 隐藏层 32 → 16 | 39/42，宏平均 F1 0.9129 |
+| `skin` | BGR 单像素二分类，MLP 隐藏层 32 → 16 | 48,168/48,222，99.89% |
+| `air` | 客流逐月预测，Mamba-3 → 展平 → 线性回归 | MAE 15.382 千人 |
+| `power` | 用电时序分类，24 个时间点 → GRU（8 单元）→ 二分类 | 992/1,029，96.40% |
+| `sms` | 短信分类，16 维词嵌入 → 双头 Transformer → 均值读出 | 准确率 97.36%，垃圾短信 F1 0.8978 |
+| `alice` | 下一字符预测，16 维嵌入 → LSTM（24 单元）→ 线性层 | 困惑度 10.6867 |
+| `semeion` | 数字识别，4 帧 → 96 个 IF 单元 → 展平 → 10 类 | 292/319，91.54% |
+| `weather` | 墨尔本日最低气温预测，32 个 LIF 单元 → 线性回归 | MAE 1.737 °C |
+| `shd` | SHD 脉冲语音识别，12 帧 → 96 个 PLIF 单元 → 20 类 | 1,796/2,264，79.33% |
+| `cells` | 同一籽粒划分，30 种固定编码器 → 14 维特征 → 线性读出 | 每组 42 条，答对 21 至 39 条 |
 
-| 想做什么 | 下载什么 |
+## 2. 安装与使用 CLI
+
+只运行内置示例或检查权重时，可直接使用对应平台的预编译程序。创建和编译自己的 Rust 模型时，请先完成第 1 节的工具链安装。
+
+| 获取方式 | 操作 |
 | --- | --- |
-| 跑完整训练实验，直接修改模型 | `xiyiml-0.1.3-alpha-examples.zip` |
-| 在 Windows x86_64 安装命令行工具 | `xiyiml-0.1.3-alpha-windows-x86_64.msi` |
-| 在 Ubuntu 或 Debian x86_64 安装 | `xiyiml_0.1.3.alpha-1_amd64.deb` |
-| 免安装运行 | Windows 的 `-portable.zip` 或 Linux 的 `.tar.gz` 便携包，均附许可证。也可下载对应平台的单个可执行文件 |
-| 阅读、修改或直接编译框架和 CLI | `xiyiml-0.1.3-alpha-source.zip` |
-| 在现有 Rust 项目中使用库 | [crates.io 上的 xiyiml](https://crates.io/crates/xiyiml/0.1.3-alpha)、离线库包 `xiyiml-0.1.3-alpha.crate` 或源码 ZIP |
-
-CLI 自带完整的 Rust 库源码和一个可运行的训练示例。运行 CLI、查看权重和试跑示例只需要对应平台的二进制。编译自己的 Rust 模型才需要 Rust 工具链。同目录的 `SHA256SUMS` 给出了发布文件的 SHA-256 校验值。
-
-## 1. 启动 CLI
-
-选择以下任一方式。命令中的 `$xiyi` 指向你选择的可执行文件。
-
-### Windows 安装包或免安装版
-
-双击 MSI 完成当前用户安装。在 PowerShell 中定位默认安装的程序。
-
-```powershell
-$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"
-& $xiyi --version
-```
-
-使用便携 ZIP 时，在下载目录运行。
-
-```powershell
-Expand-Archive .\xiyiml-0.1.3-alpha-windows-x86_64-portable.zip -DestinationPath .\xiyiml-portable
-$xiyi = (Resolve-Path .\xiyiml-portable\xiyiml.exe).Path
-& $xiyi --version
-```
-
-下载单个 EXE 时，将 `$xiyi` 设为 `(Resolve-Path .\xiyiml-0.1.3-alpha-windows-x86_64.exe).Path`。MSI 可通过 Windows“已安装的应用”卸载。
-
-### Linux 安装包或免安装版
-
-在 Ubuntu 或 Debian 的下载目录安装本地 DEB，随后可以从任意目录使用 `xiyiml`。下方命令使用 GitHub Releases 的文件名。
+| Windows x86-64 | 双击 MSI 安装，或解压便携 ZIP。默认安装路径为 `%LOCALAPPDATA%\Programs\XiyiML\xiyiml.exe` |
+| Debian / Ubuntu x86-64 | 在下载目录执行 `sudo apt install ./xiyiml_0.1.4.alpha-1_amd64.deb` |
+| Linux x86-64 便携版 | 解压 `-linux-x86_64.tar.gz`，在解压后的目录中运行 `./xiyiml --version` |
+| 完整源码 | 在源码根目录执行下方命令，构建 CLI 并查看版本 |
 
 ```sh
-sudo apt install ./xiyiml_0.1.3.alpha-1_amd64.deb
-xiyi=xiyiml
-"$xiyi" --version
-```
-
-便携版是静态 x86_64 Linux 程序，也可在 Alpine 上运行。
-
-```sh
-tar -xzf xiyiml-0.1.3-alpha-linux-x86_64.tar.gz
-xiyi="$PWD/xiyiml-0.1.3-alpha-linux-x86_64/xiyiml"
-"$xiyi" --version
-```
-
-如果下载的是单文件，在该文件所在目录运行。
-
-```sh
-chmod +x xiyiml-0.1.3-alpha-linux-x86_64
-xiyi="$PWD/xiyiml-0.1.3-alpha-linux-x86_64"
-"$xiyi" --version
-```
-
-卸载 DEB 使用 `sudo apt remove xiyiml`。你创建的项目和权重属于自己的工作目录。
-
-### 从源码直接构建并启动
-
-解压源码 ZIP，进入 `xiyiml-0.1.3-alpha` 目录。项目采用 Rust 2024 edition，固定工具链为 Rust 1.100.1。首次编译前安装 rustup。Windows 还需要 MSVC 构建工具及 Windows SDK，Ubuntu 最小安装可用 `sudo apt install gcc libc6-dev` 准备链接器和开发文件。[安装 rustup](https://rustup.rs/) · [Windows 构建工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
-
-```sh
-rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
-cargo build --release --locked --offline
-cargo build --release --locked --offline --manifest-path cli/Cargo.toml
 cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- --version
-cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo train from-source.safetensors
-cargo run --release --locked --offline --manifest-path cli/Cargo.toml -- demo predict from-source.safetensors
 ```
 
-这些命令依次构建库和 CLI，显示版本 `XiyiML 0.1.3-alpha`，再从源码启动训练和推理。首次运行会生成 `from-source.safetensors`，预测输出为 `5.0000`。当前 workspace 的默认输出位于根目录。Windows PowerShell 中设置 `$xiyi = (Resolve-Path .\target\release\xiyiml.exe).Path`，Linux 中设置 `xiyi="$PWD/target/release/xiyiml"`。
-
-## 2. 训练、查看权重、独立推理
-
-在可写目录运行下列三条命令。内置示例使用三个样本拟合 `y = 2x + 1`，以 SGD 训练线性层，将参数写入新文件，然后在另一个进程里重建模型、加载权重并预测 `x = 2`。
+以下命令使用源码构建的程序。使用安装包时，将第一行的路径替换为实际程序路径。Windows 默认安装可用 `$xiyi = "$env:LOCALAPPDATA\Programs\XiyiML\xiyiml.exe"`，DEB 安装后可用 `xiyi=xiyiml`。
 
 **Windows PowerShell**
 
 ```powershell
+$xiyi = (Resolve-Path .\target\release\xiyiml.exe).Path
 & $xiyi demo train demo.safetensors
 & $xiyi inspect demo.safetensors
 & $xiyi demo predict demo.safetensors
 ```
 
-**Linux**
+**Linux / macOS 终端**
 
 ```sh
+xiyi="$PWD/target/release/xiyiml"
 "$xiyi" demo train demo.safetensors
 "$xiyi" inspect demo.safetensors
 "$xiyi" demo predict demo.safetensors
 ```
 
-`inspect` 只读取 SafeTensors 文件头。这个模型含有 `bias`（F64，形状 `[1]`）和 `weight`（F64，形状 `[1, 1]`），最后的预测值为 **`5.0000`**。重复训练时请换用新文件名，`demo train` 会保护已有文件。`demo predict` 使用内置线性模型的结构，`inspect` 也可查看其他兼容权重文件。使用 `--help` 查看命令，`--license` 查看许可证全文。
+`demo train` 拟合 `y = 2x + 1`，并创建新的权重文件。重复运行时请换用新文件名。`inspect` 读取 SafeTensors 文件头，列出参数名、类型和形状。`demo predict` 加载内置模型，对 `x = 2` 输出 `5.0000`。
 
 ## 3. 创建自己的离线 Rust 项目
 
-在可写目录创建一个新项目。Windows 用 `& $xiyi new my-model`，Linux 用 `"$xiyi" new my-model`。安装好上文的 Rust 工具链后运行。
+沿用上节的 `$xiyi`，在可写目录执行 `& $xiyi new my-model`（PowerShell）或 `"$xiyi" new my-model`（Linux / macOS）。选择尚不存在的项目目录。
 
 ```sh
 cd my-model
 cargo run --offline
 ```
 
-应用会生成 `linear.safetensors` 并输出 `5.0000`。`src/model.rs` 定义训练数据、线性层、SGD 和推理逻辑，`src/main.rs` 负责保存与加载。可以从这里修改模型。完整库在 `vendor/xiyiml/`，通过相对路径引用，整个项目可以移动，也可在卸载 CLI 后继续构建。
+编辑 `src/model.rs` 修改网络、数据和优化器。`src/main.rs` 负责保存和加载 `linear.safetensors`。项目使用 `vendor/xiyiml/` 中的本地 CPU 库，可整体移动。创建时加上 `--example semeion`、`--example fashion-mnist` 或 `--example spiking` 可换用对应模板。运行 `xiyiml datasets` 可查看其他数据集和读取方式。
 
-### 从任意目录运行模型
-
-安装 Rust 工具链后，用 `init-model` 在自己选择的位置创建独立 Rust 程序。模型的层、训练数据和优化器都可以在这个文件里修改。在可写目录执行以下命令，Linux 的 `xiyi` 沿用第 1 步的设置。
+也可以直接编辑一个 Rust 文件。下列命令创建模型源码，编译并训练，再从指定路径加载权重。PowerShell 中将每行开头的 `"$xiyi"` 换成 `& $xiyi`。
 
 ```sh
-"$xiyi" init-model "my models/regressor.rs"
-"$xiyi" train "my models/regressor.rs" "saved weights/run 1.safetensors"
-"$xiyi" predict "my models/regressor.rs" "saved weights/run 1.safetensors"
+"$xiyi" init-model models/regressor.rs
+"$xiyi" train models/regressor.rs runs/regressor.safetensors
+"$xiyi" predict models/regressor.rs runs/regressor.safetensors
 ```
-
-Windows PowerShell 使用第 1 步选定的程序。
-
-```powershell
-& $xiyi init-model "my models/regressor.rs"
-& $xiyi train "my models/regressor.rs" "saved weights/run 1.safetensors"
-& $xiyi predict "my models/regressor.rs" "saved weights/run 1.safetensors"
-```
-
-源码和权重可以分别使用绝对路径或相对于当前终端的路径，文件名和扩展名都可自定。`init-model` 和 `train` 会创建缺少的父目录。新建的模型默认读写 SafeTensors 权重。
-
-CLI 离线编译模型，并向它的 `main` 传入操作名和权重路径。首次编译后会复用构建缓存，可用 `XIYIML_CACHE_DIR` 指定缓存目录。已有工程里的 `src/model.rs` 如果只提供 `train` 和 `predict` 两个函数，可将它移到任意目录，在训练和预测命令末尾加 `--module`。带其他 Cargo 依赖的模型可用其工程的 `cargo run --manifest-path` 运行。
-
-### 使用随包数据集训练
-
-| 数据集 | 离线可用的内容 | 训练样例工程 |
-| --- | --- | --- |
-| SEMEION | 全部 1,593 张 16 × 16 二值手写数字图像 | [手写数字分类](https://github.com/w1767178707/XiyiML/tree/v0.1.3-alpha/tutorials/semeion) |
-| Fashion-MNIST | 官方训练集抽取 1,000 张、测试集抽取 200 张，十类均衡 | [服饰分类](https://github.com/w1767178707/XiyiML/tree/v0.1.3-alpha/tutorials/fashion-mnist) |
-
-安装版和便携版均可生成可编辑的训练工程。PowerShell 中将下列命令的 `"$xiyi"` 换成 `& $xiyi`。
-
-```sh
-"$xiyi" new digits --example semeion
-cargo run --release --offline --manifest-path digits/Cargo.toml -- train digits.safetensors
-cargo run --release --offline --manifest-path digits/Cargo.toml -- predict digits.safetensors
-"$xiyi" new fashion --example fashion-mnist
-cargo run --release --offline --manifest-path fashion/Cargo.toml -- train clothes.safetensors
-cargo run --release --offline --manifest-path fashion/Cargo.toml -- predict clothes.safetensors
-```
-
-使用完整的 60,000 张训练图和 10,000 张测试图时，解压全量 Fashion-MNIST 数据包，将环境变量 `XIYIML_FASHION_MNIST_DIR` 设为包含四个未压缩 IDX 文件的目录，再运行服饰分类工程。库函数 `datasets::load_mnist_idx` 也接受分别指定的、未压缩的 MNIST 格式图像和标签文件路径。[完整 Fashion-MNIST 数据包](https://github.com/w1767178707/XiyiML/releases/download/v0.1.3-alpha/xiyiml-fashion-mnist-idx.zip) · [Torchvision 数据集](https://docs.pytorch.org/vision/stable/datasets.html)
 
 ## 4. 接入已有 Rust 应用
 
-当前工作区源码可用 `cargo run --locked --offline -p xiyiml-cli -- datasets` 查看视觉、文本和音频数据集及相应的 Rust 入口。AG_NEWS 和 YESNO 的样例工程分别用 `new <目录> --example ag-news` 和 `new <目录> --example yesno` 创建。[数据集与训练](docs/datasets.md) · [CPU 算子对照](docs/ann-operators.md) · [工作区结构](docs/workspace.md)
+在已有 Rust 项目的根目录执行 `cargo add xiyiml@=0.1.4-alpha`，即可从 crates.io 添加 CPU 库。
 
-在应用根目录运行以下命令，从 crates.io 添加此版本的库并下载依赖，随后即可离线运行示例。
-
-```sh
-cargo add xiyiml@=0.1.3-alpha
-cargo fetch --locked
-```
-
-离线接入时，将源码 ZIP 解压到应用的同级目录，也可用 `tar -xf xiyiml-0.1.3-alpha.crate` 解出同名库目录。在应用的 `Cargo.toml` 中将以下依赖项合入已有的 `[dependencies]` 节。目录位置不同时调整 `path`。
+若要使用本地依赖，将完整源码包或独立 `.crate` 解压到应用的同级目录，在应用的 `Cargo.toml` 中合入以下依赖，并根据实际目录调整路径。
 
 ```toml
 [dependencies]
-xiyiml = { path = "../xiyiml-0.1.3-alpha", version = "=0.1.3-alpha" }
+xiyiml = { path = "../xiyiml-0.1.4-alpha", version = "=0.1.4-alpha" }
 ```
 
-要在自己的应用中使用第 2 步的训练结果，将 `demo.safetensors` 放到应用根目录，创建 `examples/predict.rs`，写入以下代码。
+把第 2 节的 `demo.safetensors` 复制到应用根目录，创建 `examples/predict.rs`。加载权重时，模型的参数名、形状和类型应与文件匹配。
 
 ```rust
 use xiyiml::nn::{Linear, ModuleExt};
@@ -224,72 +139,84 @@ fn main() -> Result<()> {
 }
 ```
 
-在应用根目录运行 `cargo run --offline --example predict`，应得到 `5.0000`。这里的 `[1, 1]` 表示一个样本、一个输入特征。
+在应用根目录执行 `cargo run --offline --example predict`。`[1, 1]` 表示一个样本、一个特征。`Tensor::new` 和 `Linear::new` 默认使用 F64。选择 F32 时，要同时转换模型和对应的浮点输入。
 
-保存模型使用 `save_weights`，加载时先构建参数名称、形状和数据类型匹配的模型。`Tensor::new` 与 `Linear::new` 默认使用 F64。使用 F32 时，输入、目标及训练和推理模型都应选择 F32。要恢复优化器和训练进度，使用 `checkpoint::save_training_checkpoint_with_metadata` 保存完整检查点。
+## 5. 构建 ANN 和 SNN
 
-在解压后的框架目录运行以下命令，可以直接体验 F32 权重部署，并生成本地 API 手册。
+以下示例从完整源码根目录运行。
 
-```sh
-cargo run --release --locked --offline --example deploy_weights -- export model.safetensors
-cargo run --release --locked --offline --example deploy_weights -- predict model.safetensors
-cargo doc --locked --offline --no-deps --open
-```
-
-## CPU 能力
-
-[Mamba-3 建模与训练](docs/mamba3.md)介绍如何堆叠 SISO 或 MIMO 混合层、处理变长序列并缓存逐步推理状态。可直接运行 `cargo run --release --example mamba3 -- train mamba3.safetensors`，再将 `train` 改成 `predict` 验证重载。
-
-[事件数据与语音](docs/snn-events.md) · [Transformer 脉冲转换](docs/snn-conversion.md) · [监测与算量统计](docs/snn-stats.md)
-
-CPU 支持 IF、LIF、PIF、PLIF、QIF、EIF、AdEx、Izhikevich、IFB、基于突触电导的神经元和可训练的脉冲响应模型 SRM。Hodgkin–Huxley、Wang–Buzsáki、Morris–Lecar 和 Hindmarsh–Rose 模型可输出完整状态轨迹，支持通过时间反向传播训练突触权重。
-
-[脉冲网络指南](docs/snn.md) 还介绍了双向发放、谐振、门控与并行脉冲神经元，以及脉冲 RNN、GRU 和 LSTM。可以读取本地 N-MNIST、CIFAR10-DVS 和 DVS128 Gesture 事件文件，按时间或事件数分帧，使用替代梯度、在线训练或 STDP 学习。二值脉冲卷积可按发放密度选择稀疏计算，带残差和拼接的网络可用显式计算图标定与转换。
-
-可以用平均发放率做分类，也可以用 `TemporalCrossEntropy` 在每个时间步监督模型。下面的示例用 Adam 训练事件序列分类器，保存 SafeTensors 权重，然后在独立进程加载权重并分类。
+- **ANN** 可用 `Sequential` 组合线性层、卷积和激活函数。参阅[回归训练](examples/regression.rs)、[权重部署](examples/deploy_weights.rs)和 [Mamba-3 序列建模](docs/mamba3.md)。
+- **SNN** 可将 `SpikingLayer` 放入同一个 `Sequential`。下例用线性投影和可学习时间常数的 LIF 神经元处理双通道事件序列，通过平均发放率分类。
 
 ```sh
 cargo run --release --locked --offline --example spiking_classifier -- train spiking.safetensors
 cargo run --release --locked --offline --example spiking_classifier -- predict spiking.safetensors
 ```
 
-使用从本源码构建的 CLI，运行 `xiyiml new my-spiking --example spiking` 可生成同一个离线项目。模型可以将线性层与脉冲层放在同一个 `Sequential` 中。流式推理也可以逐步传入新电流，并保留上一步的膜电位。[脉冲网络训练与状态管理](docs/snn.md)
+处理独立序列时应重置神经元状态。处理同一序列的连续片段时可以保留膜电位。参阅[状态与训练](docs/snn.md)、[事件分帧](docs/snn-events.md)和 [ANN 转 SNN](docs/snn-conversion.md)。
 
-已有 [N-MNIST](https://www.garrickorchard.com/datasets/n-mnist) 事件文件时，可直接训练 PLIF 投票网络。将路径替换成解压后的训练集和测试集目录，保留各数字类别的子目录。下面两条命令分别训练 8 轮和从磁盘加载权重评估。
+## 6. 在 CPU 与 Vulkan GPU 之间切换
+
+`crates/xiyiml-gpu` 只随完整源码提供，有独立的 Cargo 工作区和锁文件。独立 CPU 库、CLI 生成的离线项目和示例 ZIP 均不含该模块。需要支持 Vulkan 计算的 GPU 和驱动。首次运行 `cargo fetch` 需要联网，依赖缓存后可离线构建。
 
 ```sh
-cargo run --release --locked --offline --example spiking_events -- train ./Train digits.safetensors 8
-cargo run --release --locked --offline --example spiking_events -- eval ./Test digits.safetensors
+cargo fetch --locked --manifest-path crates/xiyiml-gpu/Cargo.toml
+cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example placement
+cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example placement -- --gpu
 ```
 
-运行 `xiyiml new my-events --example spiking-events` 可生成可编辑的独立项目。[模型指南](docs/snn.md) 还提供脉冲 VGG、ResNet、SEW-ResNet、Spikformer、自定义多状态神经元与分层耗时统计的用法。
+`placement` 用同一组 F32 参数和数据演示 `model.on(device)?`。第一条运行命令选择 CPU，第二条通过 `--gpu` 选择 Vulkan。
 
-研究连续放电时间时，可直接传入稀疏时间戳，用 Tempotron、SRM 或事件卷积训练。在线模型可以逐帧更新参数或累积梯度。[连续时间、在线训练和网络交换示例](docs/snn.md#连续时间放电--continuous-time-spikes) 包括反向传播、OTTT VGG 和 NIR 文件读写。支持导出脉冲、膜电位与事件帧的 SVG 图。
+**自定义模型**可在 `Module::forward_graph` 中用 `ForwardGraph` 定义分支、门控与残差。下例在 GPU 上训练分类器，保存权重，再由 CPU 加载并核对分类结果。请使用尚不存在的输出文件。
 
-[流式示例](docs/snn.md#切换执行模式--switching-execution-modes) 展示单步执行、重置和梯度截断。长序列可用[多状态重算](docs/snn.md#多状态重算--checkpointing-multiple-states)控制内存开销。支持本地 SHD 与 SSC 听觉事件、逐通道阈值校准和带反馈的多端口 NIR 图。
+```sh
+cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example custom -- custom.safetensors
+```
 
-| 范围 | 当前实现 |
-| --- | --- |
-| 张量与求导 | F16、BF16、F32、F64、I64、Bool，视图、广播、反向求导、Jacobian、Hessian 和向量积 |
-| 建模 | 线性层、卷积、归一化、嵌入、循环网络、注意力与 Transformer，以及变长序列和 KV 缓存 |
-| 训练 | SGD、Adam、AdamW 等优化器，学习率调度、混合精度、数据加载、梯度累积、验证、早停与断点续训 |
-| 推理与研究工具 | SafeTensors 权重互换、INT8 量化、CPU 性能分析、稀疏运算、线性代数、FFT 与概率分布 |
+先用 `supports_training()` 检查训练支持。未注册的层会在构建设备图时报错。若明确选择 `hybrid`，包含 CPU 层的混合图仅用于推理。查看 [GPU 指南](docs/gpu.md)和[算子、数据类型与训练限制](docs/gpu-coverage.md)。
 
-批训练和早停可参考回归示例，跨进程部署可参考权重示例。[回归训练](examples/regression.rs) · [权重部署](examples/deploy_weights.rs)
+## 7. 复现真实数据任务
 
-在程序入口调用 `xiyiml::cpu::set_num_threads(4)?` 可以将并行计算内核限制为最多四个线程。内核按工作量决定是否分片，小输入通常在调用线程上完成。数据预取线程数由 `ParallelLoaderConfig::workers` 单独设置。多进程训练时，用 `DistributedDataParallel` 包装整个模型，再传给 `train::fit`，训练器会在每次参数更新前同步梯度。[并行接口与运行条件](docs/ann-operators.md)
+[视觉与表格](docs/real-world.md) · [序列与文本](docs/real-sequences.md) · [脉冲语音与时序](docs/real-spikes.md)
 
-在源码或库包目录执行 `cargo run --locked --offline --example cpu_operators`，可试用原地 ReLU、双线程前向与反向传播、GRU 状态和 FP8 点积。示例中 FP8 点积的结果为 `1.25`。[示例源码](examples/cpu_operators.rs)
+在完整源码或示例工程根目录使用 Python 3.11+ 标准库准备外部数据，训练和评估由 Rust 在 CPU 上运行。第一条命令联网下载并校验数据，后两条从本地缓存训练和复评。Windows 可将 `python` 换成 `py -3.11`。
 
-## 验证发行版
+```sh
+python tools/real_world.py --prepare-only
+python tools/real_world.py --offline --out runs/first
+python tools/real_world.py --offline --out runs/first --eval
+```
 
-源码 ZIP 包含 workspace 测试、示例和 PyTorch 数值对照数据。在解压目录执行以下命令可离线复验。crates.io 库包也附带公共库的测试。[测试说明](docs/testing.md)
+每次训练请使用空的输出目录。运行记录保存在 `runs/first/train.json` 和 `runs/first/eval.json`。数据缓存和运行目录可能包含原始文本，请保留在本地。
+
+### 单独复现示例
+
+先执行上面的 `--prepare-only` 准备数据。第 1 节的 `denoise` 和下方的 `semeion` 使用随包数据，可跳过准备步骤。完整 Fashion-MNIST 也可从[发行页下载 IDX 文件](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-fashion-mnist-idx.zip)，解压到 `data/fashion`。
+
+```sh
+cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors
+cargo run --release --locked --offline --example real_tabular -- seeds train data runs/seeds.safetensors
+cargo run --release --locked --offline --example real_tabular -- cells train data runs/cells
+cargo run --release --locked --offline --example real_sequences -- train data/sequences sms
+cargo run --release --locked --offline --example real_spikes -- shd data/spikes runs/spikes
+```
+
+- [视觉](examples/real_vision.rs)和[表格](examples/real_tabular.rs)的任务名在 `train` 前。将 `cnn` 换成 `plif`，或将 `seeds` 换成 `airfoil`、`skin`，同时更换权重文件名。[30 种编码器](examples/real_tabular/cells.rs)使用 `cells` 和输出目录。将 `train` 换成 `eval` 可复评。
+- [序列与文本](examples/real_sequences.rs)的最后一个参数可选 `air`、`power`、`sms` 或 `alice`，省略时运行全部四项。将 `train` 换成 `eval`，从同一目录加载权重。
+- [脉冲网络](examples/real_spikes.rs)可将 `shd` 换成 `semeion`、`weather` 或 `all`。在命令末尾追加 `eval` 可复评。
+
+完整流程覆盖 11 份数据源、13 个训练任务和 30 组读出实验，生成 43 份权重。请先核对数据划分和评估指标。版本、平台和浮点舍入差异可能改变权重哈希。
+
+## 测试与文档
+
+在完整源码根目录运行以下命令，检查 CPU 工作区并生成本地 API 文档。[工作区结构](docs/workspace.md) · [测试说明](docs/testing.md)
 
 ```sh
 cargo test --workspace --all-targets --locked --offline
 cargo test --workspace --doc --locked --offline
+cargo doc --locked --offline --no-deps --open
 ```
 
 ## 许可证
 
-框架代码采用 Apache License 2.0，SEMEION 数据采用 CC BY 4.0，Fashion-MNIST 数据采用 MIT 许可证。数据来源、抽样方式与署名见随包 datasets 目录。[许可证全文](LICENSE)
+框架代码采用 Apache License 2.0，SEMEION 数据采用 CC BY 4.0，Fashion-MNIST 数据采用 MIT 许可证。查阅[许可证全文](LICENSE)和 `datasets/` 中的数据来源与署名。

@@ -31,6 +31,9 @@ impl SynapseFilter {
     pub fn w(&self) -> Option<&Tensor> {
         self.w.as_ref()
     }
+    pub fn fixed_rate(&self) -> Option<f64> {
+        self.w.is_none().then_some(self.inv_tau)
+    }
     tensor_stream!();
     pub fn multi_step_with_state(
         &self,
@@ -76,6 +79,13 @@ pub struct NeuNorm {
     memory: RefCell<Option<Tensor>>,
 }
 impl NeuNorm {
+    pub fn dimensions(&self) -> [usize; 3] {
+        self.dims
+    }
+    pub fn decay(&self) -> f64 {
+        self.decay
+    }
+
     pub fn new(
         channels: usize,
         height: usize,

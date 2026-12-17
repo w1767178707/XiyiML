@@ -1,0 +1,574 @@
+use super::*;
+use std::cell::RefCell;
+
+#[derive(Debug, Default)]
+pub(super) struct Cache {
+    inference: RefCell<Vec<Arc<Execution>>>,
+    training: RefCell<Vec<Arc<Execution>>>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct UpdateKey {
+    pub optimizer: u32,
+    pub classes: bool,
+    pub trainable: Vec<bool>,
+}
+
+#[derive(Debug)]
+pub(super) struct Labels<'a> {
+    target: Option<Target<'a>>,
+    pub classes: bool,
+    storage: Option<(GpuTensor, usize, usize)>,
+}
+
+impl<'a> Labels<'a> {
+    pub(super) fn direct(target: Target<'a>) -> Self {
+        Self {
+            target: Some(target),
+            classes: !matches!(target, Target::Mse(_)),
+            storage: None,
+        }
+    }
+    pub fn bind(&mut self, gpu: &Gpu, batch: usize, width: usize) -> Result<&Buffer> {
+        let tensor = if let Some(target) = self.target {
+            let (buffer, classes) = target.prepare(gpu, batch, width)?;
+            let shape = if classes {
+                vec![batch]
+            } else {
+                vec![batch, width]
+            };
+            GpuTensor {
+                gpu: gpu.clone(),
+                shape,
+                buffer: buffer.into(),
+                tokens: None,
+            }
+        } else if self.classes {
+            gpu.allocate(&[batch])?
+        } else {
+            gpu.allocate(&[batch, width])?
+        };
+        Ok(&self.storage.insert((tensor, batch, width)).0.buffer)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Execution {
+    lease: storage::OutputLease,
+    key: Option<UpdateKey>,
+    input: GpuTensor,
+    direct: bool,
+    labels: Option<(GpuTensor, usize, usize)>,
+    output: GpuTensor,
+    commands: Program,
+}
+
+impl Cache {
+    pub(super) fn clear_training(&mut self) {
+        self.training.get_mut().clear();
+    }
+
+    pub(super) fn get(
+        &self,
+        input: &GpuTensor,
+        key: Option<UpdateKey>,
+        direct: bool,
+        target: Option<Target<'_>>,
+        build: impl FnOnce(&GpuTensor, &mut Labels<'_>) -> Result<GpuTensor>,
+    ) -> Result<Arc<Execution>> {
+        let mut entries = if key.is_some() {
+            self.training.borrow_mut()
+        } else {
+            self.inference.borrow_mut()
+        };
+        // In `y = model.forward(x)?` the previous y is live during the call.
+        // Look for a released slot before replacing either of the two plans.
+        let existing = entries.iter().position(|p| {
+            p.input.shape == input.shape
+                && p.key == key
+                && p.lease.available()
+                && match (p.input.tokens, input.tokens) {
+                    (Some(a), Some(b)) => a.accepts(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        if let Some(i) = existing {
+            let p = &entries[i];
+            if !p.direct
+                || (direct
+                    && input.buffer == p.input.buffer
+                    && match (&p.labels, target) {
+                        (None, None) => true,
+                        (Some((t, rows, cols)), Some(y)) if !matches!(y, Target::Classes(_)) => {
+                            y.prepare(&input.gpu, *rows, *cols)?.0 == t.buffer
+                        }
+                        _ => false,
+                    })
+            {
+                entries.swap(0, i);
+                return Ok(entries[0].clone());
+            }
+        }
+        // A changing batch switches once to private staging. A gather must never
+        // write into read-only storage owned by a previous caller.
+        let direct = direct && existing.is_none() && !matches!(target, Some(Target::Classes(_)));
+        let gpu = &input.gpu;
+        let bound = if direct {
+            input.clone()
+        } else {
+            let mut x = gpu.allocate(input.shape())?;
+            x.tokens = input.tokens;
+            x
+        };
+        let mut labels = Labels {
+            target: if direct { target } else { None },
+            classes: key.as_ref().is_some_and(|k| k.classes),
+            storage: None,
+        };
+        let (commands, output) = gpu.trace(|| build(&bound, &mut labels))?;
+        if let Some(i) = existing {
+            entries.remove(i);
+        }
+        entries.truncate(1);
+        let plan = Arc::new(Execution {
+            lease: storage::OutputLease::default(),
+            key,
+            direct,
+            input: bound,
+            labels: labels.storage,
+            output,
+            commands,
+        });
+        entries.insert(0, plan.clone());
+        Ok(plan)
+    }
+}
+
+impl Execution {
+    pub(super) fn bind_batch(
+        &self,
+        gather: impl FnOnce(&GpuTensor, &GpuTensor, [usize; 2]) -> Result<Dispatch>,
+    ) -> Result<(Program, GpuTensor)> {
+        let (target, rows, cols) = self
+            .labels
+            .as_ref()
+            .ok_or_else(|| invalid("training objective missing"))?;
+        let op = gather(&self.input, target, [*rows, *cols])?;
+        self.input.gpu.trace(|| {
+            self.input.gpu.record(|enc| {
+                op.encode(enc);
+                self.commands.encode(enc);
+                Ok(self.output.clone())
+            })
+        })
+    }
+
+    pub(super) fn repeat(
+        &self,
+        input: &GpuTensor,
+        target: Target<'_>,
+        opt: mlp::Update<'_>,
+        count: usize,
+    ) -> Result<GpuTensor> {
+        let (dst, rows, cols) = self
+            .labels
+            .as_ref()
+            .ok_or_else(|| invalid("training objective missing"))?;
+        let (src, _) = target.prepare(&input.gpu, *rows, *cols)?;
+        self.output.collect_losses(
+            opt,
+            count,
+            |enc| {
+                if !self.direct {
+                    self.input.copy_from(enc, &input.buffer);
+                    dst.copy_from(enc, &src);
+                }
+            },
+            |enc| self.commands.encode(enc),
+        )
+    }
+
+    pub(super) fn run(
+        &self,
+        input: &GpuTensor,
+        target: Option<(Target<'_>, mlp::Update<'_>)>,
+    ) -> Result<GpuTensor> {
+        let gpu = &input.gpu;
+        let labels = match (&self.labels, target) {
+            (Some((dst, rows, cols)), Some((target, opt))) => {
+                let (src, classes) = target.prepare(gpu, *rows, *cols)?;
+                if classes != self.key.as_ref().is_some_and(|k| k.classes) {
+                    return Err(invalid("GPU objective changed"));
+                }
+                Some((src, dst, opt, opt.schedule(gpu, 1)?))
+            }
+            (None, None) => None,
+            _ => return Err(invalid("GPU target mismatch")),
+        };
+        let result = if labels.is_none() {
+            self.lease.export(&self.output)
+        } else {
+            gpu.allocate(self.output.shape())?
+        };
+        gpu.record(|enc| {
+            if !self.direct {
+                self.input.copy_from(enc, &input.buffer);
+            }
+            if let Some((src, dst, opt, params)) = labels {
+                opt.set_step(enc, params.as_ref(), 0);
+                if !self.direct {
+                    dst.copy_from(enc, &src);
+                }
+            }
+            self.commands.encode(enc);
+            if self.key.is_some() {
+                result.copy_from(enc, &self.output.buffer);
+            }
+            Ok(result)
+        })
+    }
+}
+
+impl Accelerated<'_> {
+    /// Record inference against an existing GPU batch, including validated token IDs.
+    /// The binding never writes into the caller's tensor. Recording submits no work.
+    pub fn bind_inference(&self, input: &GpuTensor) -> Result<BoundInference<'_>> {
+        self.gpu.check(input)?;
+        self.bind_device_input(input.clone(), false)
+    }
+
+    /// Record an inference stream with a private, replaceable F32 input slot.
+    /// Use `write_input` between batches of the same shape.
+    pub fn bind_host(&self, input: &Tensor) -> Result<BoundInference<'_>> {
+        if input.dtype() != xiyiml::DType::F32 {
+            return Err(invalid("host inference binding requires F32 input"));
+        }
+        let slot = self.gpu.allocate(&input.shape())?;
+        let mut binding = self.bind_device_input(slot, true)?;
+        binding.write_input(input)?;
+        Ok(binding)
+    }
+
+    fn bind_device_input(&self, input: GpuTensor, writable: bool) -> Result<BoundInference<'_>> {
+        if !self.fallback.is_empty() {
+            return Err(invalid(
+                "inference binding requires device kernels for every layer",
+            ));
+        }
+        let (commands, output) = self.gpu.trace(|| match &self.plan {
+            Plan::Mlp { model, .. } => model.bound_forward(&input),
+            Plan::Chain(ops) => self.device_forward(ops, None, &input),
+            Plan::Graph(ops, route) => self.device_forward(ops, Some(route), &input),
+        })?;
+        Ok(BoundInference::from_program(
+            &self.gpu, input, writable, commands, output,
+        ))
+    }
+
+    /// Release all reusable bindings and scratch space without changing weights.
+    pub fn clear_cache(&mut self) {
+        self.cache = Cache::default();
+        if let Plan::Mlp { model, .. } = &mut self.plan {
+            model.clear_cache();
+        }
+    }
+
+    fn device_forward(
+        &self,
+        ops: &[Kernel<'_>],
+        route: Option<&graph::Routing>,
+        input: &GpuTensor,
+    ) -> Result<GpuTensor> {
+        match route {
+            Some(graph) => graph.forward(ops, input),
+            None => ops.iter().try_fold(input.clone(), |x, k| k.run(&x)),
+        }
+    }
+
+    pub(super) fn cached_forward(
+        &self,
+        ops: &[Kernel<'_>],
+        route: Option<&graph::Routing>,
+        input: &GpuTensor,
+    ) -> Result<GpuTensor> {
+        // Independent captures must own every binding that they can replay later.
+        if SEGMENT.with_borrow(Option::is_some)
+            || (route.is_none()
+                && ops.len() <= 1
+                && !matches!(
+                    ops,
+                    [Kernel::Conv(..)
+                        | Kernel::Resample(_)
+                        | Kernel::Rearrange(_)
+                        | Kernel::TemporalNorm(_)]
+                ))
+        {
+            return self.gpu.segment(|| self.device_forward(ops, route, input));
+        }
+        self.cache
+            .get(input, None, true, None, |x, _| {
+                self.device_forward(ops, route, x)
+            })?
+            .run(input, None)
+    }
+
+    // Immediate readback in the same command buffer never exposes an output handle.
+    pub(super) fn readback_forward(&self, input: &GpuTensor) -> Result<GpuTensor> {
+        self.gpu.check(input)?;
+        let (ops, route) = match &self.plan {
+            Plan::Mlp { .. } => return self.forward(input),
+            Plan::Chain(ops) if ops.len() <= 1 => return self.device_forward(ops, None, input),
+            Plan::Chain(ops) => (ops, None),
+            Plan::Graph(ops, route) => (ops, Some(route)),
+        };
+        let plan = self.cache.get(input, None, false, None, |x, _| {
+            self.device_forward(ops, route, x)
+        })?;
+        self.gpu.record(|enc| {
+            plan.input.copy_from(enc, &input.buffer);
+            plan.commands.encode(enc);
+            Ok(plan.output.clone())
+        })
+    }
+}
+
+/// Reusable device inference for a fixed input layout. Each replay keeps the
+/// intermediate buffers and final result private. Use `snapshot` to retain a
+/// result across batches or `into_output` to take the final result without copying.
+#[derive(Debug)]
+pub struct BoundInference<'a> {
+    gpu: &'a Gpu,
+    input: GpuTensor,
+    writable: bool,
+    commands: Program,
+    output: GpuTensor,
+    classes: Option<(Dispatch, GpuTensor)>,
+    ready: bool,
+}
+
+impl<'a> BoundInference<'a> {
+    pub(crate) fn from_program(
+        gpu: &'a Gpu,
+        input: GpuTensor,
+        writable: bool,
+        commands: Program,
+        output: GpuTensor,
+    ) -> Self {
+        Self {
+            gpu,
+            input,
+            writable,
+            commands,
+            output,
+            classes: None,
+            ready: false,
+        }
+    }
+
+    pub(crate) fn into_program(self) -> (Program, GpuTensor) {
+        (self.commands, self.output)
+    }
+
+    pub fn input_shape(&self) -> &[usize] {
+        self.input.shape()
+    }
+
+    pub fn output_shape(&self) -> &[usize] {
+        self.output.shape()
+    }
+
+    /// Queue one F32 upload to a slot created by `bind_host`, without a device
+    /// wait, separate submission or temporary GPU tensor. Invalidates the last result.
+    pub fn write_input(&mut self, input: &Tensor) -> Result<()> {
+        if !self.writable {
+            return Err(invalid(
+                "resident inputs are read-only. Use bind_host for streaming",
+            ));
+        }
+        self.input.write_slot(input)?;
+        self.ready = false;
+        Ok(())
+    }
+
+    fn batch_shape(&self, stack: &GpuTensor) -> Result<Vec<usize>> {
+        self.gpu.check(stack)?;
+        if !self.writable || stack.tokens.is_some() || self.output.tokens.is_some() {
+            return Err(invalid(
+                "use bind_host and floating point batches for streaming",
+            ));
+        }
+        let Some((&count, shape)) = stack.shape().split_first() else {
+            return Err(invalid("expected a stack of input batches"));
+        };
+        if shape != self.input.shape() || count == 0 {
+            return Err(invalid("expected [requests, ...bound input shape]"));
+        }
+        let mut output = vec![count];
+        output.extend_from_slice(self.output.shape());
+        Ok(output)
+    }
+
+    fn encode_batches(&self, enc: &mut CommandEncoder, stack: &GpuTensor, output: &Buffer) {
+        let n = self.input.buffer.size();
+        let m = self.output.buffer.size();
+        for i in 0..stack.shape()[0] as u64 {
+            enc.copy_buffer_to_buffer(&stack.buffer, i * n, &self.input.buffer, 0, n);
+            self.commands.encode(enc);
+            enc.copy_buffer_to_buffer(&self.output.buffer, 0, output, i * m, m);
+        }
+    }
+
+    /// Run distinct batches from a resident stack in order. The last input and
+    /// output stay bound. The returned stack owns independent storage.
+    pub fn forward_batches(&mut self, stack: &GpuTensor) -> Result<GpuTensor> {
+        let shape = self.batch_shape(stack)?;
+        let out = self.gpu.allocate(&shape)?;
+        self.gpu.record(|enc| {
+            self.encode_batches(enc, stack, &out.buffer);
+            Ok(())
+        })?;
+        self.ready = true;
+        Ok(out)
+    }
+
+    /// One upload and one readback for same-shaped inputs. Each forward sees
+    /// the original batch size, even when the model reduces over the batch.
+    pub fn predict_many(&mut self, batches: &[Tensor]) -> Result<Tensor> {
+        if !self.writable
+            || batches.is_empty()
+            || batches
+                .iter()
+                .any(|x| x.shape() != self.input.shape() || x.dtype() != xiyiml::DType::F32)
+        {
+            return Err(invalid("use bind_host with nonempty matching F32 batches"));
+        }
+        let stack = self
+            .gpu
+            .upload(&xiyiml::no_grad(|| Tensor::stack(batches, 0))?)?;
+        let shape = self.batch_shape(&stack)?;
+        let result = self.gpu.readback(
+            self.gpu.bytes(&shape)?,
+            |enc, staging| self.encode_batches(enc, &stack, staging),
+            |bytes| readback::tensor(bytes, &shape),
+        )?;
+        self.ready = true;
+        Ok(result)
+    }
+
+    /// Run once on the device, without staging the input or copying the result.
+    pub fn replay(&mut self) -> Result<()> {
+        self.gpu.record(|enc| {
+            self.commands.encode(enc);
+            Ok(())
+        })?;
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Run once and read the output directly in the same submission.
+    pub fn predict(&mut self) -> Result<Tensor> {
+        let size = self.output.buffer.size();
+        let result = self.gpu.readback(
+            size,
+            |enc, staging| {
+                self.commands.encode(enc);
+                enc.copy_buffer_to_buffer(&self.output.buffer, 0, staging, 0, size);
+            },
+            |bytes| readback::tensor(bytes, self.output.shape()),
+        )?;
+        self.ready = true;
+        Ok(result)
+    }
+
+    /// Run once and read one class ID per row. Subsequent calls reuse the argmax binding.
+    pub fn classify(&mut self) -> Result<Vec<usize>> {
+        if self.classes.is_none() {
+            let [rows, cols] = self.output.matrix()?;
+            let indices = self.gpu.allocate(&[rows])?;
+            let groups = (rows as u32).div_ceil(128);
+            let op = self.gpu.prepare(
+                &self.gpu.0.argmax,
+                &[cols as u32, 1, rows as u32, 0],
+                &[&self.output.buffer, &indices.buffer],
+                [groups.min(65535), groups.div_ceil(65535)],
+            )?;
+            self.classes = Some((op, indices));
+        }
+        let (op, indices) = self.classes.as_ref().unwrap();
+        let size = indices.buffer.size();
+        let result = self.gpu.readback(
+            size,
+            |enc, staging| {
+                self.commands.encode(enc);
+                op.encode(enc);
+                enc.copy_buffer_to_buffer(&indices.buffer, 0, staging, 0, size);
+            },
+            |bytes| {
+                Ok(bytemuck::try_cast_slice::<u8, u32>(bytes)
+                    .map_err(backend)?
+                    .iter()
+                    .map(|&v| v as usize)
+                    .collect())
+            },
+        )?;
+        self.ready = true;
+        Ok(result)
+    }
+
+    fn require_result(&self) -> Result<()> {
+        if !self.ready {
+            return Err(invalid("run inference on the current input first"));
+        }
+        Ok(())
+    }
+
+    /// Make an independent device copy of the last result, without another forward pass.
+    pub fn snapshot(&self) -> Result<GpuTensor> {
+        self.require_result()?;
+        let mut owned = self.gpu.allocate(self.output.shape())?;
+        owned.tokens = self.output.tokens;
+        self.gpu.record(|enc| {
+            owned.copy_from(enc, &self.output.buffer);
+            Ok(owned)
+        })
+    }
+
+    /// Finish this binding and return its latest result without submitting extra work.
+    pub fn into_output(self) -> Result<GpuTensor> {
+        self.require_result()?;
+        Ok(self.output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires hardware Vulkan compute"]
+    fn live_previous_result_allows_two_slot_replay() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let tensor = |value| Tensor::from_f32_values(vec![value; 6], vec![1, 1, 2, 3]);
+        let x = gpu.upload(&tensor(0.)?)?;
+        let layer = nn::ReflectionPad2d::new([1; 4]);
+        let net = gpu.accelerate(&layer)?;
+        let mut output = net.forward(&x)?;
+        let first = Arc::downgrade(&net.cache.inference.borrow()[0]);
+        for i in 1..=6 {
+            x.write_slot(&tensor(i as f32)?)?;
+            let next = net.forward(&x)?;
+            assert_eq!(output.to_cpu()?.data(), vec![f64::from(i - 1); 20]);
+            output = next;
+            let entries = net.cache.inference.borrow();
+            assert_eq!(entries.len(), 2);
+            assert!(entries.iter().all(|p| p.direct));
+            assert!(Arc::ptr_eq(
+                &first.upgrade().unwrap(),
+                &entries[i as usize % 2]
+            ));
+        }
+        assert_eq!(output.to_cpu()?.data(), vec![6.; 20]);
+        Ok(())
+    }
+}

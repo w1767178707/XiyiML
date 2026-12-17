@@ -34,6 +34,7 @@ pub(super) fn four_dots<const D: usize>(
 /// Full eight-key groups can write a fixed vector directly to each score row.
 /// Widened F32 operands have an exact F64 product. For those operands only,
 /// an FMA gives the same rounded sum as multiplying then adding in F64.
+#[inline(never)]
 pub(super) fn full_dots<const D: usize, const F32_PRODUCT: bool>(
     queries: &[[f64; D]; 4],
     packed: &[f64],
@@ -123,6 +124,7 @@ pub(super) fn causal_head(
     }
 }
 
+#[inline(never)]
 pub(super) fn four_weighted<const D: usize, const F32_PRODUCT: bool>(
     probs: &[f64],
     values: &[[f64; D]],
@@ -131,35 +133,75 @@ pub(super) fn four_weighted<const D: usize, const F32_PRODUCT: bool>(
 ) {
     let mut sums = [[0.; D]; 4];
     let keys = values.len();
-    let rows: [&[f64]; 4] = std::array::from_fn(|i| &probs[i * keys..(i + 1) * keys]);
+    let (a, rest) = probs.split_at(keys);
+    let (b, rest) = rest.split_at(keys);
+    let (c, d) = rest.split_at(keys);
     for (j, v) in values.iter().enumerate() {
-        for (sums, row) in sums.iter_mut().zip(rows) {
-            let p = round(row[j]);
-            for (s, &x) in sums.iter_mut().zip(v) {
-                *s = if F32_PRODUCT {
-                    p.mul_add(x, *s)
-                } else {
-                    *s + p * x
-                };
+        let (a, b, c, d) = (round(a[j]), round(b[j]), round(c[j]), round(d[j]));
+        for (i, &x) in v.iter().enumerate() {
+            if F32_PRODUCT {
+                sums[0][i] = a.mul_add(x, sums[0][i]);
+                sums[1][i] = b.mul_add(x, sums[1][i]);
+                sums[2][i] = c.mul_add(x, sums[2][i]);
+                sums[3][i] = d.mul_add(x, sums[3][i]);
+            } else {
+                sums[0][i] += a * x;
+                sums[1][i] += b * x;
+                sums[2][i] += c * x;
+                sums[3][i] += d * x;
             }
         }
     }
     *out = sums;
 }
 
+// dQ contracts dS with K over the key dimension. Streaming one panel
+// at a time keeps the four 8-wide accumulators in registers.
+fn panel_weighted<const D: usize>(
+    ds: &[f64],
+    width: usize,
+    panels: &[[f64; D]],
+    dq: &mut [[f64; D]; 4],
+) {
+    for (col, block) in panels
+        .as_flattened()
+        .as_chunks::<8>()
+        .0
+        .chunks_exact(panels.len())
+        .enumerate()
+    {
+        let mut sums = [[0.; 8]; 4];
+        four_weighted::<8, false>(ds, &block[..width], &mut sums, &|x| x);
+        for (dst, sum) in dq.iter_mut().zip(sums) {
+            dst[col * 8..][..8].copy_from_slice(&sum);
+        }
+    }
+}
+
 // Accumulate gradients for four adjacent queries before writing each key or
 // value gradient row back. Additions follow original query order.
-fn four_outer<const D: usize>(dst: &mut [[f64; D]], coefficients: &[f64], rows: &[[f64; D]; 4]) {
+fn four_outer<const D: usize, const EXACT: bool>(
+    dst: &mut [[f64; D]],
+    coefficients: &[f64],
+    rows: &[[f64; D]; 4],
+) {
     let keys = dst.len();
-    let p: [&[f64]; 4] = std::array::from_fn(|i| &coefficients[i * keys..(i + 1) * keys]);
+    let [a, b, c, d] = rows;
+    let (p0, rest) = coefficients.split_at(keys);
+    let (p1, rest) = rest.split_at(keys);
+    let (p2, p3) = rest.split_at(keys);
     for (j, dest) in dst.iter_mut().enumerate() {
-        let mut accum = *dest;
-        for (row, p) in rows.iter().zip(p) {
-            for (x, &v) in accum.iter_mut().zip(row) {
-                *x += p[j] * v;
-            }
+        let (w, x, y, z) = (p0[j], p1[j], p2[j], p3[j]);
+        for i in 0..D {
+            dest[i] = if EXACT {
+                z.mul_add(
+                    d[i],
+                    y.mul_add(c[i], x.mul_add(b[i], w.mul_add(a[i], dest[i]))),
+                )
+            } else {
+                (((dest[i] + w * a[i]) + x * b[i]) + y * c[i]) + z * d[i]
+            };
         }
-        *dest = accum;
     }
 }
 
@@ -223,17 +265,18 @@ pub(super) fn causal_backward(
             d[keep..].fill(0.);
         }
         four_weighted::<8, false>(ds, &keys[..width], dq, &|x| x);
-        four_outer(&mut dk[..width], ds, q);
-        four_outer(&mut dv[..width], pv, g);
+        four_outer::<_, false>(&mut dk[..width], ds, q);
+        four_outer::<_, false>(&mut dv[..width], pv, g);
     }
 }
 
-pub(super) fn backward_four<const D: usize>(
+#[inline(never)]
+pub(super) fn backward_tiles<const D: usize>(
     layout: Layout,
     [queries, keys, packed]: [&[f64]; 3],
-    [p, grad]: [&[f64]; 2],
+    grad: &[f64],
     [dq, dk, dv]: [&mut [f64]; 3],
-    [ds, pv]: [&mut [f64]; 2],
+    [ds, p]: [&mut [f64]; 2],
     round: &impl Fn(f64) -> f64,
 ) {
     let input = queries.as_chunks::<D>().0.as_chunks::<4>().0;
@@ -242,41 +285,64 @@ pub(super) fn backward_four<const D: usize>(
     let dk = dk.as_chunks_mut::<D>().0;
     let dv = dv.as_chunks_mut::<D>().0;
     let dq = dq.as_chunks_mut::<D>().0.as_chunks_mut::<4>().0;
-    for (i, (((q, g), dq), probs)) in input
-        .iter()
-        .zip(upstream)
-        .zip(dq)
-        .zip(p.chunks_exact(4 * layout.keys))
+    let stripe = 4 * layout.keys;
+    let exact =
+        cfg!(target_feature = "fma") && D >= 16 && grad.iter().all(|&x| f64::from(x as f32) == x);
+    for (g, s) in upstream.iter().zip(ds.chunks_exact_mut(stripe)) {
+        if !layout.keys.is_multiple_of(8) {
+            four_dots(g, packed, s, layout.keys);
+        } else if exact {
+            full_dots::<D, true>(g, packed, s, layout.keys);
+        } else {
+            full_dots::<D, false>(g, packed, s, layout.keys);
+        }
+    }
+    for (i, (scores, probs)) in ds
+        .chunks_exact_mut(stripe)
+        .zip(p.chunks_exact_mut(stripe))
         .enumerate()
     {
-        if layout.full_tile() {
-            // Upstream gradients can carry extra F64 precision.
-            full_dots::<D, false>(g, packed, ds, layout.keys);
-        } else {
-            four_dots(g, packed, ds, layout.keys);
-        }
-        let corrections = layout
-            .full_tile()
-            .then(|| row_corrections(ds, probs, layout.keys));
-        for (j, ((ds, pv), p)) in ds
+        let corrections =
+            (layout.full_tile() || D >= 16).then(|| row_corrections(scores, probs, layout.keys));
+        for (j, (s, row)) in scores
             .chunks_exact_mut(layout.keys)
-            .zip(pv.chunks_exact_mut(layout.keys))
-            .zip(probs.chunks_exact(layout.keys))
+            .zip(probs.chunks_exact_mut(layout.keys))
             .enumerate()
         {
             let dot = corrections.map_or_else(
-                || ds.iter().zip(p).map(|(&x, &y)| x * y).sum::<f64>(),
+                || s.iter().zip(row.iter()).map(|(&x, &y)| x * y).sum::<f64>(),
                 |dots| dots[j],
             );
-            for ((d, pr), &prob) in ds.iter_mut().zip(pv).zip(p) {
-                *d = prob * (*d - dot) * layout.scale;
-                *pr = round(prob);
+            // Keep full precision through the softmax VJP, then reuse P for dV.
+            for (d, prob) in s.iter_mut().zip(row) {
+                *d = *prob * (*d - dot) * layout.scale;
+                *prob = round(*prob);
             }
-            ds[layout.allowed(4 * i + j)..].fill(0.);
+            let query = 4 * i + j;
+            let valid = if query < layout.queries {
+                layout.allowed(query)
+            } else {
+                0
+            };
+            s[valid..].fill(0.);
         }
-        four_weighted::<D, false>(ds, keys, dq, &|x| x);
-        four_outer(dk, ds, q);
-        four_outer(dv, pv, g);
+    }
+    for (out, s) in dq.iter_mut().zip(ds.chunks_exact(stripe)) {
+        if D >= 16 {
+            panel_weighted(s, layout.keys, keys, out);
+        } else {
+            four_weighted::<D, false>(s, keys, out, &|x| x);
+        }
+    }
+    for (q, s) in input.iter().zip(ds.chunks_exact(stripe)) {
+        four_outer::<_, false>(dk, s, q);
+    }
+    for (g, probs) in upstream.iter().zip(p.chunks_exact(stripe)) {
+        if exact {
+            four_outer::<_, true>(dv, probs, g);
+        } else {
+            four_outer::<_, false>(dv, probs, g);
+        }
     }
 }
 

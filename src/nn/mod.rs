@@ -16,6 +16,10 @@ pub(crate) mod dynamic_quantization;
 mod embedding_bag;
 mod extra;
 mod fractional;
+mod flow;
+pub use flow::{FlowExpr,FlowMethod,ScalarFlow};
+mod graph;
+pub use graph::{ForwardGraph, GraphFunction, GraphOp, GraphValue};
 pub mod functional;
 mod functional_layers;
 mod fusion;
@@ -164,7 +168,25 @@ macro_rules! register_step_children {
 /// select dropout and normalization behavior. Evaluation does not itself disable
 /// gradients: use [`crate::no_grad`] for inference.
 pub trait Module: Debug {
-    fn forward(&self, input: &Tensor) -> Result<Tensor>;
+    /// Implement either eager forward or a reusable graph for both eager and compiled execution.
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        self.forward_graph()?
+            .ok_or_else(|| {
+                crate::Error::InvalidArgument(format!(
+                    "{} must implement forward or forward_graph",
+                    self.module_type_name()
+                ))
+            })?
+            .forward(input)
+    }
+    fn forward_graph(&self) -> Result<Option<ForwardGraph<'_>>> {
+        Ok(None)
+    }
+    /// Optional equivalent of forward followed by mean_dim(axis, false).
+    /// Returning None must leave the module's state unchanged.
+    fn try_forward_mean(&self, _input: &Tensor, _axis: isize) -> Option<Result<Tensor>> {
+        None
+    }
     fn temporal_memory(&self) -> Option<&dyn TemporalMemory> {
         None
     }

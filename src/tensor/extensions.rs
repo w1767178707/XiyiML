@@ -11,13 +11,6 @@ pub enum ScatterReduction {
     Amin,
 }
 
-fn axis(dim: isize, rank: usize) -> Result<usize> {
-    let d = if dim < 0 { rank as isize + dim } else { dim };
-    if d < 0 || d as usize >= rank {
-        return Err(Error::InvalidShape("axis outside tensor rank".into()));
-    }
-    Ok(d as usize)
-}
 fn scatter_map(base: &Tensor, dim: isize, index: &Tensor, source: &Tensor) -> Result<Vec<usize>> {
     let a = axis(dim, base.ndim())?;
     let s = source.shape();
@@ -104,65 +97,6 @@ impl Tensor {
         let mut repeats = vec![1; self.ndim().saturating_sub(dims.len())];
         repeats.extend_from_slice(dims);
         self.repeat(&repeats)
-    }
-    pub fn flip(&self, dims: &[isize]) -> Result<Self> {
-        let axes = dims
-            .iter()
-            .map(|&d| axis(d, self.ndim()))
-            .collect::<Result<Vec<_>>>()?;
-        if axes.iter().copied().collect::<HashSet<_>>().len() != axes.len() {
-            return Err(Error::InvalidArgument(
-                "flip dimensions must be unique".into(),
-            ));
-        }
-        let s = self.shape();
-        let st = strides(&s);
-        let map = (0..self.numel())
-            .map(|i| {
-                (0..s.len())
-                    .map(|d| {
-                        let c = i / st[d] % s[d];
-                        (if axes.contains(&d) { s[d] - 1 - c } else { c }) * st[d]
-                    })
-                    .sum()
-            })
-            .collect();
-        self.take_map(map, s)
-    }
-    /// Empty dims flatten the tensor first; otherwise each shift has one axis.
-    pub fn roll(&self, shifts: &[isize], dims: &[isize]) -> Result<Self> {
-        if dims.is_empty() {
-            if shifts.len() != 1 {
-                return Err(Error::InvalidArgument(
-                    "flattened roll needs one shift".into(),
-                ));
-            }
-            return self.flatten()?.roll(shifts, &[0])?.reshape(&self.shape());
-        }
-        if shifts.len() != dims.len() {
-            return Err(Error::InvalidArgument("roll shifts/dims differ".into()));
-        }
-        let s = self.shape();
-        let st = strides(&s);
-        let empty = self.numel() == 0;
-        let mut offsets = vec![0usize; s.len()];
-        for (&shift, &dim) in shifts.iter().zip(dims) {
-            let a = axis(dim, s.len())?;
-            if s[a] != 0 && !empty {
-                offsets[a] = (offsets[a] + shift.rem_euclid(s[a] as isize) as usize) % s[a];
-            }
-        }
-        let map = (0..self.numel())
-            .map(|i| {
-                (0..s.len())
-                    .map(|d| {
-                        let c = i / st[d] % s[d];
-                        ((c + s[d] - offsets[d]) % s[d]) * st[d]
-                    })
-                    .sum()
-            })
-            .collect();
-        self.take_map(map, s)
     }
     pub fn unbind(&self, dim: isize) -> Result<Vec<Self>> {
         let a = axis(dim, self.ndim())?;
@@ -300,12 +234,31 @@ impl Tensor {
                 *batch.next().expect("batch dimension")
             };
         }
-        elements(&shape)?;
+        let size = elements(&shape)?;
         let dst = strides(&shape);
         let src = strides(&s);
         let others = (0..rank).filter(|&i| i != a && i != b).collect::<Vec<_>>();
         let row = offset.unsigned_abs() * usize::from(offset < 0);
         let col = offset.unsigned_abs() * usize::from(offset > 0);
+        if self.dtype() == DType::F32
+            && (!is_grad_enabled() || !self.requires_grad())
+            && !crate::amp::is_autocast_enabled()
+            && a.min(b) == rank - 2
+            && self.numel() != 0
+        {
+            // Consecutive batch matrices have disjoint diagonals. Avoid a
+            // flat index map and a dense F64 scatter buffer in inference.
+            let mut out = vec![0f32; size];
+            let start = row * dst[a] + col * dst[b];
+            self.with_f32_data(|values| {
+                for (matrix, vector) in out.chunks_exact_mut(d * d).zip(values.chunks_exact(n)) {
+                    for (cell, &v) in matrix[start..].iter_mut().step_by(d + 1).zip(vector) {
+                        *cell += v;
+                    }
+                }
+            });
+            return Self::from_f32_values(out, shape);
+        }
         let map = (0..self.numel())
             .map(|i| {
                 let j = i % n;

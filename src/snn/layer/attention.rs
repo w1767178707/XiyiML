@@ -1,7 +1,7 @@
 use super::*;
 
 fn max_along(x: &Tensor, dim: isize) -> Result<Tensor> {
-    x.gather(dim, &x.argmax_dim(dim, true)?)
+    x.max_first(dim, true)
 }
 
 /// Shared two-layer gate over time, applied to average and maximum pooled features.
@@ -49,8 +49,9 @@ impl TemporalWiseAttention {
     }
 }
 macro_rules! attention_module {
-    ($name:ident) => {
+    ($name:ident $(, $graph:item)?) => {
         impl Module for $name {
+            $($graph)?
             fn forward(&self, x: &Tensor) -> Result<Tensor> {
                 self.run(x, None)
             }
@@ -198,4 +199,30 @@ impl MultiDimensionalAttention {
         z.mul(&score)?.relu()
     }
 }
-attention_module!(MultiDimensionalAttention);
+attention_module!(
+    MultiDimensionalAttention,
+    fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        let mut g = nn::ForwardGraph::new();
+        let mut z = g.expect_rank(g.input(), 5)?;
+        if let Some(time) = &self.temporal {
+            z = g.apply_named(z, "temporal", time)?;
+        }
+        if let Some(channel) = &self.channel {
+            let channels = g.transpose(z, 1, 2)?;
+            let gated = g.apply_named(channels, "channel", channel)?;
+            z = g.transpose(gated, 1, 2)?;
+        }
+        if let Some(spatial) = &self.spatial {
+            let grid = g.flatten_range(z, 1, 2)?;
+            let mean = g.mean_dim(grid, 1, true)?;
+            let peak = g.max_first(grid, 1, true)?;
+            let pooled = g.concat(mean, peak, 1)?;
+            let score = g.apply_named(pooled, "spatial", spatial)?;
+            let gate = g.sigmoid(score)?;
+            let aligned = g.unsqueeze(gate, 1)?;
+            z = g.mul(z, aligned)?;
+        }
+        g.relu(z)?;
+        Ok(Some(g))
+    }
+);

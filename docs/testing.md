@@ -62,15 +62,3 @@ The inventory checks the public Rust API against the PyTorch 2.15.0 documentatio
 ```sh
 python tools/audit_ann_operators.py
 ```
-
-## CPU 模型计时 · CPU model benchmarks
-
-在源码 workspace 中，从相同初始权重运行 MLP、CNN、GRU 和注意力模型。训练计时包含清零梯度、前向、反向和参数更新。比较脚本使用本机 Python 环境中的 CPU PyTorch 和 safetensors。
-
-From the source workspace, run paired eager inference and training benchmarks with identical initial weights. The comparison also checks outputs, gradients and updated parameters. Use the same thread count on both sides.
-
-```sh
-cargo build --release --locked --offline --example cpu_model_bench
-python tools/compare_cpu_models.py --suite all --threads 1 --output cpu-models-1t.json
-python tools/compare_cpu_models.py --suite all --threads 4 --output cpu-models-4t.json
-```

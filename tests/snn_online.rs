@@ -1,6 +1,6 @@
 use xiyiml::{
     Result, Tensor, no_grad,
-    optim::{Adam, Optimizer, Sgd},
+    optim::{Adam, Optimizer, Sgd, SgdConfig},
     snn::{
         Neuron,
         online::{Fptt, Pass, tbptt},
@@ -115,6 +115,53 @@ fn failed_probe_rolls_back_adam_state_and_stream() -> Result<()> {
 }
 
 #[test]
+fn probe_with_finite_loss_and_bad_gradient_restores_warm_optimizer() -> Result<()> {
+    for sliced in [false, true] {
+        let full = Tensor::from_f32_values(vec![1., 2., 3., 4., 5.], vec![5])?;
+        let w = if sliced {
+            full.narrow(0, 1, 3)?.detach()
+        } else {
+            full.clone()
+        };
+        w.set_requires_grad(true)?;
+        let mut opt = Sgd::with_config(
+            vec![w.clone()],
+            SgdConfig {
+                momentum: 0.87,
+                weight_decay: 0.02,
+                nesterov: true,
+                ..SgdConfig::default()
+            },
+        )?;
+        let mut online = Fptt::new(&opt, 0.3)?;
+        let x = Tensor::ones(&[3])?;
+        let fit = |_: &Tensor, _: &Tensor, _: Option<&()>, _: Pass| Ok((w.square()?.sum()?, ()));
+        online.train(&mut opt, &x, &x, &mut None, fit)?;
+        let before = full.data();
+        let average = online.running_average()[0].data();
+        let moments = opt.state_dict();
+        let mut state = None;
+        let result = online.train(&mut opt, &x, &x, &mut state, |_, _, _, pass| {
+            let loss = if pass == Pass::Train {
+                w.square()?.sum()?
+            } else {
+                assert_ne!(full.data(), before);
+                w.sub(&w.detach())?.sqrt()?.sum()?
+            };
+            Ok((loss, ()))
+        });
+        assert!(result.is_err());
+        assert_eq!(full.data(), before);
+        assert_eq!(opt.state_dict(), moments);
+        assert_eq!(online.running_average()[0].data(), average);
+        assert!(state.is_none() && w.grad().is_none());
+        online.train(&mut opt, &x, &x, &mut state, fit)?;
+        assert_eq!(opt.state_dict().step, moments.step + 3);
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_spike_state_advances_once_per_frame() -> Result<()> {
     let w = Tensor::parameter(vec![0.3], [])?;
     let mut opt = Sgd::new(vec![w.clone()], 0.01)?;
@@ -161,6 +208,68 @@ fn disconnected_fptt_loss_or_probe_cannot_hide_behind_regularization() -> Result
         assert!(state.is_none());
         assert_eq!(initial, opt.state_dict());
         assert_eq!(w.item()?, 0.7);
+    }
+    Ok(())
+}
+
+#[test]
+fn fptt_f32_retains_tensor_rounding_and_disconnected_penalties() -> Result<()> {
+    fn vector(step: usize) -> Result<Tensor> {
+        Tensor::from_f32_values(
+            (0..19)
+                .map(|i| ((i * 83 + step * 11) % 73) as f32 / 37. - 0.87)
+                .collect(),
+            vec![19],
+        )
+    }
+    let params = vec![vector(0)?, vector(1)?];
+    let mut expected = params.iter().map(Tensor::copy).collect::<Vec<_>>();
+    let mut averages = expected.iter().map(Tensor::copy).collect::<Vec<_>>();
+    for p in &params {
+        p.set_requires_grad(true)?;
+    }
+    let mut opt = Sgd::new(params.clone(), 0.03125)?;
+    let alpha = 0.37;
+    let mut online = Fptt::new(&opt, alpha)?;
+    let x = Tensor::from_f32_values(vec![1., 2., 3., 4., 5.], vec![5, 1])?;
+    online.train(&mut opt, &x, &x, &mut None, |v, _, _, pass| {
+        let i = v.item()? as usize;
+        let seed = vector(i + usize::from(pass == Pass::Probe))?;
+        Ok((params[i % 2].mul(&seed)?.sum()?, ()))
+    })?;
+    let mut prev: Option<Vec<Tensor>> = None;
+    for i in 1..=5 {
+        let mut probes = Vec::new();
+        for j in 0..2 {
+            let center = match &prev {
+                Some(v) => averages[j].add(&v[j].scale(0.5 / alpha)?)?,
+                None => averages[j].clone(),
+            };
+            let penalty = expected[j].sub(&center)?.scale(alpha / 19.)?;
+            let grad = if i % 2 == j {
+                vector(i)?.add(&penalty)?
+            } else {
+                penalty
+            };
+            expected[j] = expected[j].sub(&grad.scale(0.03125)?)?;
+            if i < 5 {
+                let probe = if i % 2 == j {
+                    vector(i + 1)?
+                } else {
+                    vector(i)?.scale(0.)?
+                };
+                averages[j] = expected[j]
+                    .add(&averages[j])?
+                    .scale(0.5)?
+                    .sub(&probe.scale(0.5 / alpha)?)?;
+                probes.push(probe);
+            }
+        }
+        prev = Some(probes);
+    }
+    for j in 0..2 {
+        assert_eq!(params[j].data(), expected[j].data());
+        assert_eq!(online.running_average()[j].data(), averages[j].data());
     }
     Ok(())
 }

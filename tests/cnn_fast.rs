@@ -9,14 +9,24 @@ use xiyiml::{
 // use non-dyadic values so a changed reduction order is observable in F64.
 #[test]
 fn grouped_stride_dilation_views_and_gradients_match_scalar_reductions() -> Result<()> {
-    for (stride, dilation, padding) in [
-        ([1, 1], [1, 1], [1, 2]),
-        ([2, 3], [2, 1], [0, 4]),
-        ([3, 1], [1, 3], [4, 1]),
-        ([2, 1], [2, 1], [3, 1]),
-        ([1, 1], [1, 1], [0, 0]),
+    for (w, [kh, kw], stride, dilation, padding) in [
+        (7, [2, 3], [1, 1], [1, 1], [1, 2]),
+        (7, [2, 3], [2, 3], [2, 1], [0, 4]),
+        (7, [2, 3], [3, 1], [1, 3], [4, 1]),
+        (7, [2, 3], [2, 1], [2, 1], [3, 1]),
+        (7, [2, 3], [1, 1], [1, 1], [0, 0]),
+        (4, [3, 3], [1, 1], [1, 1], [0, 0]),
+        (3, [3, 3], [1, 1], [1, 1], [0, 0]),
+        (7, [3, 3], [2, 2], [1, 1], [1, 1]),
+        (8, [3, 3], [1, 2], [2, 1], [3, 1]),
+        (9, [1, 3], [1, 2], [1, 1], [0, 0]),
+        (8, [3, 3], [2, 2], [1, 1], [0, 0]),
+        (7, [2, 2], [2, 2], [1, 1], [0, 0]),
+        (9, [4, 4], [4, 4], [1, 1], [0, 0]),
+        (8, [2, 4], [1, 4], [2, 1], [1, 0]),
+        (9, [1, 1], [1, 1], [1, 1], [0, 0]),
     ] {
-        let (n, cin, cout, groups, h, w, kh, kw) = (2, 4, 6, 2, 5, 7, 2, 3);
+        let (n, cin, cout, groups, h) = (2, 4, 6, 2, 5);
         let ci = cin / groups;
         let values = |len, seed| {
             (0..len)
@@ -88,6 +98,7 @@ fn grouped_stride_dilation_views_and_gradients_match_scalar_reductions() -> Resu
             }
         }
         assert_eq!(out.data(), reference);
+        assert_eq!(no_grad(|| layer.forward(&input))?.data(), reference);
         // Freezing the input exercises the weight-only numeric adjoint.
         let frozen = layer.forward(&input.detach())?;
         let dw = frozen.gradients(std::slice::from_ref(&layer.weight), Some(&seed), false)?;

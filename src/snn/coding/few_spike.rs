@@ -220,6 +220,9 @@ macro_rules! decoder {
             pub fn k(&self) -> usize {
                 self.0.k
             }
+            pub fn surrogate(&self) -> Surrogate {
+                self.0.surrogate
+            }
             pub fn with_surrogate(mut self, s: Surrogate) -> Result<Self> {
                 s.validate()?;
                 self.0.surrogate = s;
@@ -274,6 +277,14 @@ impl HgNode {
     }
 }
 impl OutlierAwareThresholdNode {
+    /// Magnitude threshold for the second table and optional saturation limit.
+    pub fn outlier_bounds(&self) -> (f64, Option<f64>) {
+        let Routing::Signed { split, cap } = self.0.routing else {
+            unreachable!("outlier-aware nodes always use signed routing")
+        };
+        (split, cap)
+    }
+
     pub fn new(
         table: FewSpikeTable,
         outlier: FewSpikeTable,

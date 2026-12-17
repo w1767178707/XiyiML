@@ -1,10 +1,5 @@
-use super::{ContiguousUpdate, Engine, increment, invalid};
+use super::{Candidate, Engine, increment, invalid};
 use crate::{DType, Result, Tensor};
-
-struct Update {
-    weight: ContiguousUpdate,
-    buffer: Option<Vec<f64>>,
-}
 
 struct Momentum<'a> {
     rate: f64,
@@ -16,93 +11,91 @@ struct Momentum<'a> {
 }
 
 impl Momentum<'_> {
-    fn stage(&self, parameter: &Tensor) -> Result<Option<Update>> {
+    fn stage(&self, parameter: &Tensor, candidate: &mut Candidate) -> Result<bool> {
         if !parameter.requires_grad() || !parameter.is_leaf() {
             return Err(invalid("SGD needs trainable leaf parameters"));
         }
         let Some(grad) = parameter.grad_slice() else {
             return if parameter.all_finite() {
-                Ok(None)
+                Ok(false)
             } else {
                 Err(invalid("nonfinite SGD parameter"))
             };
         };
         parameter.validate_assignment(grad.len())?;
-        let (weight, buffer) = if parameter.dtype() == DType::F32 {
-            let (values, buffer) =
-                parameter.with_f32_data(|values| self.calculate(values, &grad, |x| x as f32));
-            if values.iter().any(|v| !v.is_finite()) {
-                return Err(invalid("nonfinite SGD update"));
-            }
-            (ContiguousUpdate::F32(values), buffer)
+        let buffer = &mut candidate.moments[0];
+        buffer.resize(grad.len(), 0.);
+        if parameter.dtype() == DType::F32 {
+            let values = candidate.weight.f32_buffer(grad.len());
+            parameter.with_f32_data(|w| self.calculate(w, &grad, values, buffer, |x| x as f32))?;
         } else {
-            let (values, buffer) = parameter
-                .with_f64_data(|values| self.calculate(values, &grad, std::convert::identity));
-            if values.iter().any(|v| !v.is_finite()) {
-                return Err(invalid("nonfinite SGD update"));
-            }
-            (ContiguousUpdate::F64(values), buffer)
-        };
-        if buffer.iter().any(|v| !v.is_finite()) {
-            return Err(invalid("nonfinite SGD momentum"));
+            let values = candidate.weight.f64_buffer(grad.len());
+            parameter.with_f64_data(|w| {
+                self.calculate(w, &grad, values, buffer, std::convert::identity)
+            })?;
         }
-        Ok(Some(Update {
-            weight,
-            buffer: Some(buffer),
-        }))
+        Ok(true)
     }
 
     fn calculate<T: Copy + Into<f64>>(
         &self,
         weights: &[T],
         grad: &[f64],
+        values: &mut [T],
+        buffer: &mut [f64],
         cast: impl Fn(f64) -> T,
-    ) -> (Vec<T>, Vec<f64>) {
-        let adjusted = weights
-            .iter()
-            .zip(grad)
-            .map(|(&w, &g)| g + self.decay * w.into());
-        // The first momentum buffer uses the undampened gradient, including
-        // when a previously momentum-free group is enabled by its scheduler.
-        let buffer: Vec<_> = if self.previous.is_empty() {
-            adjusted.clone().collect()
-        } else {
-            adjusted
-                .clone()
-                .zip(self.previous)
-                .map(|(g, v)| self.momentum * v + (1. - self.dampening) * g)
-                .collect()
-        };
-        let values = if self.nesterov {
-            weights
-                .iter()
-                .zip(adjusted.zip(&buffer))
-                .map(|(&w, (g, v))| cast(w.into() - self.rate * (g + self.momentum * v)))
-                .collect()
-        } else {
-            weights
-                .iter()
-                .zip(&buffer)
-                .map(|(&w, v)| cast(w.into() - self.rate * v))
-                .collect()
-        };
-        (values, buffer)
+    ) -> Result<()> {
+        let mut finite = true;
+        let mut momentum_finite = true;
+        assert_eq!(values.len(), weights.len());
+        assert_eq!(values.len(), grad.len());
+        assert_eq!(values.len(), buffer.len());
+        for i in 0..values.len() {
+            let w = weights[i].into();
+            let g = grad[i] + self.decay * w;
+            // The first momentum update uses the undampened gradient.
+            let v = if self.previous.is_empty() {
+                g
+            } else {
+                self.momentum * self.previous[i] + (1. - self.dampening) * g
+            };
+            let delta = if self.nesterov {
+                g + self.momentum * v
+            } else {
+                v
+            };
+            buffer[i] = v;
+            values[i] = cast(w - self.rate * delta);
+            finite &= values[i].into().is_finite();
+            momentum_finite &= v.is_finite();
+        }
+        if !finite {
+            return Err(invalid("nonfinite SGD update"));
+        }
+        if !momentum_finite {
+            return Err(invalid("nonfinite SGD momentum"));
+        }
+        Ok(())
     }
 }
 
 impl Engine {
-    pub(super) fn contiguous_momentum_step(&mut self, momentums: &[f64]) -> Result<()> {
-        let next = increment(self.state.step)?;
-        let mut updates: Vec<Option<Update>> = (0..self.parameters.len()).map(|_| None).collect();
-        for (group, &momentum) in self.state.param_groups.iter().zip(momentums) {
+    pub(super) fn stage_sgd(
+        &self,
+        updates: &mut [Candidate],
+        momentums: impl Iterator<Item = f64>,
+    ) -> Result<()> {
+        for (group, momentum) in self.state.param_groups.iter().zip(momentums) {
             for &i in &group.parameter_indices {
                 let p = &self.parameters[i];
-                updates[i] = if momentum == 0. {
-                    p.stage_contiguous_sgd(group.learning_rate, group.weight_decay)?
-                        .map(|weight| Update {
-                            weight,
-                            buffer: None,
-                        })
+                let candidate = &mut updates[i];
+                candidate.active = if momentum == 0. {
+                    candidate.moments[0].clear();
+                    p.stage_contiguous_sgd(
+                        group.learning_rate,
+                        group.weight_decay,
+                        &mut candidate.weight,
+                    )?
                 } else {
                     Momentum {
                         rate: group.learning_rate,
@@ -112,24 +105,13 @@ impl Engine {
                         nesterov: self.state.config[3] == 1.,
                         previous: &self.state.first_moments[i],
                     }
-                    .stage(p)?
+                    .stage(p, candidate)?
                 };
-                if updates[i].is_some() {
+                if candidate.active {
                     increment(self.state.parameter_steps[i])?;
                 }
             }
         }
-        // Finish every read and validation before writing even overlapping leaves.
-        for (i, update) in updates.into_iter().enumerate() {
-            if let Some(update) = update {
-                update.weight.commit(&self.parameters[i]);
-                if let Some(buffer) = update.buffer {
-                    self.state.first_moments[i] = buffer;
-                }
-                self.state.parameter_steps[i] += 1;
-            }
-        }
-        self.state.step = next;
         Ok(())
     }
 }

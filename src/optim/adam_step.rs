@@ -1,14 +1,7 @@
 //! Stage only participating parameters. Every read completes before any write,
 //! including reads from distinct leaves backed by the same storage.
-use super::{Engine, ParameterGroupState, increment, invalid};
+use super::{Candidate, Engine, ParameterGroupState, increment, invalid};
 use crate::{DType, Result, tensor::ContiguousUpdate};
-
-struct Candidate {
-    values: Vec<f64>,
-    first: Vec<f64>,
-    second: Vec<f64>,
-    maxima: Vec<f64>,
-}
 
 struct AdamUpdate<'a> {
     group: &'a ParameterGroupState,
@@ -19,75 +12,109 @@ struct AdamUpdate<'a> {
     first: &'a [f64],
     second: &'a [f64],
     maxima: &'a [f64],
-    step: u64,
+    correction: (f64, f64),
 }
 
 impl AdamUpdate<'_> {
-    fn stage<T: Copy + Into<f64>>(
+    fn stage<T: Copy + Into<f64> + Send + Sync>(
         &self,
         values: &[T],
         gradient: &[f64],
-        dtype: DType,
-    ) -> Result<Candidate> {
-        let mut first = Vec::with_capacity(values.len());
-        let mut second = Vec::with_capacity(values.len());
+        next: &mut [T],
+        moments: &mut [Vec<f64>; 3],
+        cast: impl Fn(f64) -> T + Sync,
+    ) -> Result<()> {
+        let len = values.len();
+        let [first, second, maxima] = moments;
+        first.resize(len, 0.);
+        second.resize(len, 0.);
+        maxima.resize(self.maxima.len(), 0.);
         let lr = self.group.learning_rate;
         let wd = self.group.weight_decay;
-        for (((&value, &raw), &m), &v) in
-            values.iter().zip(gradient).zip(self.first).zip(self.second)
-        {
-            let g = if self.decoupled {
-                raw
-            } else {
-                raw + wd * value.into()
-            };
-            first.push(self.beta1 * m + (1.0 - self.beta1) * g);
-            second.push(self.beta2 * v + (1.0 - self.beta2) * g * g);
-        }
-        if !first.iter().chain(&second).all(|v| v.is_finite()) {
-            return Err(invalid("nonfinite Adam gradient or moment"));
-        }
-        let maxima: Vec<_> = self
-            .maxima
-            .iter()
-            .zip(&second)
-            .map(|(a, &b)| a.max(b))
-            .collect();
-        let variance = if maxima.is_empty() { &second } else { &maxima };
-        let c1 = 1.0 - self.beta1.powf(self.step as f64);
-        let c2 = 1.0 - self.beta2.powf(self.step as f64);
+        let (c1, c2) = self.correction;
         let decay = 1.0 - lr * wd;
-        let values: Vec<_> = values
-            .iter()
-            .zip(&first)
-            .zip(variance)
-            .map(|((&value, &m), &v)| {
-                let value = value.into();
-                let base = if self.decoupled { value * decay } else { value };
-                base - lr * (m / c1) / ((v / c2).sqrt() + self.epsilon)
-            })
-            .collect();
-        if !values.iter().all(|&v| dtype.can_represent_finite(v)) {
-            return Err(invalid(
-                "Adam update is nonfinite or exceeds the parameter dtype range",
-            ));
+        let stage = |start: usize,
+                     out: &mut [T],
+                     first: &mut [f64],
+                     second: &mut [f64],
+                     maxima: &mut [f64]| {
+            let range = start..start + out.len();
+            let weights = &values[range.clone()];
+            let grad = &gradient[range.clone()];
+            let old_m = &self.first[range.clone()];
+            let old_v = &self.second[range.clone()];
+            let amsgrad = !maxima.is_empty();
+            let old_max = if amsgrad { &self.maxima[range] } else { &[] };
+            let mut moments_ok = true;
+            let mut values_ok = true;
+            assert_eq!(out.len(), first.len());
+            assert_eq!(out.len(), second.len());
+            for i in 0..out.len() {
+                let w = weights[i].into();
+                let g = if self.decoupled {
+                    grad[i]
+                } else {
+                    grad[i] + wd * w
+                };
+                let m = self.beta1 * old_m[i] + (1.0 - self.beta1) * g;
+                let v = self.beta2 * old_v[i] + (1.0 - self.beta2) * g * g;
+                first[i] = m;
+                second[i] = v;
+                moments_ok &= m.is_finite() & v.is_finite();
+                let variance = if amsgrad {
+                    maxima[i] = old_max[i].max(v);
+                    maxima[i]
+                } else {
+                    v
+                };
+                let base = if self.decoupled { w * decay } else { w };
+                let y = cast(base - lr * (m / c1) / ((variance / c2).sqrt() + self.epsilon));
+                values_ok &= y.into().is_finite();
+                out[i] = y;
+            }
+            if !moments_ok {
+                return Err(invalid("nonfinite Adam gradient or moment"));
+            }
+            if !values_ok {
+                return Err(invalid(
+                    "Adam update is nonfinite or exceeds the parameter dtype range",
+                ));
+            }
+            Ok(())
+        };
+        let capacity = (len / 131_072).min(8);
+        if capacity > 1 && crate::cpu::num_threads() > 1 {
+            let width = len.div_ceil(capacity.min(crate::cpu::num_threads()));
+            let mut peaks = maxima.chunks_mut(width);
+            let mut parts: Vec<_> = next
+                .chunks_mut(width)
+                .zip(first.chunks_mut(width))
+                .zip(second.chunks_mut(width))
+                .map(|((y, m), v)| (y, m, v, peaks.next().unwrap_or_default()))
+                .collect();
+            crate::cpu::try_row_groups(&mut parts, 1, 1, 1, |start, block| {
+                for (offset, (y, m, v, peak)) in block.iter_mut().enumerate() {
+                    stage((start + offset) * width, y, m, v, peak)?;
+                }
+                Ok(())
+            })?;
+        } else {
+            stage(0, next, first, second, maxima)?;
         }
-        Ok(Candidate {
-            values,
-            first,
-            second,
-            maxima,
-        })
+        Ok(())
     }
 }
 
 impl Engine {
-    pub(super) fn adam_step(&mut self, betas: &[f64]) -> Result<()> {
-        let next = increment(self.state.step)?;
-        let mut updates: Vec<Option<Candidate>> =
-            (0..self.parameters.len()).map(|_| None).collect();
+    pub(super) fn stage_adam(
+        &self,
+        updates: &mut [Candidate],
+        betas: impl Iterator<Item = f64>,
+    ) -> Result<()> {
         let config = &self.state.config;
-        for (group, &beta1) in self.state.param_groups.iter().zip(betas) {
+        for (group, beta1) in self.state.param_groups.iter().zip(betas) {
+            let mut last_step = 0;
+            let mut correction = (0., 0.);
             for &i in &group.parameter_indices {
                 let p = &self.parameters[i];
                 if !p.is_leaf() || !p.requires_grad() {
@@ -100,6 +127,14 @@ impl Engine {
                     continue;
                 };
                 p.validate_assignment(g.len())?;
+                let step = increment(self.state.parameter_steps[i])?;
+                if step != last_step {
+                    correction = (
+                        1. - beta1.powf(step as f64),
+                        1. - config[1].powf(step as f64),
+                    );
+                    last_step = step;
+                }
                 let update = AdamUpdate {
                     group,
                     beta1,
@@ -109,31 +144,42 @@ impl Engine {
                     first: &self.state.first_moments[i],
                     second: &self.state.second_moments[i],
                     maxima: &self.state.extra_moments[i],
-                    step: increment(self.state.parameter_steps[i])?,
+                    correction,
                 };
                 let dtype = p.dtype();
-                let candidate = if dtype == DType::F32 {
-                    p.with_f32_data(|v| update.stage(v, &g, dtype))
+                let candidate = &mut updates[i];
+                if dtype == DType::F32 && p.is_contiguous() {
+                    p.with_f32_data(|v| {
+                        update.stage(
+                            v,
+                            &g,
+                            candidate.weight.f32_buffer(v.len()),
+                            &mut candidate.moments,
+                            |x| x as f32,
+                        )
+                    })
                 } else {
-                    p.with_f64_data(|v| update.stage(v, &g, dtype))
+                    p.with_f64_data(|v| {
+                        update.stage(
+                            v,
+                            &g,
+                            candidate.weight.f64_buffer(v.len()),
+                            &mut candidate.moments,
+                            std::convert::identity,
+                        )
+                    })
                 }?;
-                updates[i] = Some(candidate);
+                if dtype != DType::F64
+                    && let ContiguousUpdate::F64(data) = &candidate.weight
+                    && !data.iter().all(|&x| dtype.can_represent_finite(x))
+                {
+                    return Err(invalid(
+                        "Adam update is nonfinite or exceeds the parameter dtype range",
+                    ));
+                }
+                candidate.active = true;
             }
         }
-        for (i, update) in updates.into_iter().enumerate() {
-            let Some(update) = update else { continue };
-            let p = &self.parameters[i];
-            if p.dtype() == DType::F64 && p.is_contiguous() {
-                ContiguousUpdate::F64(update.values).commit(p);
-            } else {
-                p.assign(&update.values)?;
-            }
-            self.state.first_moments[i] = update.first;
-            self.state.second_moments[i] = update.second;
-            self.state.extra_moments[i] = update.maxima;
-            self.state.parameter_steps[i] += 1;
-        }
-        self.state.step = next;
         Ok(())
     }
 }
