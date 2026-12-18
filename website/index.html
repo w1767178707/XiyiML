@@ -41,6 +41,7 @@
       <nav id="navigation" aria-label="导航" data-aria-en="Navigation">
         <a href="#capabilities" data-en="Models">模型</a>
         <a href="#start" data-en="Quickstart">快速开始</a>
+        <a href="#yolo26" data-en="Apps">视觉应用</a>
         <a href="#experiments" data-en="Examples">示例工程</a>
         <a href="#downloads" data-en="Downloads">下载</a>
         <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/README.md" data-en="Docs">文档</a>
@@ -141,6 +142,44 @@ cd my-model
 cargo run --offline</code></pre>
           <button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy project commands">复制建项命令</span></button>
         </div>
+      </div>
+    </section>
+    <section class="wrap section vision" id="yolo26" aria-labelledby="yolo-heading">
+      <div class="vision-intro">
+        <p class="eyebrow" data-en="Featured app · Computer vision">应用示例 · 计算机视觉</p>
+        <h2 id="yolo-heading">YOLO26-XiyiML</h2>
+        <p data-en="This standalone Rust app trains and runs YOLO26 models with XiyiML. Compare detection boxes, instance masks and human pose keypoints on the same photo. The app also supports oriented object detection and semantic segmentation.">这款独立的 Rust 应用通过 XiyiML 训练和运行 YOLO26 模型。切换任务，看看模型如何在同一张照片中框出人物和雨伞、分割它们的轮廓，或标出人体关键点。应用还支持旋转框检测和语义分割。</p>
+        <div class="links">
+          <a class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML" data-en="View on GitHub">查看项目仓库</a>
+          <a class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/docs/TRAINING.zh-CN.md" data-href-en="https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/README.en.md#training-and-deployment" data-en="Fine-tune a model">用自己的数据微调</a>
+          <a class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/examples/native.rs" data-en="Rust example">Rust 示例</a>
+        </div>
+      </div>
+      <figure class="vision-preview">
+        <div class="vision-tasks" role="group" aria-label="选择预测任务" data-aria-en="Choose a prediction task" hidden>
+          <button type="button" data-task="detect" data-weight="yolo26n.safetensors" aria-pressed="true" data-en="Detection">目标检测</button>
+          <button type="button" data-task="segment" data-weight="yolo26n-seg.safetensors" aria-pressed="false" data-en="Segmentation">实例分割</button>
+          <button type="button" data-task="pose" data-weight="yolo26n-pose.safetensors" aria-pressed="false" data-en="Pose">姿态估计</button>
+        </div>
+        <div aria-live="polite">
+          <img id="yolo-detect" src="./yolo26/prediction.png" loading="lazy" width="481" height="640" alt="检测框标出了人物和雨伞" data-alt-en="Bounding boxes mark the person and the umbrella">
+          <img id="yolo-segment" src="./yolo26/segment.png" loading="lazy" width="481" height="640" alt="不同颜色的掩码分别标出人物和雨伞的轮廓" data-alt-en="Separate masks outline the person and umbrella in different colors" hidden>
+          <img id="yolo-pose" src="./yolo26/pose.png" loading="lazy" width="481" height="640" alt="人体关键点和骨架连线标出了撑伞人的姿态" data-alt-en="Body keypoints and a skeleton show the pose of the person holding the umbrella" hidden>
+        </div>
+        <figcaption><span data-en="COCO8 validation set">COCO8 验证集</span> · 000000000036.jpg</figcaption>
+      </figure>
+      <div class="vision-run">
+        <h3 data-en="Try it with your own photo">用自己的照片试一试</h3>
+        <p><span data-en="Save the ">在工作目录下，将</span><a class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML/releases/tag/v0.1.0" data-en="v0.1.0 executable for your platform">对应平台的 v0.1.0 程序</a><span data-en=" in ">放入 </span><code>bin/</code><span data-en=" and the weights ">，将权重 </span><a id="yolo-weight" class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML/releases/download/v0.1.0/yolo26n.safetensors">yolo26n.safetensors</a><span data-en=" in "> 放入 </span><code>weights/</code><span data-en=". Save your photo as ">。将照片命名为 </span><code>photo.jpg</code><span data-en=" in the parent directory of both folders.">，与这两个目录放在同一级。</span></p>
+        <div class="recipe">
+          <div class="recipe-foot"><strong>Windows x64 · PowerShell</strong><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy">复制</span></button></div>
+          <pre tabindex="0"><code>.\bin\yolo26.exe <span class="yolo-task"></span>predict source=photo.jpg out=results/<span class="yolo-output">detect</span></code></pre>
+        </div>
+        <div class="recipe">
+          <div class="recipe-foot"><strong>Linux x86-64 · Bash</strong><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy">复制</span></button></div>
+          <pre tabindex="0"><code>chmod +x bin/yolo26 &amp;&amp; ./bin/yolo26 <span class="yolo-task"></span>predict source=photo.jpg out=results/<span class="yolo-output">detect</span></code></pre>
+        </div>
+        <p><span data-en="Open ">在 </span><code>results/<span class="yolo-output">detect</span>/</code><span data-en=" to see the annotated image and "> 中查看标注图和 </span><code>predictions.json</code><span data-en=". Predictions run on the CPU by default. To use Vulkan, append ">。默认使用 CPU。如需使用 Vulkan，在命令末尾加上 </span><code>device=gpu</code><span data-en=".">。</span></p>
       </div>
     </section>
     <section class="experiments section" id="experiments" aria-labelledby="exp-heading"><div class="wrap">

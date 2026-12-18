@@ -38,7 +38,7 @@ h3{font-size:1.32rem;letter-spacing:-.025em;line-height:1.4;font-weight:650}
 .brand{gap:9px;font-size:1.43rem;letter-spacing:-.06em;font-weight:750;line-height:1}
 .brand img{display:block;object-fit:contain}
 .mast nav{margin-left:auto;gap:30px}
-.mast nav a,.head-actions a{font-size:.94rem;font-weight:550;display:inline-flex;align-items:center;min-height:40px}
+.mast nav a,.head-actions a{font-size:.94rem;font-weight:550;display:inline-flex;align-items:center;min-height:40px;white-space:nowrap}
 .mast nav a:hover,.footer a:hover,.language:hover{color:var(--accent)}
 .head-actions{gap:18px}
 .language{padding-inline:4px;font:500 .94rem var(--mono)}
@@ -123,6 +123,23 @@ code{font:.87rem/1.75 var(--mono);color:#203553}
 .model-note .recipe{position:relative;margin-top:12px}
 .model-note .copy{position:absolute;top:8px;right:12px}
 @media(max-width:1020px){.model-note .copy{position:static;margin-left:auto}}
+
+/* YOLO26 application */
+.vision{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,36%);gap:28px 6%;align-content:center;border-top:1px solid var(--line)}
+.vision-intro>p:not(.eyebrow),.vision-run>p{margin-top:14px;color:var(--muted);line-height:1.8;overflow-wrap:anywhere}
+.vision-intro{align-self:end}
+.vision-intro .links{margin-top:14px;gap:8px 20px}
+.vision-preview{grid-column:2;grid-row:1/3;align-self:center}
+.vision-tasks{display:flex;gap:4px;margin-bottom:12px;padding:4px;border-radius:10px;background:var(--paper)}
+.vision-tasks button{flex:1;padding:9px 4px;border:0;border-radius:7px;background:transparent;color:var(--muted);font-size:.92rem;font-weight:600}
+.vision-tasks button:hover{color:var(--accent)}
+.vision-tasks button[aria-pressed=true]{background:var(--accent);color:white}
+.vision-preview img{display:block;width:100%;height:auto;border-radius:10px}
+.vision-preview figcaption{margin-top:10px;text-align:center;color:var(--muted);font-size:.85rem}
+.vision-run>p{font-size:.95rem}
+.vision-run .recipe{margin-top:12px}
+.vision-run .recipe-foot{font-size:.89rem;gap:4px}
+.vision-run pre{padding:10px 14px;white-space:pre-wrap;overflow-wrap:anywhere}
 
 /* Gradient descent demo */
 .lab-section{padding-block:clamp(35px,5vw,68px);border-bottom:1px solid var(--line)}
@@ -209,8 +226,8 @@ code{font:.87rem/1.75 var(--mono);color:#203553}
 @media(max-width:1000px){
   .results th,.results td{padding-inline:10px}
   .wrap{width:91%}
-  .mast-inner{gap:24px}
-  .mast nav{gap:18px}
+  .mast-inner{gap:16px}
+  .mast nav{gap:14px}
   .choices{padding:16px}
   .gallery,.file-grid{gap:15px}
   .gallery article>div{padding:17px}
@@ -239,6 +256,8 @@ code{font:.87rem/1.75 var(--mono);color:#203553}
   #menu{display:grid}
   .head-actions{gap:12px}
   .split,.setup,.file-grid{grid-template-columns:minmax(0,1fr)}
+  .vision{grid-template-columns:minmax(0,1fr);gap:24px}
+  .vision-preview{grid-area:auto;width:min(100%,400px);margin-inline:auto}
   .gallery{grid-template-columns:1fr}
   .gallery article{display:grid;grid-template-columns:34% minmax(0,1fr)}
   .gallery canvas{height:100%;min-height:135px}

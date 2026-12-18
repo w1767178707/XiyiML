@@ -111,6 +111,23 @@
     link.addEventListener("click", () => { document.querySelector(link.hash).open = true; });
   }
   reveal();
+  const tasks = select(".vision-tasks");
+  const weight = select("#yolo-weight");
+  tasks.hidden = false;
+  for (const button of tasks.querySelectorAll("button")) {
+    button.addEventListener("click", () => {
+      const { task, weight: filename } = button.dataset;
+      for (const option of tasks.querySelectorAll("button")) {
+        const active = option === button;
+        option.setAttribute("aria-pressed", String(active));
+        select("#yolo-" + option.dataset.task).hidden = !active;
+      }
+      weight.href = new URL(filename, weight.href).href;
+      weight.textContent = filename;
+      for (const prefix of document.querySelectorAll(".yolo-task")) prefix.textContent = task === "detect" ? "" : task + " ";
+      for (const output of document.querySelectorAll(".yolo-output")) output.textContent = task;
+    });
+  }
   for (const button of document.querySelectorAll(".copy")) {
     const block = button.closest(".command-pane, .recipe");
     const code = block.querySelector("code");

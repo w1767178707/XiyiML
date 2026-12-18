@@ -20,7 +20,10 @@ class EnglishPage(HTMLParser):
             raise ValueError(f"data-en expects plain text inside <{self.translated_tag}>")
         attrs = dict(attributes)
         text = attrs.get("data-en")
-        for source, target in (("data-aria-en", "aria-label"), ("data-content-en", "content")):
+        for source, target in (
+            ("data-aria-en", "aria-label"), ("data-content-en", "content"),
+            ("data-alt-en", "alt"), ("data-href-en", "href"),
+        ):
             if source in attrs:
                 attrs[target] = attrs[source]
         for key in ("href", "src"):

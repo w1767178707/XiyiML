@@ -10,6 +10,7 @@
 | 查看权重或创建工程 | 使用 Windows 或 Linux 的命令行工具（CLI） |
 | 在 Rust 应用中定义网络 | [CPU 算子](docs/ann-operators.md) · [脉冲网络](docs/snn.md) · [模型与数据集](docs/datasets.md) |
 | 在 GPU 上运行自定义模型 | [设备选择与计算图](docs/gpu.md) · [支持范围](docs/gpu-coverage.md) |
+| 在自己的照片上检测目标 | [YOLO26-XiyiML](https://github.com/w1767178707/YOLO26-XiyiML) · [运行步骤与预测示例](#应用示例) |
 
 ## 1. 训练第一个模型
 
@@ -206,6 +207,27 @@ cargo run --release --locked --offline --example real_spikes -- shd data/spikes 
 - [脉冲网络](examples/real_spikes.rs)可将 `shd` 换成 `semeion`、`weather` 或 `all`。在命令末尾追加 `eval` 可复评。
 
 完整流程覆盖 11 份数据源、13 个训练任务和 30 组读出实验，生成 43 份权重。请先核对数据划分和评估指标。版本、平台和浮点舍入差异可能改变权重哈希。
+
+## 应用示例
+
+[**YOLO26-XiyiML**](https://github.com/w1767178707/YOLO26-XiyiML) 是基于 Rust 和 XiyiML 的独立计算机视觉应用，支持目标检测、实例分割、人体姿态估计、旋转框检测和语义分割。它用 XiyiML 训练和运行模型，用 SafeTensors 保存训练断点和部署权重。默认使用 CPU，也可用 Vulkan 执行网络的前向和反向传播。
+
+下图展示三个模型对同一张 COCO8 验证图像的预测。
+
+| 目标检测 | 实例分割 | 人体姿态估计 |
+| :---: | :---: | :---: |
+| ![人物和雨伞的检测框](https://raw.githubusercontent.com/w1767178707/YOLO26-XiyiML/v0.1.0/docs/prediction.png) | ![人物和雨伞各自的实例掩码](https://raw.githubusercontent.com/w1767178707/YOLO26-XiyiML/v0.1.0/docs/images/segment.png) | ![人体关键点与骨架连线](https://raw.githubusercontent.com/w1767178707/YOLO26-XiyiML/v0.1.0/docs/images/pose.png) |
+
+从 [YOLO26-XiyiML 发行页](https://github.com/w1767178707/YOLO26-XiyiML/releases/tag/v0.1.0) 下载对应平台的程序和检测权重 `yolo26n.safetensors`。在工作目录下创建 `bin/` 和 `weights/`，分别放入程序和权重。将待测照片命名为 `photo.jpg`，放在工作目录下，执行对应命令。
+
+| 平台 | 命令 |
+| --- | --- |
+| Windows x64 · PowerShell | `.\bin\yolo26.exe predict source=photo.jpg out=results` |
+| Linux x86-64 · Bash | `chmod +x bin/yolo26 && ./bin/yolo26 predict source=photo.jpg out=results` |
+
+在 `results/` 中查看标注图和 `predictions.json`。如需使用 Vulkan，在预测命令末尾加上 `device=gpu`。
+
+[用自己的数据微调模型](https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/docs/TRAINING.zh-CN.md) · [用 XiyiML 读写模型权重的 Rust 示例](https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/examples/native.rs)
 
 ## 测试与文档
 

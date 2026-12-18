@@ -10,6 +10,7 @@ XiyiML is a Rust framework for research with artificial neural networks (ANNs) a
 | Inspect weights or create a project | Use the Windows or Linux command-line tool (CLI) |
 | Define a network in Rust | [CPU operators](docs/ann-operators.md) · [Spiking networks](docs/snn.md) · [Datasets](docs/datasets.md) |
 | Run a custom model on a GPU | [Devices and graphs](docs/gpu.md) · [Supported operations](docs/gpu-coverage.md) |
+| Detect objects in your own photo | [YOLO26-XiyiML](https://github.com/w1767178707/YOLO26-XiyiML) · [Instructions and sample predictions](#application-example) |
 
 ## 1. Train your first model
 
@@ -206,6 +207,27 @@ cargo run --release --locked --offline --example real_spikes -- shd data/spikes 
 - For [spiking models](examples/real_spikes.rs), replace `shd` with `semeion`, `weather` or `all`. Append `eval` to evaluate saved weights.
 
 The full workflow covers 11 data sources, 13 training tasks and 30 readout experiments, producing 43 weight files. Check the splits and evaluation metrics first. Versions, platforms and floating-point rounding can affect weight hashes.
+
+## Application example
+
+[**YOLO26-XiyiML**](https://github.com/w1767178707/YOLO26-XiyiML) is a standalone Rust application for object detection, instance segmentation, human pose estimation, oriented object detection and semantic segmentation. It uses XiyiML for training and inference and SafeTensors for checkpoints and deployment weights. The network runs on the CPU by default, with optional Vulkan support for forward and backward passes.
+
+These three models process the same image from the COCO8 validation set.
+
+| Object detection | Instance segmentation | Human pose estimation |
+| :---: | :---: | :---: |
+| ![Bounding boxes around a person and an umbrella](https://raw.githubusercontent.com/w1767178707/YOLO26-XiyiML/v0.1.0/docs/prediction.png) | ![Separate masks for the person and the umbrella](https://raw.githubusercontent.com/w1767178707/YOLO26-XiyiML/v0.1.0/docs/images/segment.png) | ![Body keypoints connected by a skeleton](https://raw.githubusercontent.com/w1767178707/YOLO26-XiyiML/v0.1.0/docs/images/pose.png) |
+
+Download the executable for your platform and the detector weights `yolo26n.safetensors` from the [YOLO26-XiyiML release](https://github.com/w1767178707/YOLO26-XiyiML/releases/tag/v0.1.0). Put the executable in `bin/` and the weights in `weights/`. Place `photo.jpg` alongside those two directories and run the command for your platform.
+
+| Platform | Command |
+| --- | --- |
+| Windows x64 · PowerShell | `.\bin\yolo26.exe predict source=photo.jpg out=results` |
+| Linux x86-64 · Bash | `chmod +x bin/yolo26 && ./bin/yolo26 predict source=photo.jpg out=results` |
+
+Open `results/` to see the annotated image and `predictions.json`. To use Vulkan, append `device=gpu` to the prediction command.
+
+[Fine-tune a model on your own data](https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/README.en.md#training-and-deployment) · [Read and write model weights in Rust with XiyiML](https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/examples/native.rs)
 
 ## Tests and documentation
 

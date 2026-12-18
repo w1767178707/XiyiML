@@ -41,6 +41,7 @@
       <nav id="navigation" aria-label="Navigation" data-aria-en="Navigation">
         <a href="#capabilities" data-en="Models">Models</a>
         <a href="#start" data-en="Quickstart">Quickstart</a>
+        <a href="#yolo26" data-en="Apps">Apps</a>
         <a href="#experiments" data-en="Examples">Examples</a>
         <a href="#downloads" data-en="Downloads">Downloads</a>
         <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/README.en.md" data-en="Docs">Docs</a>
@@ -141,6 +142,44 @@ cd my-model
 cargo run --offline</code></pre>
           <button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy project commands">Copy project commands</span></button>
         </div>
+      </div>
+    </section>
+    <section class="wrap section vision" id="yolo26" aria-labelledby="yolo-heading">
+      <div class="vision-intro">
+        <p class="eyebrow" data-en="Featured app · Computer vision">Featured app · Computer vision</p>
+        <h2 id="yolo-heading">YOLO26-XiyiML</h2>
+        <p data-en="This standalone Rust app trains and runs YOLO26 models with XiyiML. Compare detection boxes, instance masks and human pose keypoints on the same photo. The app also supports oriented object detection and semantic segmentation.">This standalone Rust app trains and runs YOLO26 models with XiyiML. Compare detection boxes, instance masks and human pose keypoints on the same photo. The app also supports oriented object detection and semantic segmentation.</p>
+        <div class="links">
+          <a class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML" data-en="View on GitHub">View on GitHub</a>
+          <a class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/README.en.md#training-and-deployment" data-href-en="https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/README.en.md#training-and-deployment" data-en="Fine-tune a model">Fine-tune a model</a>
+          <a class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML/blob/v0.1.0/examples/native.rs" data-en="Rust example">Rust example</a>
+        </div>
+      </div>
+      <figure class="vision-preview">
+        <div class="vision-tasks" role="group" aria-label="Choose a prediction task" data-aria-en="Choose a prediction task" hidden>
+          <button type="button" data-task="detect" data-weight="yolo26n.safetensors" aria-pressed="true" data-en="Detection">Detection</button>
+          <button type="button" data-task="segment" data-weight="yolo26n-seg.safetensors" aria-pressed="false" data-en="Segmentation">Segmentation</button>
+          <button type="button" data-task="pose" data-weight="yolo26n-pose.safetensors" aria-pressed="false" data-en="Pose">Pose</button>
+        </div>
+        <div aria-live="polite">
+          <img id="yolo-detect" src="../yolo26/prediction.png" loading="lazy" width="481" height="640" alt="Bounding boxes mark the person and the umbrella" data-alt-en="Bounding boxes mark the person and the umbrella">
+          <img id="yolo-segment" src="../yolo26/segment.png" loading="lazy" width="481" height="640" alt="Separate masks outline the person and umbrella in different colors" data-alt-en="Separate masks outline the person and umbrella in different colors" hidden>
+          <img id="yolo-pose" src="../yolo26/pose.png" loading="lazy" width="481" height="640" alt="Body keypoints and a skeleton show the pose of the person holding the umbrella" data-alt-en="Body keypoints and a skeleton show the pose of the person holding the umbrella" hidden>
+        </div>
+        <figcaption><span data-en="COCO8 validation set">COCO8 validation set</span> · 000000000036.jpg</figcaption>
+      </figure>
+      <div class="vision-run">
+        <h3 data-en="Try it with your own photo">Try it with your own photo</h3>
+        <p><span data-en="Save the ">Save the </span><a class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML/releases/tag/v0.1.0" data-en="v0.1.0 executable for your platform">v0.1.0 executable for your platform</a><span data-en=" in "> in </span><code>bin/</code><span data-en=" and the weights "> and the weights </span><a id="yolo-weight" class="textlink" href="https://github.com/w1767178707/YOLO26-XiyiML/releases/download/v0.1.0/yolo26n.safetensors">yolo26n.safetensors</a><span data-en=" in "> in </span><code>weights/</code><span data-en=". Save your photo as ">. Save your photo as </span><code>photo.jpg</code><span data-en=" in the parent directory of both folders."> in the parent directory of both folders.</span></p>
+        <div class="recipe">
+          <div class="recipe-foot"><strong>Windows x64 · PowerShell</strong><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy">Copy</span></button></div>
+          <pre tabindex="0"><code>.\bin\yolo26.exe <span class="yolo-task"></span>predict source=photo.jpg out=results/<span class="yolo-output">detect</span></code></pre>
+        </div>
+        <div class="recipe">
+          <div class="recipe-foot"><strong>Linux x86-64 · Bash</strong><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy">Copy</span></button></div>
+          <pre tabindex="0"><code>chmod +x bin/yolo26 &amp;&amp; ./bin/yolo26 <span class="yolo-task"></span>predict source=photo.jpg out=results/<span class="yolo-output">detect</span></code></pre>
+        </div>
+        <p><span data-en="Open ">Open </span><code>results/<span class="yolo-output">detect</span>/</code><span data-en=" to see the annotated image and "> to see the annotated image and </span><code>predictions.json</code><span data-en=". Predictions run on the CPU by default. To use Vulkan, append ">. Predictions run on the CPU by default. To use Vulkan, append </span><code>device=gpu</code><span data-en=".">.</span></p>
       </div>
     </section>
     <section class="experiments section" id="experiments" aria-labelledby="exp-heading"><div class="wrap">
