@@ -11,22 +11,11 @@ use xiyiml::{
     optim::{Adam, Optimizer},
     random::Rng,
 };
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixture() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/fractional_layers_cpu.txt")
-        .lines()
-        .filter(|s| !s.starts_with('#'))
-        .map(|line| {
-            let (name, values) = line.split_once('|').unwrap();
-            (
-                name,
-                values
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/fractional_layers_cpu.txt"))
 }
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());

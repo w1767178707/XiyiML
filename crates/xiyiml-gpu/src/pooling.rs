@@ -30,6 +30,12 @@ fn dimensions(values: &[usize], fill: u32) -> Result<[u32; 3]> {
 }
 
 impl<'a> PoolOp<'a> {
+    pub(super) fn checkpoint_stream(&self) -> Option<(&Buffer, String)> {
+        self.fractional
+            .as_deref()
+            .map(Fractional::checkpoint_stream)
+    }
+
     pub(super) fn sync_rng(&self, gpu: &Gpu) -> Result<()> {
         if let Some(layer) = &self.fractional {
             layer.sync_rng(gpu)?;
@@ -42,7 +48,7 @@ impl<'a> PoolOp<'a> {
     }
 
     pub(super) fn lower(gpu: &Gpu, any: &'a dyn Any) -> Result<Option<Self>> {
-        if let Some(layer) = Fractional::lower(gpu, any) {
+        if let Some(layer) = Fractional::lower(gpu, any)? {
             return Ok(Some(Self {
                 fractional: Some(Box::new(layer)),
                 rank: 0,

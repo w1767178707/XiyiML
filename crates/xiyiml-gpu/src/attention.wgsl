@@ -58,7 +58,7 @@ fn attention(@builtin(workgroup_id) tile: vec3u, @builtin(local_invocation_id) l
         v_start = (head/p.indirect)*p.keys*p.width;
     }
     let limit = u32(clamp(i32(row)+p.diagonal+1,0,i32(p.keys)));
-    let end = u32(clamp(i32(tile.x*16u+16u)+p.diagonal,0,i32(p.keys)));
+    let end = u32(clamp(i32(min(tile.x*16u+16u,p.queries))+p.diagonal,0,i32(p.keys)));
     var acc = vec4f(0.);
     var sum = 0.;
     var peak = -3.402823466e+38f;
@@ -238,7 +238,7 @@ fn attention64(@builtin(workgroup_id) grid:vec3u, @builtin(local_invocation_id) 
     }
     let rows = min(vec2u(first+y,first+y+16u),vec2u(p.queries-1u));
     let limit = min(vec2i(i32(first+y)+p.diagonal+1)+vec2i(0,16),vec2i(i32(p.keys)));
-    let end = u32(clamp(i32(first+32u)+p.diagonal,0,i32(p.keys)));
+    let end = u32(clamp(i32(min(first+32u,p.queries))+p.diagonal,0,i32(p.keys)));
     for (var j=x; j<16u; j+=8u) {
         let left = queries4[q_start/4u+rows.x*p.stride*16u+j];
         let right = queries4[q_start/4u+rows.y*p.stride*16u+j];
@@ -253,7 +253,7 @@ fn attention64(@builtin(workgroup_id) grid:vec3u, @builtin(local_invocation_id) 
         // Transpose four keys in registers before sharing them across query rows.
         let d=(lane%16u)*4u;
         let j=lane/16u;
-        let row=min(vec4u(base+j)+vec4u(0u,8u,16u,24u),vec4u(p.keys-1u));
+        let row=min(vec4u(base+j)+vec4u(0u,8u,16u,24u),vec4u(end-1u));
         let k=vec4u(k_start/4u+d/4u)+row*(p.stride*16u);
         let vectors=transpose(mat4x4f(keys4[k.x],keys4[k.y],keys4[k.z],keys4[k.w]));
         for(var i=0u;i<4u;i++){

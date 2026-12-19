@@ -24,6 +24,23 @@ impl AdamUpdate<'_> {
         moments: &mut [Vec<f64>; 3],
         cast: impl Fn(f64) -> T + Sync,
     ) -> Result<()> {
+        // Keep the optional maxima buffer out of the ordinary Adam loop so
+        // the compiler can vectorize the divisions and square root.
+        if self.maxima.is_empty() {
+            self.stage_impl::<false, _>(values, gradient, next, moments, cast)
+        } else {
+            self.stage_impl::<true, _>(values, gradient, next, moments, cast)
+        }
+    }
+
+    fn stage_impl<const AMSGRAD: bool, T: Copy + Into<f64> + Send + Sync>(
+        &self,
+        values: &[T],
+        gradient: &[f64],
+        next: &mut [T],
+        moments: &mut [Vec<f64>; 3],
+        cast: impl Fn(f64) -> T + Sync,
+    ) -> Result<()> {
         let len = values.len();
         let [first, second, maxima] = moments;
         first.resize(len, 0.);
@@ -43,8 +60,7 @@ impl AdamUpdate<'_> {
             let grad = &gradient[range.clone()];
             let old_m = &self.first[range.clone()];
             let old_v = &self.second[range.clone()];
-            let amsgrad = !maxima.is_empty();
-            let old_max = if amsgrad { &self.maxima[range] } else { &[] };
+            let old_max = if AMSGRAD { &self.maxima[range] } else { &[] };
             let mut moments_ok = true;
             let mut values_ok = true;
             assert_eq!(out.len(), first.len());
@@ -61,7 +77,7 @@ impl AdamUpdate<'_> {
                 first[i] = m;
                 second[i] = v;
                 moments_ok &= m.is_finite() & v.is_finite();
-                let variance = if amsgrad {
+                let variance = if AMSGRAD {
                     maxima[i] = old_max[i].max(v);
                     maxima[i]
                 } else {

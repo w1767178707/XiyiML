@@ -22,10 +22,7 @@ impl Tensor {
         seed: Option<&Tensor>,
         create_graph: bool,
     ) -> Result<Vec<Tensor>> {
-        self.gradients_optional(inputs, seed, create_graph)?
-            .into_iter()
-            .map(|g| g.ok_or_else(|| Error::Autograd("requested input is unused in output".into())))
-            .collect()
+        crate::autograd::gradients(std::slice::from_ref(self), inputs, &[seed], create_graph)
     }
     /// Functional derivatives with zero tensors for differentiable unused inputs.
     pub fn gradients_with_zeros(
@@ -34,11 +31,12 @@ impl Tensor {
         seed: Option<&Tensor>,
         create_graph: bool,
     ) -> Result<Vec<Tensor>> {
-        self.gradients_optional(inputs, seed, create_graph)?
-            .into_iter()
-            .zip(inputs)
-            .map(|(g, input)| g.map_or_else(|| input.zeros_like(), Ok))
-            .collect()
+        crate::autograd::gradients_with_zeros(
+            std::slice::from_ref(self),
+            inputs,
+            &[seed],
+            create_graph,
+        )
     }
     /// Functional derivatives preserving `None` for unused inputs. This never
     /// accumulates leaf gradients or invokes post-accumulation hooks.
@@ -48,13 +46,12 @@ impl Tensor {
         seed: Option<&Tensor>,
         create_graph: bool,
     ) -> Result<Vec<Option<Tensor>>> {
-        if crate::amp::is_autocast_enabled() {
-            return crate::amp::disabled(|| self.gradients_optional(inputs, seed, create_graph));
-        }
-        let _profile = crate::profiler::record_operation("autograd::gradients", &[self]);
-        set_grad_enabled(create_graph, || {
-            self.gradients_impl(inputs, seed, create_graph, false)
-        })
+        crate::autograd::gradients_optional(
+            std::slice::from_ref(self),
+            inputs,
+            &[seed],
+            create_graph,
+        )
     }
     pub(crate) fn local_gradients(
         &self,
@@ -66,38 +63,61 @@ impl Tensor {
             return crate::amp::disabled(|| self.local_gradients(inputs, seed, create_graph));
         }
         set_grad_enabled(create_graph, || {
-            self.gradients_impl(inputs, Some(seed), create_graph, true)
+            Self::gradients_impl(
+                std::slice::from_ref(self),
+                inputs,
+                &[Some(seed)],
+                create_graph,
+                true,
+            )
         })
     }
-    fn gradients_impl(
-        &self,
+    pub(crate) fn gradients_impl(
+        outputs: &[Self],
         inputs: &[Tensor],
-        seed: Option<&Tensor>,
+        seeds: &[Option<&Tensor>],
         create_graph: bool,
         stop_at_inputs: bool,
     ) -> Result<Vec<Option<Tensor>>> {
-        if !self.requires_grad() {
-            return Err(Error::Autograd("output does not require gradients".into()));
+        if outputs.is_empty() || seeds.len() != outputs.len() {
+            return Err(Error::Autograd(
+                "expected a nonempty output list and one seed per output".into(),
+            ));
         }
-        let seed = match seed {
-            Some(s) => {
-                if s.shape() != self.shape() {
-                    return Err(Error::InvalidShape("gradient seed shape mismatch".into()));
-                }
-                s.clone()
+        let mut grads = HashMap::<usize, Tensor>::new();
+        let mut stack = Vec::with_capacity(outputs.len());
+        for (output, seed) in outputs.iter().zip(seeds) {
+            if !output.requires_grad() {
+                return Err(Error::Autograd("output does not require gradients".into()));
             }
-            None => {
-                if self.numel() != 1 {
+            let seed = match seed {
+                Some(s) if s.shape_ref() == output.shape_ref() => s.to_dtype(output.dtype())?,
+                Some(_) => return Err(Error::InvalidShape("gradient seed shape mismatch".into())),
+                None if output.numel() == 1 => Self::full(output.shape_ref(), 1.0, output.dtype())?,
+                None => {
                     return Err(Error::Autograd(
                         "non-scalar output requires a gradient seed".into(),
                     ));
                 }
-                Self::full(&self.shape(), 1.0, self.dtype())?
+            };
+            // A selected output may also be an ancestor of another root.
+            // Seed every root first so all contributions join before its VJP.
+            match grads.entry(output.id()) {
+                std::collections::hash_map::Entry::Occupied(mut old) => {
+                    old.insert(old.get().add(&seed)?);
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(if !create_graph && seed.requires_grad() {
+                        seed.detach()
+                    } else {
+                        seed
+                    });
+                    stack.push((output.clone(), false));
+                }
             }
-        };
+        }
         let stops: HashSet<_> = inputs.iter().map(Tensor::id).collect();
         let mut seen = HashSet::new();
-        let mut stack = vec![(self.clone(), false)];
         let mut topo = Vec::new();
         while let Some((t, expanded)) = stack.pop() {
             if expanded {
@@ -131,11 +151,9 @@ impl Tensor {
                 needed.insert(t.id());
             }
         }
-        let mut grads = HashMap::<usize, Tensor>::new();
         // A first-order VJP consumes f64 slices. Keep intermediate cotangents
         // in that format, with the same rounding at every F32 edge and join.
         let mut transient: Option<(usize, Vec<f64>)> = None;
-        grads.insert(self.id(), seed);
         for t in topo.iter().rev() {
             if stop_at_inputs && stops.contains(&t.id()) {
                 continue;

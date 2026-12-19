@@ -1,5 +1,24 @@
 use super::*;
 
+/// The projections arrive as [B,T,L,C]; L can differ between Q and K/V.
+pub(crate) fn attention_graph(
+    g: &mut nn::ForwardGraph<'_>,
+    q: nn::GraphValue,
+    k: nn::GraphValue,
+    v: nn::GraphValue,
+    heads: usize,
+    scale: f64,
+) -> Result<nn::GraphValue> {
+    let q = g.split_heads(q, heads)?;
+    let k = g.split_heads(k, heads)?;
+    let v = g.split_heads(v, heads)?;
+    let kt = g.transpose(k, 3, 4)?;
+    let kv = g.matmul(kt, v)?;
+    let interaction = g.matmul(q, kv)?;
+    let merged = g.merge_heads(interaction)?;
+    g.affine(merged, scale, 0.)
+}
+
 /// Evaluate `(V Kᵀ) Q` for `[batch,time,3*channels,tokens]` in Q,K,V order.
 /// The intermediate matrix is head_dim squared, independent of token count.
 pub fn spike_attention(qkv: &Tensor, heads: usize, scale: f64) -> Result<Tensor> {
@@ -32,6 +51,20 @@ pub(super) struct Attention {
     pub(super) scale: f64,
 }
 impl Module for Attention {
+    fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        nn::ForwardGraph::build(|g, x| {
+            let x = g.expect_rank(x, 4)?;
+            let x = g.transpose(x, 2, 3)?;
+            let qkv = g.split_heads(x, 3)?;
+            let q = g.select(qkv, 2, 0)?;
+            let k = g.select(qkv, 2, 1)?;
+            let v = g.select(qkv, 2, 2)?;
+            let y = attention_graph(g, q, k, v, self.heads, self.scale)?;
+            g.transpose(y, 2, 3)
+        })
+        .map(Some)
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         spike_attention(x, self.heads, self.scale)
     }
@@ -78,6 +111,10 @@ pub fn spiking_self_attention(
 #[derive(Debug)]
 struct MeanTokens;
 impl Module for MeanTokens {
+    fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        nn::ForwardGraph::build(|g, x| g.mean_dim(x, -1, false)).map(Some)
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         x.mean_dim(-1, false)
     }

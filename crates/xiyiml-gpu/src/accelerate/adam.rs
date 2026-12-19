@@ -1,5 +1,6 @@
 use super::*;
 use mlp::{AdamState, Update};
+use std::path::Path;
 use xiyiml::optim::AdamConfig;
 
 /// Adam, AdamW or AMSGrad for a device-only model. Moments and parameters
@@ -12,7 +13,7 @@ pub struct AcceleratedAdam<'net, 'model> {
 }
 
 impl<'model> Accelerated<'model> {
-    fn trainable_flags(&self) -> Vec<bool> {
+    pub(super) fn trainable_flags(&self) -> Vec<bool> {
         match &self.plan {
             Plan::Mlp { layers, .. } => layers
                 .iter()
@@ -31,10 +32,20 @@ impl<'model> Accelerated<'model> {
     /// Attach fresh optimizer state. Set frozen parameters before calling this method.
     pub fn adam(&mut self, config: AdamConfig) -> Result<AcceleratedAdam<'_, 'model>> {
         let flags = self.trainable_flags();
-        let state = match &mut self.plan {
+        let state = self.new_adam_state(config)?;
+        self.clear_training_cache();
+        Ok(AcceleratedAdam {
+            model: self,
+            state,
+            flags,
+        })
+    }
+
+    pub(super) fn new_adam_state(&mut self, config: AdamConfig) -> Result<AdamState> {
+        match &mut self.plan {
             Plan::Mlp { model, layers } => {
                 model.sync_flags(layers);
-                model.adam_state(config)?
+                model.adam_state(config)
             }
             Plan::Graph(ops, _) | Plan::Chain(ops) => {
                 training::first_trainable(ops, &self.params)?;
@@ -44,15 +55,9 @@ impl<'model> Accelerated<'model> {
                         .zip(host)
                         .map(|(p, t)| t.requires_grad().then_some(p))
                 });
-                AdamState::new(&self.gpu, config, layers, false)?
+                AdamState::new(&self.gpu, config, layers, false)
             }
-        };
-        self.clear_training_cache();
-        Ok(AcceleratedAdam {
-            model: self,
-            state,
-            flags,
-        })
+        }
     }
 
     fn clear_training_cache(&mut self) {
@@ -78,6 +83,56 @@ impl<'model> AcceleratedAdam<'_, 'model> {
         self.state.steps
     }
 
+    /// Current hyperparameters, including any restored learning rate.
+    pub fn config(&self) -> &AdamConfig {
+        self.state.config()
+    }
+
+    /// Save model, optimizer, device random streams and optional loop state together.
+    pub fn save_checkpoint(&self, path: impl AsRef<Path>, state: &GpuTrainingState) -> Result<()> {
+        self.save_checkpoint_with_extras(path, state, &[])
+    }
+
+    /// Include named CPU tensors alongside the complete optimizer state.
+    pub fn save_checkpoint_with_extras(
+        &self,
+        path: impl AsRef<Path>,
+        state: &GpuTrainingState,
+        extras: &[(String, Tensor)],
+    ) -> Result<()> {
+        self.validate()?;
+        self.model
+            .save_training(path.as_ref(), state, Some(&self.state), extras)
+    }
+
+    /// Replace the model and optimizer, including the saved Adam variant and
+    /// hyperparameters. Use the returned RNG, scaler and EMA to continue.
+    pub fn load_checkpoint(&mut self, path: impl AsRef<Path>) -> Result<GpuTrainingState> {
+        Ok(self
+            .load_checkpoint_checked(path.as_ref(), resume::no_extras)?
+            .0)
+    }
+
+    /// Restore the optimizer and return user tensors sorted by name.
+    pub fn load_checkpoint_with_extras(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<(GpuTrainingState, Vec<(String, Tensor)>)> {
+        self.load_checkpoint_checked(path.as_ref(), Ok)
+    }
+
+    fn load_checkpoint_checked<T>(
+        &mut self,
+        path: &Path,
+        check: impl FnOnce(resume::Extras) -> Result<T>,
+    ) -> Result<(GpuTrainingState, T)> {
+        self.validate()?;
+        let (state, optimizer, checked) = self.model.load_training(path, true, check)?;
+        self.model.clear_training_cache();
+        self.state = optimizer.expect("requested Adam state");
+        Ok((state, checked))
+    }
+
     pub fn set_learning_rate(&mut self, lr: f64) -> Result<()> {
         self.state.set_learning_rate(lr)
     }
@@ -99,6 +154,36 @@ impl<'model> AcceleratedAdam<'_, 'model> {
             .step_with(input, target, Update::Adam(&self.state))?;
         self.state.steps += 1;
         Ok(loss)
+    }
+
+    /// Differentiate a scalar graph output without supplying an explicit seed.
+    pub fn step_objective(&mut self, inputs: &[&GpuTensor]) -> Result<GpuTensor> {
+        self.step_with_loss(inputs, Accelerated::scalar_objective)
+    }
+
+    /// One Adam-family step from a user-defined scalar loss and its output gradients.
+    pub fn step_with_loss(
+        &mut self,
+        inputs: &[&GpuTensor],
+        loss: impl FnOnce(&[GpuTensor]) -> Result<(GpuTensor, Vec<GpuTensor>)>,
+    ) -> Result<GpuTensor> {
+        self.validate()?;
+        let value = self
+            .model
+            .custom_loss(inputs, Update::Adam(&self.state), loss)?;
+        self.state.steps += 1;
+        Ok(value)
+    }
+
+    /// One Adam-family step from user-supplied output gradients.
+    pub fn step_gradients(&mut self, inputs: &[&GpuTensor], seeds: &[&GpuTensor]) -> Result<()> {
+        self.validate()?;
+        self.model
+            .differentiate(inputs, Some(Update::Adam(&self.state)), |_| {
+                Ok(((), seeds.iter().copied().cloned().collect()))
+            })?;
+        self.state.steps += 1;
+        Ok(())
     }
 
     /// Repeat Adam updates on a fixed batch and keep all losses on device.

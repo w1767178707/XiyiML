@@ -53,6 +53,35 @@ struct Block {
     bottleneck: bool,
 }
 impl Block {
+    fn graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        nn::ForwardGraph::build(|g, x| {
+            let y = g.apply_child(x, &self.layers, "branch")?;
+            let skip = if self.layers.get_named("projection").is_some() {
+                g.apply_child(x, &self.layers, "projection")?
+            } else {
+                x
+            };
+            match self.connection {
+                Connection::PostActivation => {
+                    let sum = g.add(skip, y)?;
+                    g.apply_child(sum, &self.layers, "spike")
+                }
+                Connection::Add => g.add(skip, y),
+                Connection::And => g.mul(skip, y),
+                Connection::IAnd => {
+                    let (a, b) = if self.bottleneck {
+                        (y, skip)
+                    } else {
+                        (skip, y)
+                    };
+                    let inverted = g.affine(b, -1., 1.)?;
+                    g.mul(a, inverted)
+                }
+            }
+        })
+        .map(Some)
+    }
+
     fn run(&self, x: &Tensor, state: Option<&FunctionalState<'_>>) -> Result<Tensor> {
         let apply = |name: &str, input: &Tensor| apply_named(&self.layers, state, name, input);
         let y = apply("branch", x)?;

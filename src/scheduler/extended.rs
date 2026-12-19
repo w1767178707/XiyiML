@@ -448,13 +448,45 @@ fn validate_config(kind: SchedulerKind, c: &[f64], groups: usize, depth: usize) 
     }
 }
 
-fn anneal(a: f64, b: f64, t: f64, linear: bool) -> f64 {
-    if linear {
+// Learning rates and momentums follow the same phases in opposite directions.
+pub(super) fn one_cycle_value(c: &[f64], t: f64, initial: f64, peak: f64, last: f64) -> f64 {
+    let end1 = c[1] * c[0] - 1.0;
+    let end2 = 2.0 * c[1] * c[0] - 2.0;
+    let (a, b, start, end) = if t <= end1 {
+        (initial, peak, 0.0, end1)
+    } else if c[5] == 1.0 && t <= end2 {
+        (peak, initial, end1, end2)
+    } else if c[5] == 1.0 {
+        (initial, last, end2, c[0] - 1.0)
+    } else {
+        (peak, last, end1, c[0] - 1.0)
+    };
+    let t = (t - start) / (end - start);
+    if c[2] == 1.0 {
         a + (b - a) * t
     } else {
         b + (a - b) * (1.0 + (std::f64::consts::PI * t).cos()) * 0.5
     }
 }
+
+pub(super) fn cyclic_factors(c: &[f64], t: f64) -> (f64, f64) {
+    let total = c[0] + c[1];
+    let cycle = (1.0 + t / total).floor();
+    let x = 1.0 + t / total - cycle;
+    let ratio = c[0] / total;
+    let height = if x <= ratio {
+        x / ratio
+    } else {
+        (x - 1.0) / (ratio - 1.0)
+    };
+    let amplitude = match c[2] {
+        0.0 => 1.0,
+        1.0 => 2.0_f64.powf(1.0 - cycle),
+        _ => c[3].powf(t),
+    };
+    (height, amplitude)
+}
+
 fn transform(
     kind: SchedulerKind,
     c: &[f64],
@@ -557,41 +589,18 @@ fn transform(
             if t > c[0] {
                 return Err(bad("OneCycle stepped beyond total_steps"));
             }
-            let end1 = c[1] * c[0] - 1.0;
             c[6..]
                 .iter()
                 .map(|max| {
                     let initial = max / c[3];
                     let minimum = initial / c[4];
-                    let (a, b, start, end) = if t <= end1 {
-                        (initial, *max, 0.0, end1)
-                    } else if c[5] == 1.0 && t <= 2.0 * c[1] * c[0] - 2.0 {
-                        (*max, initial, end1, 2.0 * c[1] * c[0] - 2.0)
-                    } else if c[5] == 1.0 {
-                        (initial, minimum, 2.0 * c[1] * c[0] - 2.0, c[0] - 1.0)
-                    } else {
-                        (*max, minimum, end1, c[0] - 1.0)
-                    };
-                    anneal(a, b, (t - start) / (end - start), c[2] == 1.0)
+                    one_cycle_value(c, t, initial, *max, minimum)
                 })
                 .collect()
         }
         SchedulerKind::Cyclic => {
             let groups = base.len();
-            let total = c[0] + c[1];
-            let cycle = (1.0 + t / total).floor();
-            let x = 1.0 + t / total - cycle;
-            let ratio = c[0] / total;
-            let height = if x <= ratio {
-                x / ratio
-            } else {
-                (x - 1.0) / (ratio - 1.0)
-            };
-            let amplitude = match c[2] {
-                0.0 => 1.0,
-                1.0 => 2.0_f64.powf(1.0 - cycle),
-                _ => c[3].powf(t),
-            };
+            let (height, amplitude) = cyclic_factors(c, t);
             c[4..4 + groups]
                 .iter()
                 .zip(&c[4 + groups..])

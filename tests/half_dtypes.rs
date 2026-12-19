@@ -11,22 +11,11 @@ use xiyiml::{
     random::Rng,
 };
 
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixtures() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/half_dtypes_cpu.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .map(|l| {
-            let (name, values) = l.split_once('|').unwrap();
-            (
-                name,
-                values
-                    .split(',')
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/half_dtypes_cpu.txt"))
 }
 fn bits(t: &Tensor) -> Result<Vec<u16>> {
     match t.dtype() {

@@ -8,21 +8,11 @@ use xiyiml::{
     optim::{Adam, Optimizer},
     random::Rng,
 };
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixtures() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/classifier_loss_cpu.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .map(|line| {
-            let (name, data) = line.split_once('|').unwrap();
-            (
-                name,
-                data.split(',')
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/classifier_loss_cpu.txt"))
 }
 fn close(actual: &[f64], expected: &[f64], tolerance: f64) {
     assert_eq!(actual.len(), expected.len());

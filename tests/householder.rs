@@ -7,21 +7,11 @@ use xiyiml::{
     optim::{Adam, Optimizer},
     random::Rng,
 };
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixtures() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/householder_cpu.txt")
-        .lines()
-        .filter(|s| !s.starts_with('#'))
-        .map(|s| {
-            let (n, v) = s.split_once('|').unwrap();
-            (
-                n,
-                v.split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|v| v.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/householder_cpu.txt"))
 }
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());

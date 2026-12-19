@@ -1,8 +1,10 @@
 # GPU 支持矩阵 · GPU coverage
 
-本地 v0.1.4-alpha 源码中的可选 Vulkan 模块使用非空、稠密 F32 张量。事件和压缩脉冲有专用上传接口。下表区分设备运算、图训练和局部学习。接入方法见[双语指南](gpu.md)。
+v0.1.5-alpha 源码中的可选 Vulkan 模块使用非空、稠密 F32 张量。事件和压缩脉冲有专用上传接口。下表区分设备运算、图训练和局部学习。接入方法见[双语指南](gpu.md)。
 
-The optional Vulkan module in the local v0.1.4-alpha source uses nonempty dense FP32 tensors with dedicated upload APIs for events and packed spikes. The tables distinguish device operations, graph training and local learning. See the [integration guide](gpu.md).
+The optional Vulkan module in the v0.1.5-alpha source uses nonempty dense FP32 tensors with dedicated upload APIs for events and packed spikes. The tables distinguish device operations, graph training and local learning. See the [integration guide](gpu.md).
+
+训练接口详见[十项训练能力与使用示例](framework-readiness.md)和[脉冲模型整图覆盖](snn-gpu-graphs.md)。
 
 ## 模型与训练 · Models and training
 
@@ -12,12 +14,16 @@ The optional Vulkan module in the local v0.1.4-alpha source uses nonempty dense 
 | [控制流 / Control flow](gpu.md#scalarflow) | `ScalarFlow`, `where_positive`, `flow_vjp` | 逐元素离散更新及四种固定步长求解器。可独立停止，状态与驱动可求导。 / Independent scalar updates and four fixed-step integrators. Per-element stopping with state and drive derivatives. |
 | [卷积组合 / Image fusion](../crates/xiyiml-gpu/tests/conv_resize.rs) | `fusion_report().conv_resize_candidates` | 推理图可合并 1×1 卷积、可选 ReLU、两倍最近邻或双线性插值及可选填充。每组输入通道 ≤4，输出 ≤524288 个元素。运行时检查形状。 / Shape-checked inference fusion for 1×1 convolution, optional ReLU, 2× nearest or bilinear resize, and optional padding. Up to four input channels per group and 524288 output elements. |
 | [群体编码 / Population coding](../crates/xiyiml-gpu/tests/population.rs) | `PopulationEncoder` | `Analog` 与 `Deterministic` 支持训练，输出为批次、时间、展平特征。标准差保持正值。Poisson 使用 CPU 随机采样。 / Trainable analog and deterministic encoding with batch-first output and flattened features. Keep standard deviations positive. Poisson sampling stays on the CPU. |
-| [通用训练 / Portable training](gpu.md#adamw) | `model.on`, `device.bind_graph`, `runner.adam` | CPU 与 GPU 共用分类和回归调用方式。优化器持有状态。 / The same classification and regression calls work on both devices. Keep the optimizer to retain state. |
+| [通用训练 / Portable training](portable-training.md) | `Device::bind_graph`, `ModelRunner::vjp`, `step_gradients`, `step_objective` | 共用主机张量接口。GPU 图使用 F32，显式选用设备常驻接口可避免每步传输。 / Portable first-order gradients use host tensors. Use resident tensors to avoid per-step transfers. |
+| [回归目标 / Regression](portable-training.md) | `ForwardGraph::regression_loss` | MSE、MAE、Huber 与 Smooth L1，等形状非空输入，双侧梯度。 / Mean reduction with gradients for both equal-shaped inputs. |
+| [训练恢复 / Resume](gpu-resume.md) | `save_checkpoint`, `load_checkpoint` | 设备权重、优化器、随机流、可选缩放器与 EMA。 / Device weights, optimizer, random streams, optional scaler and EMA. |
+| [多进程 / Multi-process](distributed-training.md) | `DataParallel::with_sharded_optimizer`, `train_batch_microbatched` | 主机通信与参数分片更新。每张卡保留完整模型。 / Host collectives, sharded updates and full device replicas. |
+| [增量解码 / Decoding](gpu-decode.md) | `GpuKvCache` | 固定容量的因果注意力，支持多查询头共享 KV。 / Fixed-capacity causal attention with shared KV heads. |
 | [逐元素函数 / Elementwise functions](../crates/xiyiml-gpu/tests/scientific_graph.rs) | `logaddexp`, `logaddexp2`, `hypot`, `powf` | 二元函数支持广播与梯度归约。幂指数为标量常数。 / Binary functions support broadcasting and gradient reduction. Power uses a constant scalar exponent. |
 | 整图加速 / Device graphs | `accelerate`, `accelerate_graph` | 支持 `Sequential`、`ForwardGraph`、实现 `Module::forward_graph` 的模型和 `Residual<Sequential>`。未注册的层会报错。 / Supports these containers and custom graph definitions. Unregistered layers raise an error. |
 | [重复推理 / Repeated inference](../crates/xiyiml-gpu/examples/bound_inference.rs) | `bind_inference`, `bind_host`, `BoundInference`, `predict_many`, `forward_batches` | 固定输入形状、全设备执行。绑定主机批次后通过 `write_input` 更新内容。 / Fixed shape, device-only execution. Update a host-backed stream with `write_input`. |
 | 混合推理 / Hybrid inference | `hybrid`, `hybrid_graph`, `cpu_layers` | 显式允许未注册层在 CPU 执行。跨设备传输分支所需的值。含 CPU 层的模型仅可推理。 / Opt in to CPU fallback for unregistered layers. Branches transfer required values. Models with CPU layers are inference-only. |
-| 图训练 / Graph training | `supports_training`, `step`, `train_batch`, `adam` | 二维输出须依赖可训练参数。支持平均交叉熵与 MSE，复用同一层时累加梯度。 / Rank-two outputs must depend on trainable parameters. Supports mean cross entropy, MSE and gradient accumulation across repeated uses of a layer. |
+| 图训练 / Graph training | `supports_training`, `step`, `train_batch`, `adam` | 内置交叉熵与 MSE 使用二维输出。多输入输出、自定义损失和外部梯度使用 `forward_multi`、`step_objective`、`step_with_loss` 或 `vjp`。 / Built-in objectives expect rank-two outputs. Device graphs also support multiple inputs and outputs, scalar objectives and external gradients. |
 | [训练计划 / Training plans](../crates/xiyiml-gpu/tests/pointwise_plan.rs) | `step_many`, `fusion_report().pointwise_eliminated` | 同一批多次 SGD 或 Adam 系列更新，最多每 16 步一次提交。连续一元运算最多 8 个合并前向和反向。 / Repeat SGD or Adam-family updates on one batch, up to 16 per submission. Fuse eligible chains of up to eight unary operations in forward and backward. |
 | [参数与优化器 / Optimizers](../crates/xiyiml-gpu/tests/graph_adam.rs) | `AcceleratedAdam`, `sync_to_cpu`, `save_weights` | 全设备可训练模型支持 SGD、Adam、AdamW、AMSGrad。可复用同一 IF/PLIF 层的可训练标量。不同层的叶参数仍须独立存储。 / Train device-only models with SGD, Adam, AdamW and AMSGrad. Reusing an IF or PLIF layer shares its scalar. Distinct layers need independent leaf storage. |
 | 常驻批次 / Resident batches | `samples`, `regression`, `sequential_batches`, `batches`, `train_epochs`, `fit` | 输入首维为样本，回归目标为二维。多轮沿用同一顺序。`train_epochs` 将均值保留在设备，`fit` 一次读回。 / Batch-first inputs and rank-two regression targets. Epochs reuse the specified order. Keep means on-device with `train_epochs` or read them once with `fit`. |
@@ -74,7 +80,7 @@ The optional Vulkan module in the local v0.1.4-alpha source uses nonempty dense 
 | [`upload_events`, `upload_event_batch`](../crates/xiyiml-gpu/tests/events.rs) | 事件分帧 / Event framing | CPU 分桶，每个事件上传一个 u32 索引。GPU 累加为稠密帧。组批要求分辨率与帧数相同。 / CPU binning sends one u32 index per event. GPU accumulation produces dense frames. Batches require matching resolutions and frame counts. |
 | [`MultiDimensionalAttention`](../crates/xiyiml-gpu/tests/layout_coding.rs) | 训练图接受 `[B,T,C,H,W]`，可任意组合时间、通道和空间门控。 / Train with any nonempty combination of temporal, channel and spatial gates on `[B,T,C,H,W]`. |
 | [`SpikeCoding`](../crates/xiyiml-gpu/tests/layout_coding.rs), `multi_level_spike_count`, `spike_count_to_binary`, `temporal_bin_sum` | 时间轴在前，计数输入有限。支持图训练、尾部分箱和直通梯度。 / Time-major finite counts, graph training, partial final bins and straight-through gradients. |
-| `upload_spikes`, `GpuPackedSpikes`, [`GpuSpikeLinear::forward_neuron`](../crates/xiyiml-gpu/examples/spike_projection.rs) | 按位压缩的二值脉冲 / Bit-packed binary spikes | 可直接线性投影或在设备上解包。压缩投影仅支持推理。 / Project directly or unpack on the GPU. Packed projection is inference-only. |
+| `upload_spikes`, `GpuPackedSpikes`, [`GpuSpikeLinear::forward_neuron`](../crates/xiyiml-gpu/examples/spike_projection.rs) | 按位压缩的二值脉冲 / Bit-packed binary spikes | 可直接线性投影或在设备上解包。压缩线性投影支持 `vjp` 与 `step_gradients`。 / Packed linear projections support backward and SGD without unpacking the input. |
 | [在线梯度 / Online gradients](../crates/xiyiml-gpu/tests/placement_online.rs) | `GpuFptt`, `GraphFptt` | SGD，显式状态回调或确定性图上的交叉熵与均方误差。 / SGD with an explicit state callback or deterministic graphs using cross entropy or MSE. |
 | [局部学习 / Local learning](../crates/xiyiml-gpu/tests/plasticity.rs) | `GpuStdp::linear`, `GpuStdp::conv`, `GpuStdp::from_conv` | STDP、MSTDP、MSTDPET 支持稠密与一至三维普通卷积突触，调制限仿射形式。 / Dense and regular 1D–3D convolutional STDP, MSTDP and MSTDPET with affine modulation. Local updates are separate from graph gradients. |
 

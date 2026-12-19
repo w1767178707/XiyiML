@@ -1,20 +1,23 @@
-# XiyiML (希夷) v0.1.4-alpha
+# XiyiML (希夷) v0.1.5-alpha
 
-[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.4-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.4-alpha) · [API](https://docs.rs/xiyiml/0.1.4-alpha/xiyiml/)
+[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.5-alpha) · [API](https://docs.rs/xiyiml/0.1.5-alpha/xiyiml/)
 
-XiyiML is a Rust framework for research with artificial neural networks (ANNs) and spiking neural networks (SNNs). Both use the same tensors, automatic differentiation, training interfaces and SafeTensors weight files. The default CPU library has no third-party crate dependencies and forbids `unsafe` code. The full source tree also includes an optional Vulkan GPU module.
+XiyiML is a Rust framework for research with artificial neural networks (ANNs) and spiking neural networks (SNNs). Both use the same tensors, automatic differentiation, training interfaces and SafeTensors weight files. The default CPU library has no third-party crate dependencies and forbids `unsafe` code.
+
+**v0.1.5-alpha** lets you differentiate models with multiple inputs and outputs, exchange common feedforward inference graphs and weights with PyTorch, and resume online spiking training between frames. The CPU library is available on crates.io. For Vulkan support, the CLI or the full examples, choose a download from [GitHub Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha).
 
 | Goal | Where to start |
 | --- | --- |
 | Train your first model | Follow the offline denoising example below using bundled handwritten digits |
 | Inspect weights or create a project | Use the Windows or Linux command-line tool (CLI) |
 | Define a network in Rust | [CPU operators](docs/ann-operators.md) · [Spiking networks](docs/snn.md) · [Datasets](docs/datasets.md) |
-| Run a custom model on a GPU | [Devices and graphs](docs/gpu.md) · [Supported operations](docs/gpu-coverage.md) |
+| Train a custom model on CPU and GPU | [Multiple inputs, outputs and gradients](docs/portable-training.md) · [Spiking models](docs/snn-gpu-graphs.md) · [Device limits](docs/gpu-coverage.md) |
+| Transfer a model or resume training | [PyTorch graph exchange](docs/graph-exchange.md) · [GPU checkpoints](docs/gpu-resume.md) |
 | Detect objects in your own photo | [YOLO26-XiyiML](https://github.com/w1767178707/YOLO26-XiyiML) · [Instructions and sample predictions](#application-example) |
 
 ## 1. Train your first model
 
-Download the [example project](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-examples.zip) for this tutorial, or the [full source](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-source.zip) for all examples, the CLI and the optional GPU module. Verify the archive with `SHA256SUMS` from the same release, then open a terminal in the extracted folder containing `Cargo.toml`.
+Download the [example project](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-examples.zip) for this tutorial, or the [full source](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-source.zip) for all examples, the CLI and the optional GPU module. Verify the archive with `SHA256SUMS` from the same release, then open a terminal in the extracted folder containing `Cargo.toml`.
 
 Install [rustup](https://rustup.rs/) and a system linker. On Windows, install the [MSVC build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the Windows SDK. On Ubuntu, install `gcc` and `libc6-dev`. The initial toolchain installation needs an internet connection.
 
@@ -31,7 +34,7 @@ cargo run --release --locked --offline --example real_vision -- denoise eval dat
 
 The training command prints `reload_exact=true` when every prediction matches after reloading the saved weights. The second command opens `runs/denoise.safetensors` in a new process and evaluates the model. [Read the model and data preparation code](examples/real_vision.rs).
 
-The autoencoder compresses 256 pixels to 40 features through a 128-unit layer, then reconstructs 256 pixels through another 128-unit layer. On 319 held-out images, mean squared error (MSE) fell from 0.198925 for the noisy inputs to 0.117293 for the reconstructions in the reference run.
+The autoencoder compresses 256 pixels to 40 features through a 128-unit layer, then reconstructs 256 pixels through another 128-unit layer. In the v0.1.4-alpha reference run on 319 held-out images, mean squared error (MSE) fell from 0.198925 for the noisy inputs to 0.117293 for the reconstructions.
 
 ### Example models and results
 
@@ -63,7 +66,7 @@ A prebuilt executable is sufficient for the built-in demo and weight inspection.
 | Distribution | Instructions |
 | --- | --- |
 | Windows x86-64 | Run the MSI installer or extract the portable ZIP. The default installation path is `%LOCALAPPDATA%\Programs\XiyiML\xiyiml.exe` |
-| Debian / Ubuntu x86-64 | Run `sudo apt install ./xiyiml_0.1.4.alpha-1_amd64.deb` from the download directory |
+| Debian / Ubuntu x86-64 | Run `sudo apt install ./xiyiml_0.1.5.alpha-1_amd64.deb` from the download directory |
 | Portable Linux x86-64 | Extract `-linux-x86_64.tar.gz` and run `./xiyiml --version` from the extracted directory |
 | Full source | Run the command below from the source root to build the CLI and check its version |
 
@@ -114,13 +117,13 @@ You can also edit a single Rust file. These commands create the model source, co
 
 ## 4. Use XiyiML in an existing Rust application
 
-Run `cargo add xiyiml@=0.1.4-alpha` in your Rust project to use the CPU library from crates.io.
+Run `cargo add xiyiml@=0.1.5-alpha` in your Rust project to use the CPU library from crates.io. The [`.crate` on GitHub](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha.crate) contains the same standalone CPU package for offline use.
 
 For a local dependency, extract the full source archive or the standalone `.crate` next to your application directory. Merge the dependency below into your application’s `Cargo.toml` and adjust the path as needed.
 
 ```toml
 [dependencies]
-xiyiml = { path = "../xiyiml-0.1.4-alpha", version = "=0.1.4-alpha" }
+xiyiml = { path = "../xiyiml-0.1.5-alpha", version = "=0.1.5-alpha" }
 ```
 
 Copy `demo.safetensors` from section 2 into the application root and create `examples/predict.rs`. Parameter names, shapes and data types must match the saved weights.
@@ -156,6 +159,17 @@ cargo run --release --locked --offline --example spiking_classifier -- predict s
 
 Reset neuron state between independent sequences. You can carry membrane voltage between consecutive chunks of a single sequence. See [state and training](docs/snn.md), [event framing](docs/snn-events.md) and [ANN-to-SNN conversion](docs/snn-conversion.md).
 
+### Exchange inference graphs with PyTorch
+
+Use `ForwardGraph::save_exchange` to store the graph and weights in a single SafeTensors file. Reload it with `nn::GraphArchive::load`. This example exports a convolutional classifier and runs it with a different batch size.
+
+```sh
+cargo run --release --locked --offline --example graph_exchange -- export-cnn images.safetensors 1
+cargo run --release --locked --offline --example graph_exchange -- predict-cnn images.safetensors 3
+```
+
+The [Python helper](tools/xiyi_graph.py) requires PyTorch and SafeTensors. Use `load_graph` to read a Rust export or `export_graph` to trace a trusted local PyTorch model. The format supports linear layers, convolutions, BatchNorm2d in evaluation mode, pooling and selected branch and shape operations. See the [graph exchange guide](docs/graph-exchange.md) for the full list.
+
 ## 6. Switch between CPU and Vulkan GPU
 
 The full source tree includes `crates/xiyiml-gpu` with its own Cargo workspace and lockfile. The standalone CPU library, CLI-generated offline projects and examples ZIP omit this module. You need a GPU and driver with Vulkan compute support. Fetch dependencies online once to build the extension offline.
@@ -174,7 +188,12 @@ The `placement` example uses `model.on(device)?` with the same F32 parameters an
 cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example custom -- custom.safetensors
 ```
 
-Check `supports_training()` before training. Unregistered layers cause an error when building a device graph. If you explicitly choose `hybrid`, graphs containing CPU layers support inference only. Read the [GPU guide](docs/gpu.md) and [operator, data type and training requirements](docs/gpu-coverage.md).
+For **multiple inputs and custom losses**, define a graph with `ForwardGraph::build_multi`. The CPU library offers `autograd::module_vjp` directly. With the extension, call `device.bind_graph(&graph)?`, then use `forward_multi` for all outputs or `vjp` for first-order input and parameter gradients. Use `step_objective` for one scalar objective or `step_gradients` to supply a gradient for each output. See the [training example](docs/portable-training.md).
+
+GPU training uses F32 weights and floating-point inputs. Embedding indices can use I64. Call `supports_training()` on the compiled device model. Unregistered layers cause an error during graph construction. If you explicitly select `hybrid`, graphs containing CPU layers support inference only. Call `sync_to_cpu()?` before reusing the original CPU model after training. [GPU guide](docs/gpu.md) · [Operator and training requirements](docs/gpu-coverage.md)
+
+- [Spiking graphs](docs/snn-gpu-graphs.md) support trainable spiking cross-attention. Online training through time (OTTT) can update per frame or sum frame gradients with `step_accumulated` for one SGD update. [Checkpoints](docs/gpu-resume.md) preserve voltages, traces and locked dropout masks.
+- [Distributed training](docs/distributed-training.md) supports microbatches and optimizer sharding. Communication runs through the host, and each GPU holds a full model replica. Autoregressive inference can use a fixed-capacity [KV cache](docs/gpu-decode.md).
 
 ## 7. Reproduce real-data tasks
 
@@ -192,7 +211,7 @@ Use an empty output directory for each training run. The scripts write `runs/fir
 
 ### Run individual examples
 
-Use `--prepare-only` above to prepare the data. You can skip that step for `denoise` in section 1 and `semeion` below, which use bundled data. For full Fashion-MNIST, you can also [download the IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-fashion-mnist-idx.zip) and extract it to `data/fashion`.
+Use `--prepare-only` above to prepare the data. You can skip that step for `denoise` in section 1 and `semeion` below, which use bundled data. For full Fashion-MNIST, you can also [download the IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip) and extract it to `data/fashion`.
 
 ```sh
 cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors

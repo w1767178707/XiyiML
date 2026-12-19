@@ -539,14 +539,23 @@ impl OnlineState for OnlineLifState {
 }
 #[derive(Debug)]
 pub struct OnlineLif {
-    cell: super::Neuron,
-    retention: f64,
-    track: bool,
+    pub(super) sequence: super::SpikingLayer,
+    pub(super) graph_step: super::layer::LifStep,
+    pub(super) retention: f64,
+    pub(super) track: bool,
 }
 impl OnlineLif {
+    /// Dynamics used for both frame execution and the unrolled training graph.
+    pub fn neuron(&self) -> &super::Neuron {
+        &self.sequence.neuron
+    }
+    pub fn tracks_trace(&self) -> bool {
+        self.track
+    }
     pub fn ottt(tau: f64, decay_input: bool, config: super::NeuronConfig) -> Result<Self> {
         Ok(Self {
-            cell: super::Neuron::lif(tau, decay_input, config)?,
+            sequence: super::SpikingLayer::sequence(super::Neuron::lif(tau, decay_input, config)?),
+            graph_step: super::layer::LifStep::new(tau, decay_input, config)?,
             retention: 1. - 1. / tau,
             track: true,
         })
@@ -567,7 +576,8 @@ impl OnlineLif {
         }
         let prev = prior.map(OnlineState::truncated).transpose()?;
         let (spike, voltage) = self
-            .cell
+            .sequence
+            .cell()
             .single_step_with_state(x, prev.as_ref().map(|s| &s.voltage))?;
         finite(&voltage)?;
         let trace = if let Some(t) = prev.as_ref().and_then(|s| s.trace.as_ref()) {

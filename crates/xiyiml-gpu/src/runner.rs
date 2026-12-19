@@ -1,4 +1,5 @@
 use super::*;
+mod autograd;
 use xiyiml::{
     enable_grad, loss,
     nn::{ForwardGraph, Module},
@@ -205,24 +206,23 @@ fn cpu_train(
     lr: f32,
     steps: usize,
 ) -> Result<Vec<f64>> {
-    enable_grad(|| {
-        let params = trainable(m);
-        let sgd = match opt {
-            Some(prev)
-                if prev.parameters().len() == params.len()
-                    && prev
-                        .parameters()
-                        .iter()
-                        .zip(&params)
-                        .all(|(a, b)| a.id() == b.id()) =>
-            {
-                prev
-            }
-            _ => opt.insert(Box::new(Sgd::new(params, lr as f64)?)),
-        };
-        sgd.set_learning_rate(lr as f64)?;
-        cpu_steps(m, sgd.as_mut(), x, target, steps, &mut 0)
-    })
+    let sgd = sgd_for(m, opt, lr)?;
+    enable_grad(|| cpu_steps(m, sgd, x, target, steps, &mut 0))
+}
+
+fn sgd_for<'a>(m: &dyn Module, opt: &'a mut Option<Box<Sgd>>, lr: f32) -> Result<&'a mut Sgd> {
+    let params = trainable(m);
+    if !opt.as_ref().is_some_and(|prev| {
+        prev.parameters()
+            .iter()
+            .map(Tensor::id)
+            .eq(params.iter().map(Tensor::id))
+    }) {
+        *opt = Some(Box::new(Sgd::new(params, lr as f64)?));
+    }
+    let sgd = opt.as_mut().expect("SGD initialized above");
+    sgd.set_learning_rate(lr as f64)?;
+    Ok(sgd.as_mut())
 }
 
 fn validate_steps(steps: usize) -> Result<()> {
@@ -351,6 +351,10 @@ impl ModelAdam<'_, '_> {
         y: CpuTarget<'_>,
         steps: usize,
     ) -> Result<Vec<f64>> {
+        Self::check_cpu(m, opt)?;
+        enable_grad(|| cpu_steps(m, opt, x, y, steps, done))
+    }
+    fn check_cpu(m: &dyn Module, opt: &Adam) -> Result<()> {
         if !trainable(m)
             .iter()
             .map(Tensor::id)
@@ -360,7 +364,7 @@ impl ModelAdam<'_, '_> {
                 "trainable parameters changed. Recreate the Adam optimizer",
             ));
         }
-        enable_grad(|| cpu_steps(m, opt, x, y, steps, done))
+        Ok(())
     }
 }
 

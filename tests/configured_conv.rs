@@ -11,21 +11,11 @@ use xiyiml::{
     random::Rng,
 };
 
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn refs() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/configured_conv_cpu.txt")
-        .lines()
-        .filter(|s| !s.starts_with('#'))
-        .map(|s| {
-            let (name, data) = s.split_once('|').unwrap();
-            (
-                name,
-                data.split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|v| v.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/configured_conv_cpu.txt"))
 }
 fn parameter(data: Vec<f64>, shape: Vec<usize>, dtype: DType) -> Result<Tensor> {
     let value = Tensor::new_with_dtype(data, shape, dtype)?;

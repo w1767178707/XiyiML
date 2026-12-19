@@ -14,7 +14,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = {"README.md", "README.en.md", "LICENSE", "rust-toolchain.toml"}
-LIBRARY = {"docs/gpu-coverage.md", "docs/gpu.md", "docs/mamba3.md", "examples/mamba3.rs", "docs/snn-conversion.md", "docs/snn-events.md", "docs/snn-stats.md",
+LIBRARY = {"docs/framework-readiness.md", "docs/snn-gpu-graphs.md",
+           "docs/distributed-training.md", "docs/graph-exchange.md", "docs/gpu-decode.md",
+           "docs/gpu-resume.md", "docs/portable-training.md", "examples/graph_exchange.rs",
+           "tools/check_graph_interop.py", "tools/xiyi_graph.py",
+           "docs/gpu-coverage.md", "docs/gpu.md", "docs/mamba3.md", "examples/mamba3.rs", "docs/snn-conversion.md", "docs/snn-events.md", "docs/snn-stats.md",
            "docs/real-world.md", "docs/real-sequences.md", "docs/real-spikes.md", "docs/real-results.json",
            "examples/real_vision.rs", "examples/real_tabular.rs", "examples/real_tabular/cells.rs",
            "examples/real_spikes.rs", "examples/real_sequences.rs", "packaging/fashion_mnist.py",

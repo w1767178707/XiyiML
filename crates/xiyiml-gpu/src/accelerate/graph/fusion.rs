@@ -12,6 +12,9 @@ pub struct FusionReport {
     pub conv_resize_candidates: usize,
     pub transposed_products: usize,
     pub packed_attention: usize,
+    /// Closed sub, square, flatten and mean chains. Broadcast inputs retain
+    /// the ordinary graph operations at runtime.
+    pub mse_candidates: usize,
     /// Number of intermediate elementwise tensors elided per forward.
     pub pointwise_eliminated: usize,
 }
@@ -36,6 +39,7 @@ impl Accelerated<'_> {
                         Op::Gated(_, None) => report.gated_products += 1,
                         Op::Pointwise(ref chain) => report.pointwise_eliminated += chain.len() - 1,
                         Op::Attention(_, _, 1.., _) => report.packed_attention += 1,
+                        Op::FusedMse => report.mse_candidates += 1,
                         _ => {}
                     }
                 }
@@ -202,7 +206,9 @@ impl Routing {
 
     pub(super) fn optimize(&mut self, layers: &mut [Kernel<'_>]) {
         let mut uses = vec![0; self.steps.len() + 1];
-        uses[self.output] += 1;
+        for &output in self.outputs.iter().chain(&self.state_slots) {
+            uses[output] += 1;
+        }
         let mut consumer = vec![None; uses.len()];
         for (position, s) in self.steps.iter().enumerate() {
             uses[s.a] += 1;
@@ -216,6 +222,24 @@ impl Routing {
             }
         }
         self.pack_heads(&uses);
+        // Keep every graph slot, including the scalar result. A saved output,
+        // a state edge or a second consumer of any intermediate prevents fusion.
+        let only = |i: usize| (uses[i + 1] == 1).then_some(consumer[i + 1]).flatten();
+        for i in 0..self.steps.len() {
+            if matches!(self.steps[i].op, Op::Function(F::Sub))
+                && let Some(square) = only(i)
+                && matches!(self.steps[square].op, Op::Function(F::Square))
+                && let Some(flat) = only(square)
+                && matches!(&self.steps[flat].op, Op::Function(F::Reshape(dims)) if dims == &[-1])
+                && let Some(mean) = only(flat)
+                && matches!(self.steps[mean].op, Op::Function(F::Mean(0 | -1, false)))
+            {
+                self.steps[i].op = Op::FusedMse;
+                for j in [square, flat, mean] {
+                    self.steps[j].op = Op::Alias;
+                }
+            }
+        }
         for i in 0..self.steps.len().saturating_sub(1) {
             if uses[i + 1] != 1 {
                 continue;

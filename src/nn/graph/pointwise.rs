@@ -188,15 +188,16 @@ impl ForwardGraph<'_> {
         let mut pending = 0;
         let mut safe = 0;
         let mut cost = 0;
+        let first_slot = self.inputs + start;
         let slot = |i: usize| {
             if i == root {
                 Some(0)
             } else {
-                i.checked_sub(start).filter(|v| *v > 0)
+                i.checked_sub(first_slot).map(|v| v + 1)
             }
         };
         for (offset, (a, b, op)) in self.ops[start..].iter().take(LIMIT).enumerate() {
-            if uses[start + offset + 1] == 0 && start + offset + 1 != self.ops.len() {
+            if uses[first_slot + offset] == 0 {
                 break;
             }
             let Some(op) = Op::read(op) else { break };
@@ -208,7 +209,7 @@ impl ForwardGraph<'_> {
             if pending == 0 {
                 safe = steps.len()
             }
-            pending += uses[start + offset + 1];
+            pending += uses[first_slot + offset];
         }
         if safe < 3 {
             return None;

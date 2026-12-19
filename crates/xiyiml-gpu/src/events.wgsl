@@ -66,3 +66,40 @@ fn spike_linear(@builtin(global_invocation_id) id:vec3u) {
     if p.bias!=0u {sum+=bias[output];}
     dst[i]=sum;
 }
+
+// Each invocation owns eight input weights for one output. Read an output
+// gradient only for nonempty groups. Frame padding differs from flat uploads.
+@compute @workgroup_size(128)
+fn packed_weight_grad(@builtin(global_invocation_id) id:vec3u) {
+    let i=index(id);
+    let column=(i/p.outputs)*8u;
+    if column>=p.inputs {return;}
+    let output=i%p.outputs;
+    let width=min(p.inputs-column,8u);
+    var total:array<f32,8>;
+    for(var row=0u;row<p.count;row++){
+        var start=row*p.inputs+column;
+        var offset=0u;
+        if p.frame!=0u {
+            offset=(start/p.frame)*((p.frame+31u)>>5u);
+            start%=p.frame;
+        }
+        let word=offset+(start>>5u);
+        let shift=start&31u;
+        var bits=spikes[word]>>shift;
+        if shift+width>32u { bits|=spikes[word+1u]<<(32u-shift); }
+        bits&=(1u<<width)-1u;
+        if bits!=0u {
+            let dy=weight[row*p.outputs+output];
+            while bits!=0u {
+                let j=firstTrailingBit(bits);
+                total[j]+=dy;
+                bits&=bits-1u;
+            }
+        }
+    }
+    for(var j=0u;j<width;j++){
+        let input=column+j;
+        dst[select(output*p.inputs+input,input*p.outputs+output,p.transposed!=0u)]=total[j];
+    }
+}

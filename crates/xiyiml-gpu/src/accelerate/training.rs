@@ -9,31 +9,15 @@ impl GpuTensor {
         let gpu = &self.gpu;
         let classes = target.classes;
         let labels = target.bind(gpu, batch, features)?;
-        let grad = gpu.allocate(self.shape())?;
-        let losses = gpu.allocate(&[batch])?;
-        let loss = gpu.allocate(&[])?;
-        let rows = batch as u32;
+        let (loss, grad, objective) = self.prepare_objective(labels, classes)?;
         gpu.record(|enc| {
-            gpu.dispatch(
-                enc,
-                &gpu.0.objective,
-                &[rows, features as u32, classes as u32, 0],
-                &[&self.buffer, labels, &grad.buffer, &losses.buffer],
-                [rows.div_ceil(128), 1],
-            )?;
-            gpu.dispatch(
-                enc,
-                &gpu.0.reduce,
-                &[rows],
-                &[&losses.buffer, &loss.buffer],
-                [1, 1],
-            )?;
+            enc.compute(&objective);
             Ok((loss, grad))
         })
     }
 
     // A single row updates a whole tensor. Multiple rows reduce the bias gradient.
-    pub(super) fn sgd(&self, grad: &Self, lr: f32) -> Result<()> {
+    pub(crate) fn sgd(&self, grad: &Self, lr: f32) -> Result<()> {
         let cols = self.numel() as u32;
         let rows = grad.numel() as u32 / cols;
         if rows == 0 || grad.numel() != self.numel() * rows as usize {
@@ -73,14 +57,14 @@ impl GpuTensor {
 }
 
 pub(super) struct LayerStep<'a> {
-    pub opt: Update<'a>,
+    pub opt: Option<Update<'a>>,
     pub accumulated: Option<&'a mut Vec<Option<GpuTensor>>>,
 }
 
 impl LayerStep<'_> {
     pub(super) fn apply(&mut self, i: usize, weight: &GpuTensor, grad: &GpuTensor) -> Result<()> {
         let Some(slots) = self.accumulated.as_mut() else {
-            let Update::Sgd(lr) = self.opt else {
+            let Some(Update::Sgd(lr)) = self.opt else {
                 return Err(invalid("missing gradient slot"));
             };
             return weight.sgd(grad, lr);
@@ -126,6 +110,7 @@ impl Kernel<'_> {
     }
     pub(super) fn parameters(&self) -> Vec<&GpuTensor> {
         match self {
+            Self::Registered(op) => op.params.iter().collect(),
             Self::PRelu(weight) => vec![weight],
             Self::Embedding(table) => vec![&table.weight],
             Self::Linear(w, b, _) | Self::Bilinear(w, b) => std::iter::once(w).chain(b).collect(),
@@ -163,6 +148,15 @@ impl Kernel<'_> {
         }
         let gpu = &x.gpu;
         let dx = match self {
+            Self::Registered(op) => {
+                let (dx, grads) = op.backward(x, y, &grad)?;
+                for (i, (p, g)) in op.params.iter().zip(grads).enumerate() {
+                    if train(i) {
+                        step.apply(i, p, &g)?;
+                    }
+                }
+                dx
+            }
             Self::Embedding(table) => {
                 if need_input {
                     return Err(invalid("embedding indices cannot require gradients"));
@@ -194,7 +188,7 @@ impl Kernel<'_> {
                 if train(0) && step.accumulated.is_some() {
                     step.apply(0, weight, &dy.matrix_product(&features, true, false)?)?;
                 } else if train(0)
-                    && let Update::Sgd(lr) = step.opt
+                    && let Some(Update::Sgd(lr)) = step.opt
                 {
                     let update = gpu.product(&dy, &features, weight, Product::WeightStep(lr))?;
                     gpu.record(|enc| {
@@ -375,7 +369,7 @@ impl Kernel<'_> {
             }
             Self::Spikes(n, mode, rate) => {
                 let sgd = match step.opt {
-                    Update::Sgd(lr) if train(0) && step.accumulated.is_none() => Some(lr),
+                    Some(Update::Sgd(lr)) if train(0) && step.accumulated.is_none() => Some(lr),
                     _ => None,
                 };
                 let (dx, dw) = n.layer_vjp(x, &grad, *mode, *rate, sgd)?;
@@ -587,7 +581,7 @@ impl Accelerated<'_> {
                         grad,
                         &self.params[i],
                         LayerStep {
-                            opt,
+                            opt: Some(opt),
                             accumulated: pending.as_mut(),
                         },
                         i != first,

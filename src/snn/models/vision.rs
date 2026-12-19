@@ -2,7 +2,7 @@ use super::super::Surrogate;
 use super::*;
 mod dhs;
 mod formers;
-pub use dhs::{DgsDirection, SpikeDhs, SpikeDhsConfig};
+pub use dhs::{DgsControl, DgsDirection, FixedSpikeDhs, SpikeDhs, SpikeDhsConfig, SpikeDhsGraph};
 mod snas;
 pub use formers::{MaxFormerConfig, QkFormerConfig, SpikeDrivenTransformerConfig};
 pub use snas::{SnasCellConfig, SnasNetConfig};
@@ -14,6 +14,21 @@ struct Input {
     size: Option<[usize; 2]>,
 }
 impl Module for Input {
+    fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        nn::ForwardGraph::build(|g, x| {
+            let x = g.ensure_sequence(x, 4, self.steps)?;
+            let x = g.expect_dim(x, 2, self.channels, Some(self.channels))?;
+            if let Some([h, w]) = self.size {
+                let x = g.expect_dim(x, 1, self.steps, Some(self.steps))?;
+                let x = g.expect_dim(x, 3, h, Some(h))?;
+                g.expect_dim(x, 4, w, Some(w))
+            } else {
+                Ok(x)
+            }
+        })
+        .map(Some)
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let x = if x.ndim() == 4 {
             static_frames(x, self.steps)?
@@ -60,7 +75,7 @@ pub enum QkAxis {
 
 #[derive(Debug)]
 enum Path {
-    Snas(SnasCellConfig, usize),
+    Snas(SnasCellConfig, usize, Option<snas::Unroll>),
     Sum,
     Tokens,
     QueryKey { heads: usize, axis: QkAxis },
@@ -72,10 +87,78 @@ struct Branch {
     path: Path,
 }
 impl Branch {
+    fn graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        let mut g = nn::ForwardGraph::new();
+        let x = g.input();
+        let layers = &self.layers;
+        match self.path {
+            Path::Snas(config, channels, ref unroll) => {
+                return config.graph(channels, layers, unroll.as_ref());
+            }
+            Path::Sum => {
+                let y = g.apply_child(x, layers, "main")?;
+                let skip = g.apply_child(x, layers, "shortcut")?;
+                g.add(y, skip)?;
+            }
+            Path::Tokens => {
+                let x = g.expect_rank(x, 5)?;
+                let tokens = g.flatten_range(x, 3, 4)?;
+                let y = g.apply_child(tokens, layers, "tokens")?;
+                g.reshape_as(y, x)?;
+            }
+            Path::QueryKey { heads, axis } => {
+                let x = g.expect_rank(x, 4)?;
+                let x = g.transpose(x, 2, 3)?;
+                let qk = g.split_heads(x, 2)?;
+                let q = g.select(qk, 2, 0)?;
+                let k = g.select(qk, 2, 1)?;
+                let q = g.split_heads(q, heads)?;
+                let k = g.split_heads(k, heads)?;
+                // Layout here is [B,T,H,L,D], transposed from [B,T,H,D,L].
+                let sum = g.sum_dim(
+                    q,
+                    match axis {
+                        QkAxis::Token => 4,
+                        QkAxis::Channel => 3,
+                    },
+                    true,
+                )?;
+                let gate = g.apply_child(sum, layers, "gate")?;
+                let y = g.mul(gate, k)?;
+                let y = g.merge_heads(y)?;
+                g.transpose(y, 2, 3)?;
+            }
+            Path::Driven => {
+                let x = g.expect_rank(x, 5)?;
+                let u = g.apply_child(x, layers, "input")?;
+                let q = g.apply_child(u, layers, "query")?;
+                let k = g.apply_child(u, layers, "key")?;
+                let v = g.apply_child(u, layers, "value")?;
+                let kv = g.mul(k, v)?;
+                let kv = g.flatten_range(kv, 3, 4)?;
+                let kv = g.sum_dim(kv, 3, true)?;
+                let gate = g.apply_child(kv, layers, "gate")?;
+                let gate = g.unsqueeze(gate, 4)?;
+                let y = g.mul(q, gate)?;
+                let y = g.apply_child(y, layers, "projection")?;
+                g.add(y, x)?;
+            }
+        }
+        Ok(Some(g))
+    }
+
     fn run(&self, x: &Tensor, state: Option<&FunctionalState<'_>>) -> Result<Tensor> {
         let apply = |name: &str, input: &Tensor| apply_named(&self.layers, state, name, input);
         match self.path {
-            Path::Snas(config, channels) => config.run(channels, x, apply),
+            Path::Snas(config, channels, ref unroll) => {
+                if unroll
+                    .as_ref()
+                    .is_some_and(|f| x.shape().get(1) != Some(&f.steps))
+                {
+                    return Err(invalid());
+                }
+                config.run(channels, x, apply)
+            }
             Path::Sum => apply("main", x)?.add(&apply("shortcut", x)?),
             Path::Tokens => {
                 let shape = x.shape();

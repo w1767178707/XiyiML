@@ -1,22 +1,11 @@
 use std::collections::BTreeMap;
 use xiyiml::{DType, Result, Tensor};
 
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixture() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/elementary_cpu.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .map(|l| {
-            let (name, values) = l.split_once('|').unwrap();
-            (
-                name,
-                values
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/elementary_cpu.txt"))
 }
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());

@@ -1,10 +1,14 @@
 # 可选 GPU 加速 · Optional GPU acceleration
 
+本版本的多输入输出、自定义损失、循环状态、EMA、混合精度和多卡用法见[训练能力与边界](framework-readiness.md)。脉冲模型见[整图验证清单](snn-gpu-graphs.md)。
+
+按任务查阅[同一套代码切换 CPU 与 GPU](portable-training.md)、[保存和恢复训练](gpu-resume.md)、[分布式训练与内存管理](distributed-training.md)、[模型交换](graph-exchange.md)和[增量解码](gpu-decode.md)。
+
 ## 从源码运行 · Run from source
 
-v0.1.4-alpha 完整源码中的 `crates/xiyiml-gpu` 是一个可选扩展，使用 Rust、wgpu 和 WGSL 计算着色器。需要带 Vulkan 计算支持的硬件和驱动。CPU 工程仍可独立编译。首次构建扩展时 Cargo 会下载依赖，无需 CUDA Toolkit 或 Python。当前 crates.io 的 CPU 包不含此扩展。
+v0.1.5-alpha 完整源码中的 `crates/xiyiml-gpu` 是一个可选扩展，使用 Rust、wgpu 和 WGSL 计算着色器。需要带 Vulkan 计算支持的硬件和驱动。CPU 工程仍可独立编译。首次构建扩展时 Cargo 会下载依赖，无需 CUDA Toolkit 或 Python。当前 crates.io 的 CPU 包不含此扩展。
 
-The v0.1.4-alpha source archive contains a separate `crates/xiyiml-gpu` extension using Rust, wgpu and WGSL compute shaders. It needs a hardware Vulkan device and driver. Cargo downloads dependencies on the first GPU build. CPU builds stay independent. The CPU crate on crates.io omits this extension. Neither CUDA Toolkit nor Python is required.
+The v0.1.5-alpha source archive contains a separate `crates/xiyiml-gpu` extension using Rust, wgpu and WGSL compute shaders. It needs a hardware Vulkan device and driver. Cargo downloads dependencies on the first GPU build. CPU builds stay independent. The CPU crate on crates.io omits this extension. Neither CUDA Toolkit nor Python is required.
 
 在仓库根目录执行以下命令。第二条命令训练随包的 SEMEION 数据，保存权重后用 CPU 重载并核对预测。输出路径必须尚不存在。
 
@@ -572,9 +576,9 @@ Use `GpuStatefulNeuron::from_cpu(&gpu, &cell)?` to retain the solver, substeps a
 
 ## 真实数据对照 · Real-data comparison
 
-将[完整 Fashion-MNIST IDX](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-fashion-mnist-idx.zip) 解压到 `data/fashion`。每条命令分别用 CPU、逐批上传的 GPU 和数据常驻显存的 GPU 训练 784 → 512 → 10 网络。三者使用相同的初值和打乱顺序，训练 60,000 张图像，批量为 512，训练 3 轮，再评估全部 10,000 张测试图像。默认 SGD 学习率为 0.1，AdamW 使用学习率 0.001 和权重衰减 0.01。
+将[完整 Fashion-MNIST IDX](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip) 解压到 `data/fashion`。每条命令分别用 CPU、逐批上传的 GPU 和数据常驻显存的 GPU 训练 784 → 512 → 10 网络。三者使用相同的初值和打乱顺序，训练 60,000 张图像，批量为 512，训练 3 轮，再评估全部 10,000 张测试图像。默认 SGD 学习率为 0.1，AdamW 使用学习率 0.001 和权重衰减 0.01。
 
-Extract the [full Fashion-MNIST IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-fashion-mnist-idx.zip) into `data/fashion`. Each command compares CPU, per-batch GPU uploads and a GPU-resident dataset. All three train a 784 → 512 → 10 network with identical initialization and shuffling over 60,000 training images for three epochs at batch size 512. Evaluation uses all 10,000 test images. The default is SGD at 0.1. AdamW uses a learning rate of 0.001 and weight decay of 0.01.
+Extract the [full Fashion-MNIST IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip) into `data/fashion`. Each command compares CPU, per-batch GPU uploads and a GPU-resident dataset. All three train a 784 → 512 → 10 network with identical initialization and shuffling over 60,000 training images for three epochs at batch size 512. Evaluation uses all 10,000 test images. The default is SGD at 0.1. AdamW uses a learning rate of 0.001 and weight decay of 0.01.
 
 ```sh
 cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fashion -- data/fashion

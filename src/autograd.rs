@@ -1,11 +1,67 @@
-//! Research conveniences for checking new differentiable kernels.
+//! Functional reverse-mode differentiation and gradient checking.
 use crate::{Error, Result, Tensor};
 mod activation_storage;
+mod module;
+#[doc(hidden)]
+pub use module::with_forward_state;
+pub use module::{ModelGradients, module_vjp, seeded_gradients};
 mod recompute;
 pub use activation_storage::{CompressedActivation, Compression};
 pub use recompute::{
     CheckpointModule, CheckpointOptions, checkpoint, checkpoint_module, checkpoint_with_options,
 };
+
+/// Sum vector-Jacobian products from several outputs in one reverse pass.
+/// Supply one seed per output, using `None` for the unit seed of a scalar.
+/// Repeated outputs accumulate their seeds. Shared ancestors run their VJP once.
+/// As with [`Tensor::gradients`], unused inputs are errors and leaf gradients
+/// are untouched. Set `create_graph` to differentiate the result again.
+pub fn gradients(
+    outputs: &[Tensor],
+    inputs: &[Tensor],
+    seeds: &[Option<&Tensor>],
+    create_graph: bool,
+) -> Result<Vec<Tensor>> {
+    gradients_optional(outputs, inputs, seeds, create_graph)?
+        .into_iter()
+        .map(|g| g.ok_or_else(|| Error::Autograd("requested input is unused in output".into())))
+        .collect()
+}
+
+/// Like [`gradients`], returning zero tensors for differentiable unused inputs.
+pub fn gradients_with_zeros(
+    outputs: &[Tensor],
+    inputs: &[Tensor],
+    seeds: &[Option<&Tensor>],
+    create_graph: bool,
+) -> Result<Vec<Tensor>> {
+    gradients_optional(outputs, inputs, seeds, create_graph)?
+        .into_iter()
+        .zip(inputs)
+        .map(|(g, input)| g.map_or_else(|| input.zeros_like(), Ok))
+        .collect()
+}
+
+/// Like [`gradients`], returning `None` for differentiable unused inputs.
+pub fn gradients_optional(
+    outputs: &[Tensor],
+    inputs: &[Tensor],
+    seeds: &[Option<&Tensor>],
+    create_graph: bool,
+) -> Result<Vec<Option<Tensor>>> {
+    if crate::amp::is_autocast_enabled() {
+        return crate::amp::disabled(|| gradients_optional(outputs, inputs, seeds, create_graph));
+    }
+    let _profile = crate::profiler::is_enabled().then(|| {
+        crate::profiler::record_operation(
+            "autograd::gradients",
+            &outputs.iter().collect::<Vec<_>>(),
+        )
+    });
+    crate::set_grad_enabled(create_graph, || {
+        Tensor::gradients_impl(outputs, inputs, seeds, create_graph, false)
+    })
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct GradcheckOptions {

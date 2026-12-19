@@ -1,6 +1,11 @@
 use super::*;
 mod fusion;
+mod gradients;
+mod ottt;
+pub use ottt::GpuOttt;
+mod snn;
 pub use fusion::FusionReport;
+pub use gradients::GraphGradients;
 use nn::{ForwardGraph, GraphFunction as F, GraphOp};
 
 pub(super) enum Mixed {
@@ -10,6 +15,8 @@ pub(super) enum Mixed {
 
 #[derive(Debug)]
 enum Op {
+    Input(usize),
+    Detach,
     Layer(usize),
     Function(F),
     Select(usize),
@@ -18,6 +25,7 @@ enum Op {
     Coefficients(usize),
     Gated(Activation, Option<usize>),
     Pointwise(Vec<(u32, f32, f32)>),
+    FusedMse,
     Alias,
 }
 
@@ -41,7 +49,10 @@ struct Step {
 #[derive(Debug, Default)]
 pub(super) struct Routing {
     steps: Vec<Step>,
-    output: usize,
+    outputs: Vec<usize>,
+    extra_inputs: Vec<usize>,
+    state_count: usize,
+    state_slots: Vec<usize>,
     reused: Vec<bool>,
     spike_means: usize,
     resizes: Vec<(usize, usize, usize)>,
@@ -56,6 +67,7 @@ struct Builder<'a> {
     modules: Vec<&'a dyn Any>,
     fallback: Vec<String>,
     hybrid: bool,
+    registry: Option<GpuRegistry>,
 }
 
 impl<'a> Builder<'a> {
@@ -76,15 +88,38 @@ impl<'a> Builder<'a> {
             return Err(invalid("recursive or excessively nested forward graph"));
         }
         let mut values = vec![input];
-        for (a, b, op) in program.operations() {
+        if depth == 0 {
+            self.graph.state_count = program.sequence_layout().map_or(0, |(_, n)| n);
+            for index in 1..program.input_count() {
+                let slot = self.push(0, None, Op::Input(index));
+                self.graph.extra_inputs.push(slot);
+                values.push(slot);
+            }
+        } else if program.input_count() != 1 || program.output_indices().len() != 1 {
+            return Err(invalid(
+                "nested graph modules require a single input and output",
+            ));
+        }
+        // Keep the guard in the program, including nested and fused inference.
+        // Otherwise a longer sequence could silently lose its trailing frames.
+        if let Some((steps, states)) = program.sequence_layout() {
+            for slot in &mut values[..program.input_count() - states] {
+                *slot = self.push(
+                    *slot,
+                    None,
+                    Op::Function(F::ExpectDim(0, steps, Some(steps))),
+                );
+            }
+        }
+        for (ordinal, (a, b, op)) in program.operations().iter().enumerate() {
             let left = values[*a];
             let right = b.map(|v| values[v]);
             let result = match op {
                 GraphOp::Layer(m, any) => {
                     let mut list = Vec::new();
-                    let path = match program.layer_name(values.len()) {
+                    let path = match program.layer_name(ordinal + 1) {
                         Some(key) => format!("{name}.{key}"),
-                        None => format!("{name}.{}", values.len()),
+                        None => format!("{name}.{}", ordinal + 1),
                     };
                     leaves(*m, *any, &path, &mut list);
                     let mut x = left;
@@ -94,6 +129,7 @@ impl<'a> Builder<'a> {
                     }
                     x
                 }
+                GraphOp::Detach => self.push(left, None, Op::Detach),
                 GraphOp::WherePositive { otherwise } => {
                     self.push(left, right, Op::Select(values[*otherwise]))
                 }
@@ -124,7 +160,15 @@ impl<'a> Builder<'a> {
             };
             values.push(result);
         }
-        Ok(values.pop().unwrap())
+        let outputs = program.output_indices();
+        let first = values[*outputs
+            .first()
+            .ok_or_else(|| invalid("missing graph output"))?];
+        if depth == 0 {
+            self.graph.outputs = outputs.iter().map(|&i| values[i]).collect();
+            self.graph.state_slots = program.state_indices().iter().map(|&i| values[i]).collect();
+        }
+        Ok(first)
     }
 
     fn apply(
@@ -163,6 +207,12 @@ impl<'a> Builder<'a> {
         };
         let layer = match lowered {
             Some(op) => op,
+            None if let Some(registry) = &self.registry
+                && let Some(op) = registry.lower(gpu, &leaf)? =>
+            {
+                Kernel::Registered(Box::new(op))
+            }
+            None if let Some(op) = snn::builtin(gpu, &leaf)? => Kernel::Registered(Box::new(op)),
             None if self.hybrid => {
                 self.fallback.push(format!(
                     "{} ({})",
@@ -208,6 +258,9 @@ pub(super) fn program_for<'a>(leaf: &Leaf<'a>) -> Result<Option<ForwardGraph<'a>
         g.add(input, y)?;
         return Ok(Some(g));
     }
+    if let Some(graph) = snn::program(leaf)? {
+        return Ok(Some(graph));
+    }
     leaf.module.forward_graph()
 }
 
@@ -217,14 +270,23 @@ pub(super) fn compile<'a>(
     list: Vec<Leaf<'a>>,
     programs: Vec<Option<ForwardGraph<'a>>>,
     hybrid: bool,
+    registry: Option<GpuRegistry>,
 ) -> Result<Accelerated<'a>> {
     let mut builder = Builder {
         hybrid,
+        registry,
         ..Default::default()
     };
+    if list.len() == 1
+        && std::ptr::addr_eq(source, list[0].module)
+        && let Some(program) = &programs[0]
+    {
+        let output = builder.expand(gpu, 0, program, &list[0].name, 0)?;
+        return finish(gpu, source, builder, output);
+    }
     let mut x = 0;
     for (leaf, program) in list.into_iter().zip(programs) {
-        x = builder.apply(gpu, x, leaf, program, 0)?;
+        x = builder.apply(gpu, x, leaf, program, 1)?;
     }
     finish(gpu, source, builder, x)
 }
@@ -232,22 +294,46 @@ pub(super) fn compile<'a>(
 impl Gpu {
     /// Accelerate a graph of borrowed layers directly, using graph names for checkpoints.
     pub fn accelerate_graph<'a>(&self, graph: &'a ForwardGraph<'_>) -> Result<Accelerated<'a>> {
-        self.build_graph(graph, false)
+        self.build_graph(graph, false, None)
     }
 
     /// Explicit mixed inference for borrowed graphs. Check cpu_layers before deployment.
     pub fn hybrid_graph<'a>(&self, graph: &'a ForwardGraph<'_>) -> Result<Accelerated<'a>> {
-        self.build_graph(graph, true)
+        self.build_graph(graph, true, None)
+    }
+
+    /// Compile a custom module or sequential model with a local operator registry.
+    pub fn accelerate_with<'a, M: Module + 'static>(
+        &self,
+        model: &'a M,
+        registry: &GpuRegistry,
+    ) -> Result<Accelerated<'a>> {
+        model.validate_initialized()?;
+        let mut list = Vec::new();
+        leaves(model, model, "", &mut list);
+        let programs = list.iter().map(program_for).collect::<Result<Vec<_>>>()?;
+        compile(self, model, list, programs, false, Some(registry.clone()))
+    }
+
+    /// Compile a borrowed graph with a local operator registry.
+    pub fn accelerate_graph_with<'a>(
+        &self,
+        graph: &'a ForwardGraph<'_>,
+        registry: &GpuRegistry,
+    ) -> Result<Accelerated<'a>> {
+        self.build_graph(graph, false, Some(registry.clone()))
     }
 
     fn build_graph<'a>(
         &self,
         graph: &'a ForwardGraph<'_>,
         hybrid: bool,
+        registry: Option<GpuRegistry>,
     ) -> Result<Accelerated<'a>> {
         graph.validate_initialized()?;
         let mut builder = Builder {
             hybrid,
+            registry,
             ..Default::default()
         };
         let output = builder.expand(self, 0, graph, "graph", 0)?;
@@ -261,7 +347,9 @@ fn finish<'a>(
     mut builder: Builder<'a>,
     output: usize,
 ) -> Result<Accelerated<'a>> {
-    builder.graph.output = output;
+    if builder.graph.outputs.is_empty() {
+        builder.graph.outputs.push(output);
+    }
     if builder.fallback.is_empty() {
         builder.graph.optimize(&mut builder.layers);
     }
@@ -330,9 +418,18 @@ impl Routing {
         let y = || at(step.b.unwrap());
         Ok(match &step.op {
             Op::Layer(i) => layers[*i].run(x)?,
-            Op::Alias => x.clone(),
+            Op::Alias | Op::Detach => x.clone(),
+            Op::Input(_) => return Err(invalid("use forward_multi for multi-input graphs")),
             Op::Select(i) => x.where_positive(y(), at(*i))?,
             Op::Pointwise(ops) => x.pointwise(ops, None)?,
+            Op::FusedMse if x.shape() == y().shape() => {
+                x.regression_loss(y(), nn::RegressionLoss::Mse)?
+            }
+            Op::FusedMse => x
+                .sub(y())?
+                .square()?
+                .reshape_infer(&[-1])?
+                .mean_dim(0, false)?,
             Op::Gated(act, skip) => x.gated_mul(*act, y(), skip.map(&at))?,
             Op::Attention(v, o, h, mask) => {
                 attention::Heads::new(x, y(), at(*v), *h)?.forward(*o, mask.as_deref())?
@@ -359,6 +456,7 @@ impl Routing {
                 F::Squeeze(d) => x.squeeze(*d)?,
                 F::Narrow(d, start, len) => x.narrow(*d, *start, *len)?,
                 F::Square => x.square()?,
+                F::Regression(loss) => x.regression_loss(y(), *loss)?,
                 F::Exp => x.exp()?,
                 F::Log => x.log()?,
                 F::Sqrt => x.sqrt()?,
@@ -417,6 +515,42 @@ impl Routing {
                 F::MaxFirst(0 | -1, _) | F::MinFirst(0 | -1, _) if x.shape.is_empty() => x.clone(),
                 F::MaxFirst(d, keep) => x.max_dim(*d, *keep)?,
                 F::MinFirst(d, keep) => x.min_dim(*d, *keep)?,
+                F::ExpectDim(axis, lower, upper) => {
+                    if !x
+                        .shape()
+                        .get(*axis)
+                        .is_some_and(|&n| n >= *lower && upper.is_none_or(|u| n <= u))
+                    {
+                        return Err(Error::InvalidShape(format!(
+                            "invalid axis {axis} size in {:?}",
+                            x.shape()
+                        )));
+                    }
+                    x.clone()
+                }
+                F::ReshapeAs => x.reshape(y().shape())?,
+                F::Sequence(rank, steps) => {
+                    if x.shape().len() == *rank {
+                        let mut shape = x.shape().to_vec();
+                        shape.insert(1, *steps);
+                        x.unsqueeze(1)?.broadcast_to(&shape)?
+                    } else if x.shape().len() == *rank + 1 {
+                        x.clone()
+                    } else {
+                        return Err(invalid("expected a frame or batch-first sequence"));
+                    }
+                }
+                F::RestoreFrames => {
+                    let ([frames, tail @ ..], [batch, time, ..]) = (x.shape(), y().shape()) else {
+                        return Err(invalid("expected [B*T, ...] and [B,T,...]"));
+                    };
+                    if batch.checked_mul(*time) != Some(*frames) {
+                        return Err(invalid("frame count mismatch"));
+                    }
+                    let mut shape = vec![*batch, *time];
+                    shape.extend_from_slice(tail);
+                    x.reshape(&shape)?
+                }
                 F::ExpectRank(rank) => {
                     if x.shape.len() != *rank {
                         return Err(Error::InvalidShape(format!(
@@ -448,6 +582,7 @@ impl Routing {
     }
 
     pub(super) fn mixed(&self, layers: &[Kernel<'_>], gpu: &Gpu, input: Mixed) -> Result<Mixed> {
+        self.require_single()?;
         let mut cpu = vec![None; self.steps.len() + 1];
         let mut device = vec![None; self.steps.len() + 1];
         match input {
@@ -506,23 +641,54 @@ impl Routing {
             }
             start += count;
         }
-        Ok(match cpu[self.output].take() {
+        Ok(match cpu[self.outputs[0]].take() {
             Some(x) => Mixed::Host(x),
-            None => Mixed::Device(device[self.output].take().unwrap()),
+            None => Mixed::Device(device[self.outputs[0]].take().unwrap()),
         })
     }
-    fn evaluate(&self, layers: &[Kernel<'_>], input: &GpuTensor) -> Result<Vec<GpuTensor>> {
+    fn require_single(&self) -> Result<()> {
+        if self.outputs.len() != 1 || !self.extra_inputs.is_empty() {
+            return Err(invalid(
+                "graph requires forward_multi, vjp or step_with_loss",
+            ));
+        }
+        Ok(())
+    }
+
+    fn evaluate(&self, layers: &[Kernel<'_>], inputs: &[&GpuTensor]) -> Result<Vec<GpuTensor>> {
+        if inputs.len() != self.extra_inputs.len() + 1 {
+            return Err(invalid("graph input count mismatch"));
+        }
         let mut values = Vec::with_capacity(self.steps.len() + 1);
-        values.push(input.clone());
+        values.push(inputs[0].clone());
         for step in &self.steps {
-            let result = Self::eval_step(step, layers, |i| &values[i])?;
-            values.push(result);
+            values.push(match step.op {
+                Op::Input(i) => inputs[i].clone(),
+                _ => Self::eval_step(step, layers, |i| &values[i])?,
+            });
+        }
+        if self.state_count != 0 {
+            let initial = &inputs[inputs.len() - self.state_count..];
+            for frame in self.state_slots.chunks_exact(self.state_count) {
+                for (&slot, state) in frame.iter().zip(initial) {
+                    if values[slot].shape() != state.shape()
+                        || values[slot].tokens.is_some() != state.tokens.is_some()
+                    {
+                        return Err(invalid(
+                            "recurrent state changed shape or type during unroll",
+                        ));
+                    }
+                }
+            }
         }
         Ok(values)
     }
     pub(super) fn forward(&self, layers: &[Kernel<'_>], input: &GpuTensor) -> Result<GpuTensor> {
+        self.require_single()?;
         if self.resizes.is_empty() && self.products.is_empty() {
-            return Ok(self.evaluate(layers, input)?.swap_remove(self.output));
+            return Ok(self
+                .evaluate(layers, &[input])?
+                .swap_remove(self.outputs[0]));
         }
         let mut values = Vec::with_capacity(self.steps.len() + 1);
         values.push(input.clone());
@@ -590,26 +756,32 @@ impl Routing {
             values.push(Self::eval_step(step, layers, |j| &values[j])?);
             i += 1;
         }
-        Ok(values.swap_remove(self.output))
+        Ok(values.swap_remove(self.outputs[0]))
     }
     // The predicate of where_positive is a discrete choice with no VJP.
     // It cannot be the only path between the loss and trainable parameters.
-    fn active(&self, params: &[Vec<Tensor>]) -> Vec<bool> {
+    fn active(&self, params: &[Vec<Tensor>], inputs: bool) -> Vec<bool> {
         let mut active = Vec::with_capacity(self.steps.len() + 1);
-        active.push(false);
+        active.push(inputs);
         for s in &self.steps {
-            active.push(
-                matches!(s.op, Op::Layer(i) if params[i].iter().any(Tensor::requires_grad))
-                    || (!matches!(s.op, Op::Select(_)) && active[s.a])
-                    || s.b.is_some_and(|b| active[b])
-                    || s.op.third().is_some_and(|v| active[v]),
-            );
+            active.push(match s.op {
+                Op::Input(_) => inputs,
+                Op::Detach => false,
+                _ => {
+                    matches!(s.op, Op::Layer(i) if params[i].iter().any(Tensor::requires_grad))
+                        || (!matches!(s.op, Op::Select(_)) && active[s.a])
+                        || (!matches!(s.op, Op::Function(F::RestoreFrames | F::ReshapeAs))
+                            && s.b.is_some_and(|b| active[b]))
+                        || s.op.third().is_some_and(|v| active[v])
+                }
+            });
         }
         active
     }
 
     pub(super) fn trainable(&self, params: &[Vec<Tensor>]) -> bool {
-        self.active(params)[self.output]
+        let active = self.active(params, false);
+        self.outputs.iter().any(|&i| active[i])
     }
 
     pub(super) fn train(
@@ -621,24 +793,68 @@ impl Routing {
         opt: mlp::Update<'_>,
         collect: Option<&mut Vec<Option<GpuTensor>>>,
     ) -> Result<GpuTensor> {
-        let active = self.active(params);
-        if !active[self.output] {
+        self.require_single()?;
+        let active = self.active(params, false);
+        if !active[self.outputs[0]] {
             return Err(invalid("graph output has no trainable ancestors"));
         }
-        let tape = self.evaluate(layers, input)?;
-        let (loss, seed) = tape[self.output].loss_seed(target)?;
+        let tape = self.evaluate(layers, &[input])?;
+        let (loss, seed) = tape[self.outputs[0]].loss_seed(target)?;
+        let update = collect.is_none().then_some(opt);
+        let result = self.backward(layers, params, &tape, &[seed], update, false)?;
+        if let Some(out) = collect {
+            out.extend(
+                result
+                    .parameters
+                    .into_iter()
+                    .zip(params.iter().flatten())
+                    .filter_map(|(g, p)| p.requires_grad().then_some(g)),
+            );
+        }
+        Ok(loss)
+    }
+
+    fn backward(
+        &self,
+        layers: &mut [Kernel<'_>],
+        params: &[Vec<Tensor>],
+        tape: &[GpuTensor],
+        seeds: &[GpuTensor],
+        opt: Option<mlp::Update<'_>>,
+        input_grads: bool,
+    ) -> Result<GraphGradients> {
+        if seeds.len() != self.outputs.len() {
+            return Err(invalid("provide one gradient per graph output"));
+        }
+        let active = self.active(params, input_grads);
         let mut pending: Vec<_> = self
             .reused
             .iter()
             .zip(params)
             .map(|(&shared, p)| {
-                (collect.is_some() || shared || matches!(opt, mlp::Update::Adam(_)))
-                    .then(|| vec![None; p.len()])
+                (shared || !matches!(opt, Some(mlp::Update::Sgd(_)))).then(|| vec![None; p.len()])
             })
             .collect();
-        let mut grads = vec![None; tape.len()];
-        grads[self.output] = Some(seed);
+        let mut grads: Vec<Option<GpuTensor>> = vec![None; tape.len()];
+        for (&index, seed) in self.outputs.iter().zip(seeds) {
+            tape[index].gpu.check(seed)?;
+            if tape[index].tokens.is_some() || seed.tokens.is_some() {
+                return Err(invalid("discrete graph outputs do not accept gradients"));
+            }
+            if seed.shape() != tape[index].shape() {
+                return Err(Error::InvalidShape(
+                    "gradient and output shapes must match".into(),
+                ));
+            }
+            grads[index] = Some(match grads[index].take() {
+                Some(prev) => prev.add(seed)?,
+                None => seed.clone(),
+            });
+        }
         for (j, s) in self.steps.iter().enumerate().rev() {
+            if matches!(s.op, Op::Input(_)) {
+                continue;
+            }
             let Some(dy) = grads[j + 1].take() else {
                 continue;
             };
@@ -653,7 +869,28 @@ impl Routing {
                 Ok(())
             };
             match &s.op {
+                Op::Input(_) | Op::Detach => {}
                 Op::Alias => feed(s.a, dy)?,
+                Op::FusedMse | Op::Function(F::Regression(_)) => {
+                    let b = s.b.unwrap();
+                    if !active[s.a] && !active[b] {
+                        continue;
+                    }
+                    let dx = if let Op::Function(F::Regression(loss)) = s.op {
+                        x.regression_vjp(y(), loss, &dy)?
+                    } else if x.shape() == y().shape() {
+                        x.regression_vjp(y(), nn::RegressionLoss::Mse, &dy)?
+                    } else {
+                        let diff = x.sub(y())?;
+                        dy.scale(1. / diff.numel() as f32)?.mul(&diff)?.scale(2.)?
+                    };
+                    if active[b] {
+                        feed(b, dx.neg()?)?;
+                    }
+                    if active[s.a] {
+                        feed(s.a, dx)?;
+                    }
+                }
                 Op::Select(i) => {
                     let b = s.b.unwrap();
                     if active[b] || active[*i] {
@@ -729,6 +966,7 @@ impl Routing {
                     }
                 }
                 Op::Layer(i) => {
+                    let need_input = active[s.a] && !matches!(layers[*i], Kernel::Embedding(_));
                     if let Some(dx) = layers[*i].reverse(
                         x,
                         &tape[j + 1],
@@ -738,8 +976,8 @@ impl Routing {
                             opt,
                             accumulated: pending[*i].as_mut(),
                         },
-                        active[s.a],
-                    )? && active[s.a]
+                        need_input,
+                    )? && need_input
                     {
                         feed(s.a, dx)?;
                     }
@@ -818,7 +1056,7 @@ impl Routing {
                             }
                             F::Expand(_) => dy.clone(),
                             F::HeavyTail => x.heavy_tail_activation_vjp(&dy)?,
-                            F::Flow(_) | F::Mamba3Rotary(_) => unreachable!(),
+                            F::Flow(_) | F::Mamba3Rotary(_) | F::Regression(_) => unreachable!(),
                             F::Square => dy.mul(x)?.scale(2.)?,
                             F::Exp => dy.mul(&tape[j + 1])?,
                             F::Log => dy.div(x)?,
@@ -872,8 +1110,14 @@ impl Routing {
                             F::MaxFirst(d, _) | F::MinFirst(d, _) => {
                                 x.row_vjp(*d, 26, 0, &tape[j + 1], &dy)?
                             }
-                            F::ExpectRank(_) => dy.clone(),
-                            F::FlattenRange(..) => dy.reshape(x.shape())?,
+                            F::ExpectRank(_) | F::ExpectDim(..) => dy.clone(),
+                            F::Sequence(rank, _) if x.shape().len() == *rank => {
+                                dy.sum_dim(1, false)?
+                            }
+                            F::Sequence(..) => dy.clone(),
+                            F::RestoreFrames | F::ReshapeAs | F::FlattenRange(..) => {
+                                dy.reshape(x.shape())?
+                            }
                             F::Tril(k) => dy.tril(*k)?,
                             F::Triu(k) => dy.triu(*k)?,
                             F::Diagonal(k, a, b) => dy.diagonal_scatter(x.shape(), *k, *a, *b)?,
@@ -921,6 +1165,7 @@ impl Routing {
                         feed(s.a, dx)?;
                     }
                     if let Some(b) = s.b
+                        && !matches!(f, F::RestoreFrames | F::ReshapeAs)
                         && active[b]
                     {
                         let dx = match f {
@@ -937,23 +1182,28 @@ impl Routing {
                 }
             }
         }
-        if let Some(out) = collect {
-            out.extend(
-                pending
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .zip(params.iter().flatten())
-                    .filter_map(|(g, p)| p.requires_grad().then_some(g)),
-            );
-            return Ok(loss);
-        }
-        for (i, (layer, grads)) in layers.iter().zip(pending).enumerate() {
-            if let Some(grads) = grads {
-                layer.commit(i, &grads, opt)?;
+        if let Some(update) = opt {
+            for (i, (layer, slots)) in layers.iter().zip(pending).enumerate() {
+                if let Some(slots) = slots {
+                    layer.commit(i, &slots, update)?;
+                }
             }
+            return Ok(GraphGradients::default());
         }
-        Ok(loss)
+        Ok(GraphGradients {
+            outputs: self.outputs.iter().map(|&i| tape[i].clone()).collect(),
+            inputs: std::iter::once(&0)
+                .chain(&self.extra_inputs)
+                .map(|&i| {
+                    if tape[i].tokens.is_some() {
+                        None
+                    } else {
+                        grads[i].take()
+                    }
+                })
+                .collect(),
+            parameters: pending.into_iter().flatten().flatten().collect(),
+        })
     }
 }
 
@@ -980,9 +1230,9 @@ impl GpuTensor {
 impl GpuTensor {
     pub fn split_heads(&self, heads: usize) -> Result<Self> {
         let r = self.shape.len();
-        if !(2..=3).contains(&r) || heads == 0 || !self.shape[r - 1].is_multiple_of(heads) {
+        if !(2..=4).contains(&r) || heads == 0 || !self.shape[r - 1].is_multiple_of(heads) {
             return Err(Error::InvalidShape(
-                "attention expects [T,C] or [B,T,C] with C divisible by heads".into(),
+                "attention expects [...,T,C] (rank 2 to 4) with C divisible by heads".into(),
             ));
         }
         self.unflatten(-1, &[heads as isize, -1])?
@@ -990,7 +1240,7 @@ impl GpuTensor {
     }
     pub fn merge_heads(&self) -> Result<Self> {
         let r = self.shape.len();
-        if !(3..=4).contains(&r) {
+        if !(3..=5).contains(&r) {
             return Err(Error::InvalidShape(
                 "expected [..., heads, time, features]".into(),
             ));

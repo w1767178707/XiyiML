@@ -10,6 +10,33 @@ fn leaf(dtype: DType, n: usize) -> Result<Tensor> {
 }
 
 #[test]
+fn plain_sgd_preserves_signed_zero_with_either_sign_of_zero_decay() -> Result<()> {
+    let weights = [0., -0., 0., -0., -0.5, 0.5];
+    let grad = [0., 0., -0., -0., -0., 0.];
+    for dtype in [DType::F32, DType::F64] {
+        for weight_decay in [0., -0.] {
+            let p = Tensor::new_with_dtype(weights.to_vec(), [weights.len()], dtype)?;
+            p.set_requires_grad(true)?;
+            p.set_grad(grad.to_vec())?;
+            let mut optimizer = Sgd::with_config(
+                vec![p.clone()],
+                SgdConfig {
+                    learning_rate: 0.25,
+                    weight_decay,
+                    ..Default::default()
+                },
+            )?;
+            optimizer.step()?;
+            for ((w, g), result) in weights.into_iter().zip(grad).zip(p.data()) {
+                let expected = w - 0.25 * (g + weight_decay * w);
+                assert_eq!(result.to_bits(), expected.to_bits());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn odd_parallel_blocks_match_serial_adam_and_reject_last_lane_overflow() -> Result<()> {
     let old_threads = cpu::num_threads();
     let n = 3 * 131_072 + 5;

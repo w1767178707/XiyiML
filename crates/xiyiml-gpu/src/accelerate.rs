@@ -1,5 +1,6 @@
 use super::*;
 mod adam;
+mod amp;
 pub use adam::AcceleratedAdam;
 mod batch_norm;
 mod bilinear;
@@ -10,16 +11,25 @@ mod temporal_norm;
 pub use cache::BoundInference;
 mod channel_norm;
 mod dropout;
+mod ema;
+pub use ema::GpuEma;
+pub(crate) mod resume;
+pub use resume::GpuTrainingState;
 mod graph;
+pub use graph::GpuOttt;
 mod nonlinear;
 mod rrelu;
-pub use graph::FusionReport;
+pub use graph::{FusionReport, GraphGradients};
 mod coding;
 mod fptt;
 mod rearrange;
+mod registry;
 mod snn_layers;
 mod training;
+pub use registry::{GpuOperator, GpuRegistry};
+mod parallel;
 pub use fptt::{GpuFptt, GraphFptt};
+pub use parallel::DataParallel;
 use std::any::Any;
 use xiyiml::{
     nn::{self, Module, StepMode},
@@ -94,6 +104,7 @@ enum Kernel<'a> {
     Recurrent(Box<recurrent::Layer>),
     Mamba3(Box<mamba::Layer>),
     Dynamics(Box<GpuStatefulNeuron>, StepMode, bool),
+    Registered(Box<registry::Registered>),
     Cpu(&'a dyn Module),
     Identity,
 }
@@ -147,6 +158,33 @@ fn mlp_layers<'a>(layers: &[Leaf<'a>]) -> Option<Vec<&'a nn::Linear>> {
 }
 
 impl Gpu {
+    // These stochastic layers advance one SplitMix64 stream on the device.
+    // Preserve the host's cached normal sample when copying the counter back.
+    pub(super) fn rng_stream(&self, source: &dyn Module) -> Result<Buffer> {
+        let states = source.rng_states();
+        let (_, rng) = states
+            .first()
+            .ok_or_else(|| invalid("missing layer RNG state"))?;
+        let seed = rng.state;
+        Ok(self.init(
+            &[seed as u32, (seed >> 32) as u32],
+            Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
+        ))
+    }
+
+    pub(super) fn sync_rng_stream(&self, source: &dyn Module, stream: &Buffer) -> Result<()> {
+        let mut states = source.rng_states();
+        let (_, rng) = states
+            .first_mut()
+            .ok_or_else(|| invalid("missing layer RNG state"))?;
+        rng.state = self.readback(
+            8,
+            |enc, buf| enc.copy_buffer_to_buffer(stream, 0, buf, 0, 8),
+            |bytes| Ok(u64::from_le_bytes(bytes.try_into().map_err(backend)?)),
+        )?;
+        source.load_rng_states(&states)
+    }
+
     /// Compile supported modules without any implicit host fallback.
     pub fn accelerate<'a, M: Module + 'static>(&self, model: &'a M) -> Result<Accelerated<'a>> {
         self.compile_model(model, false)
@@ -185,7 +223,7 @@ impl Gpu {
             .map(graph::program_for)
             .collect::<Result<Vec<_>>>()?;
         if programs.iter().any(Option::is_some) {
-            return graph::compile(self, source, list, programs, hybrid);
+            return graph::compile(self, source, list, programs, hybrid, None);
         }
         for leaf in list {
             let name = format!("{} ({})", leaf.name, leaf.module.module_type_name());
@@ -470,6 +508,7 @@ impl Kernel<'_> {
     fn run(&self, x: &GpuTensor) -> Result<GpuTensor> {
         let gpu = &x.gpu;
         match self {
+            Self::Registered(op) => op.forward(x),
             Self::Embedding(table) => table.forward(x),
             Self::Dropout(d) => d.run(x, false),
             Self::Linear(w, b, relu) => x.linear_impl(w, b.as_ref(), *relu),

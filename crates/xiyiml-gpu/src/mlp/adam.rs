@@ -1,4 +1,6 @@
 use super::*;
+use crate::accelerate::resume::{self, Layout};
+use std::path::Path;
 use xiyiml::optim::AdamConfig;
 
 const WORDS: usize = 12;
@@ -75,6 +77,70 @@ impl GpuAdam {
         self.state.steps
     }
 
+    pub fn config(&self) -> &AdamConfig {
+        self.state.config()
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::standalone(self.model.layers.iter().enumerate().flat_map(|(i, l)| {
+            std::iter::once((format!("parameter/{i}.weight"), &l.weight, l.train_weight)).chain(
+                l.bias
+                    .as_ref()
+                    .map(|b| (format!("parameter/{i}.bias"), b, l.train_bias)),
+            )
+        }))
+    }
+
+    /// Save standalone MLP weights, moments and loop state. EMA requires Accelerated.
+    pub fn save_checkpoint(&self, path: impl AsRef<Path>, state: &GpuTrainingState) -> Result<()> {
+        self.save_checkpoint_with_extras(path, state, &[])
+    }
+
+    /// Include named CPU tensors alongside the complete optimizer state.
+    pub fn save_checkpoint_with_extras(
+        &self,
+        path: impl AsRef<Path>,
+        state: &GpuTrainingState,
+        extras: &[(String, Tensor)],
+    ) -> Result<()> {
+        self.layout().save(
+            &self.model.gpu,
+            path.as_ref(),
+            None,
+            Some(&self.state),
+            state,
+            extras,
+        )
+    }
+
+    /// Restore an identically structured standalone MLP, including Adam settings.
+    pub fn load_checkpoint(&mut self, path: impl AsRef<Path>) -> Result<GpuTrainingState> {
+        Ok(self
+            .load_checkpoint_checked(path.as_ref(), resume::no_extras)?
+            .0)
+    }
+
+    /// Restore the optimizer and return user tensors sorted by name.
+    pub fn load_checkpoint_with_extras(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> Result<(GpuTrainingState, Vec<(String, Tensor)>)> {
+        self.load_checkpoint_checked(path.as_ref(), Ok)
+    }
+
+    fn load_checkpoint_checked<T>(
+        &mut self,
+        path: &Path,
+        check: impl FnOnce(resume::Extras) -> Result<T>,
+    ) -> Result<(GpuTrainingState, T)> {
+        let (state, adam, checked) =
+            self.layout()
+                .load_mlp(path, &self.model.gpu, &self.model, check)?;
+        self.model.clear_training();
+        self.state = adam;
+        Ok((state, checked))
+    }
+
     pub fn set_learning_rate(&mut self, lr: f64) -> Result<()> {
         self.state.set_learning_rate(lr)
     }
@@ -113,6 +179,24 @@ impl GpuAdam {
 }
 
 impl AdamState {
+    pub(crate) fn config(&self) -> &AdamConfig {
+        &self.config
+    }
+
+    /// In trainable parameter order. Gradient scratch and the next schedule
+    /// are rebuilt by the next step, and are not optimizer state.
+    pub(crate) fn moment_slots(
+        &self,
+    ) -> impl Iterator<Item = (&GpuTensor, &GpuTensor, Option<&GpuTensor>)> {
+        self.moments.iter().flatten().flatten().map(|m| {
+            (
+                &m.first,
+                &m.second,
+                self.config.amsgrad.then_some(&m.maxima),
+            )
+        })
+    }
+
     pub(super) fn mlp(model: &GpuMlp, config: AdamConfig) -> Result<Self> {
         Self::new(
             &model.gpu,

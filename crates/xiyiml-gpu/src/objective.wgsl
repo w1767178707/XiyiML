@@ -1,4 +1,4 @@
-struct Params { rows: u32, cols: u32, classes: u32, pad: u32 }
+struct Params { rows: u32, cols: u32, classes: u32, blocks: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> prediction: array<f32>;
 @group(0) @binding(2) var<storage, read> targets: array<u32>;
@@ -29,5 +29,35 @@ fn objective(@builtin(global_invocation_id) gid: vec3<u32>) {
             gradient[i] = 2.0 * diff / f32(p.rows * p.cols);
         }
         losses[row] = sum / f32(p.cols);
+    }
+}
+
+var<workgroup> partial: array<f32, 128>;
+
+// A block covers 256 consecutive elements, independent of row boundaries.
+// Emit the backward seed while the prediction and target are in registers.
+@compute @workgroup_size(128)
+fn mse(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let block = id.x + 65535u * id.y;
+    if block >= p.blocks { return; }
+    let n = p.rows * p.cols;
+    let base = block * 256u + lane;
+    var sum = 0.;
+    for (var j = 0u; j < 2u; j++) {
+        let i = base + j*128u;
+        if i < n {
+            let diff = prediction[i] - bitcast<f32>(targets[i]);
+            sum += diff * diff;
+            gradient[i] = 2. * diff / f32(n);
+        }
+    }
+    partial[lane] = sum;
+    for (var step = 64u; step > 0u; step >>= 1u) {
+        workgroupBarrier();
+        if lane < step { partial[lane] += partial[lane + step]; }
+    }
+    if lane == 0u {
+        // reduce() averages the blocks. Weight a short tail by its actual size.
+        losses[block] = partial[0] * (f32(p.blocks) / f32(n));
     }
 }

@@ -448,7 +448,11 @@ impl Packed {
             }
             let sums = panel_accumulate::<R, EXACT_FMA>(left, panel, sums);
             for (row, sum) in output.chunks_exact_mut(self.outputs).zip(sums) {
-                row[start..start + width].copy_from_slice(&sum[..width]);
+                if width == LANES {
+                    row[start..start + LANES].copy_from_slice(&sum);
+                } else {
+                    row[start..].copy_from_slice(&sum[..width]);
+                }
             }
         }
     }
@@ -814,9 +818,17 @@ impl Packed {
             let start = first + i * R;
             let count = rows.len() / self.outputs;
             if let Some(stride) = transposed_stride {
-                for (a, row) in left.iter_mut().zip(x.chunks_exact(stride)) {
-                    for (dst, &v) in a[..count].iter_mut().zip(&row[start..start + count]) {
-                        *dst = v.into();
+                let source = left.iter_mut().zip(x.chunks_exact(stride));
+                if count == R {
+                    for (a, row) in source {
+                        let tile: &[T; R] = row[start..start + R].try_into().unwrap();
+                        *a = tile.map(Into::into);
+                    }
+                } else {
+                    for (a, row) in source {
+                        for (dst, &v) in a.iter_mut().zip(&row[start..start + count]) {
+                            *dst = v.into();
+                        }
                     }
                 }
             } else {
@@ -1299,11 +1311,19 @@ fn backward_weight<T: Copy + Into<f64> + Sync>(
         return dw;
     }
     let team = workers::count(n, rows, k);
+    let weight_block = move |range: &std::ops::Range<usize>| {
+        let len = range.len() * k;
+        if range.start == 0 {
+            JoinGradients::weight_prefix(n * k, len)
+        } else {
+            vec![0.; len]
+        }
+    };
     if team > 1 && !cfg!(target_feature = "avx") && packed {
         let packed = Packed::from_rows(x, rows, k);
         let g = g.to_vec();
         return workers::collect(n, k, TILE_ROWS, team, move |range| {
-            let mut dw = vec![0.; range.len() * k];
+            let mut dw = weight_block(&range);
             packed.gather_rows::<_, TILE_ROWS, false, false>(&g, Some(n), range.start, &mut dw);
             dw
         });
@@ -1329,14 +1349,7 @@ fn backward_weight<T: Copy + Into<f64> + Sync>(
             let panel = Arc::clone(panel);
             let g = g.to_vec();
             return workers::collect(n, k, 6, team, move |range| {
-                let len = range.len() * k;
-                let mut block = if range.start == 0 {
-                    let mut full = JoinGradients::weight(n * k);
-                    full.truncate(len);
-                    full
-                } else {
-                    vec![0.; len]
-                };
+                let mut block = weight_block(&range);
                 panel.gather_rows::<_, 6, true, false>(&g, Some(n), range.start, &mut block);
                 block
             });

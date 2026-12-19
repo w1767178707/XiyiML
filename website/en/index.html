@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#071634">
   <meta name="application-name" content="XiyiML">
-  <meta name="version" content="0.1.4-alpha">
+  <meta name="version" content="0.1.5-alpha">
   <meta name="description" data-content-en="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive." content="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive.">
   <meta property="og:title" data-content-en="XiyiML · Deep learning and neuromorphic computing in Rust" content="XiyiML · Deep learning and neuromorphic computing in Rust">
   <meta property="og:description" data-content-en="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive." content="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive.">
@@ -44,7 +44,7 @@
         <a href="#yolo26" data-en="Apps">Apps</a>
         <a href="#experiments" data-en="Examples">Examples</a>
         <a href="#downloads" data-en="Downloads">Downloads</a>
-        <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/README.en.md" data-en="Docs">Docs</a>
+        <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/README.en.md" data-en="Docs">Docs</a>
       </nav>
       <div class="head-actions">
         <a class="language" id="language" href="../index.html" lang="zh-CN" aria-label="切换至简体中文">中文</a>
@@ -57,9 +57,9 @@
     <section class="hero" aria-labelledby="hero-title">
       <img class="hero-image" src="../hero.webp" alt="" fetchpriority="high" width="2000" height="800">
       <div class="wrap intro">
-        <a class="version" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.4-alpha"><span class="pip" aria-hidden="true"></span><span data-en="XiyiML v0.1.4-alpha">XiyiML v0.1.4-alpha</span> <span aria-hidden="true">↗</span></a>
+        <a class="version" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha"><span class="pip" aria-hidden="true"></span><span data-en="XiyiML v0.1.5-alpha">XiyiML v0.1.5-alpha</span> <span aria-hidden="true">↗</span></a>
         <h1 id="hero-title"><span data-en="Build neural networks">Build neural networks</span><span data-en="in Rust">in Rust</span></h1>
-        <p class="lead" data-en="Define your own layers, train with automatic differentiation and load SafeTensors weights in a Rust app. Start on the CPU or use the optional Vulkan module in the full source archive.">Define your own layers, train with automatic differentiation and load SafeTensors weights in a Rust app. Start on the CPU or use the optional Vulkan module in the full source archive.</p>
+        <p class="lead" data-en="Train custom models on CPU or Vulkan, then exchange supported inference graphs and weights with PyTorch in one SafeTensors file.">Train custom models on CPU or Vulkan, then exchange supported inference graphs and weights with PyTorch in one SafeTensors file.</p>
         <div class="hero-actions"><a class="btn solid" href="#start"><span data-en="Get started">Get started</span><span aria-hidden="true">→</span></a><a class="btn outline" href="#downloads" data-en="Download XiyiML">Download XiyiML</a></div>
       </div>
     </section>
@@ -72,20 +72,20 @@
         <article>
           <canvas role="img" data-diagram="model" aria-label="A fully connected feedforward network" data-aria-en="A fully connected feedforward network"></canvas>
           <div><h3 data-en="Artificial neural networks">Artificial neural networks</h3>
-          <p data-en="Combine linear layers, convolutions and activations in Sequential. Train a classifier and save its weights.">Combine linear layers, convolutions and activations in Sequential. Train a classifier and save its weights.</p>
+          <p data-en="Combine linear layers, convolutions and activations in Sequential. Train a classifier and reload its weights for inference.">Combine linear layers, convolutions and activations in Sequential. Train a classifier and reload its weights for inference.</p>
           <a class="textlink" href="#run-fashion" data-en="Image classification">Image classification</a></div>
         </article>
         <article>
           <canvas role="img" data-diagram="spikes" aria-label="A neuron fires at its threshold and resets" data-aria-en="A neuron fires at its threshold and resets"></canvas>
           <div><h3 data-en="Spiking neural networks">Spiking neural networks</h3>
-          <p data-en="Choose IF, LIF or PLIF neurons. Use surrogate gradients for training and read out a spike sequence or its mean.">Choose IF, LIF or PLIF neurons. Use surrogate gradients for training and read out a spike sequence or its mean.</p>
-          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/snn.md" data-en="Spiking network guide">Spiking network guide</a></div>
+          <p data-en="Train spiking cross-attention or use online training through time (OTTT). Save voltages and traces to resume between frames.">Train spiking cross-attention or use online training through time (OTTT). Save voltages and traces to resume between frames.</p>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/snn-gpu-graphs.md" data-en="Spiking models on CPU and GPU">Spiking models on CPU and GPU</a></div>
         </article>
         <article>
           <canvas role="img" data-diagram="sequence" aria-label="A sequence model passes state from one step to the next" data-aria-en="A sequence model passes state from one step to the next"></canvas>
           <div><h3 data-en="Sequence models">Sequence models</h3>
-          <p data-en="Model text and time series with GRU, Transformer or Mamba-3. Carry state between chunks in a Mamba-3 stream.">Model text and time series with GRU, Transformer or Mamba-3. Carry state between chunks in a Mamba-3 stream.</p>
-          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/mamba3.md" data-en="Mamba-3 guide">Mamba-3 guide</a></div>
+          <p data-en="Model text and time series with GRU, Transformer or Mamba-3. Cache attention keys and values on the GPU for autoregressive decoding.">Model text and time series with GRU, Transformer or Mamba-3. Cache attention keys and values on the GPU for autoregressive decoding.</p>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/mamba3.md" data-en="Mamba-3 guide">Mamba-3 guide</a> · <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/gpu-decode.md" data-en="GPU decoding">GPU decoding</a></div>
         </article>
       </div>
     </section>
@@ -93,9 +93,14 @@
       <div class="custom-copy">
         <p class="eyebrow" data-en="Custom models">Custom models</p>
         <h2 id="custom-heading" data-en="Share a graph across devices">Share a graph across devices</h2>
-        <p data-en="Use ForwardGraph to join branches and add residual connections. This Rust fragment combines two projections with a sigmoid gate and selects the device when binding the graph.">Use ForwardGraph to join branches and add residual connections. This Rust fragment combines two projections with a sigmoid gate and selects the device when binding the graph.</p>
-        <p data-en="For supported F32 graphs, choose Device::Cpu or Device::Gpu(&amp;gpu). The GPU module requires the full source archive, a Vulkan driver and Rust dependencies fetched on the first build.">For supported F32 graphs, choose Device::Cpu or Device::Gpu(&amp;gpu). The GPU module requires the full source archive, a Vulkan driver and Rust dependencies fetched on the first build.</p>
-        <div class="links"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/crates/xiyiml-gpu/examples/custom.rs" data-en="Full example">Full example</a><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/gpu.md" data-en="Device guide">Device guide</a></div>
+        <p data-en="Use ForwardGraph for residual connections or multiple inputs and outputs. This fragment combines two projections with a sigmoid gate and uses an output gradient dy for one SGD update.">Use ForwardGraph for residual connections or multiple inputs and outputs. This fragment combines two projections with a sigmoid gate and uses an output gradient dy for one SGD update.</p>
+        <p data-en="Bind the graph to Device::Cpu or Device::Gpu(&amp;gpu). GPU training requires Vulkan compute support, F32 weights and floating-point inputs, and I64 indices for embeddings. Graphs with CPU fallback support inference only.">Bind the graph to Device::Cpu or Device::Gpu(&amp;gpu). GPU training requires Vulkan compute support, F32 weights and floating-point inputs, and I64 indices for embeddings. Graphs with CPU fallback support inference only.</p>
+        <div class="links">
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/crates/xiyiml-gpu/examples/custom.rs" data-en="Rust example">Rust example</a>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/portable-training.md" data-en="Training and gradients">Training and gradients</a>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/graph-exchange.md" data-en="PyTorch graph exchange">PyTorch graph exchange</a>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/gpu-coverage.md" data-en="Supported operations">Supported operations</a>
+        </div>
       </div>
       <div class="snippet recipe">
         <div class="terminal-top"><span>Rust · ForwardGraph</span><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy code">Copy code</span></button></div>
@@ -106,11 +111,13 @@
     <em>let</em> update = g.mul(v, weights)?;
     g.add(x, update)
 })?;
-<em>let mut</em> runner = device.bind_graph(&amp;graph)?;</code></pre>
+<em>let mut</em> runner = device.bind_graph(&amp;graph)?;
+runner.step_gradients(&amp;[&amp;x], &amp;[&amp;dy], 0.01)?;
+runner.sync_to_cpu()?;</code></pre>
       </div>
     </div></section>
     <section class="wrap section" id="start" aria-labelledby="start-heading">
-      <div class="section-head"><div><h2 id="start-heading" data-en="Run the command-line app">Run the command-line app</h2></div><a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/README.en.md" data-en="Read the full guide">Read the full guide</a></div>
+      <div class="section-head"><div><h2 id="start-heading" data-en="Run the command-line app">Run the command-line app</h2></div><a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/README.en.md" data-en="Read the full guide">Read the full guide</a></div>
       <p class="explainer" data-en="The CLI includes a training example. Save its weights, inspect the tensors and load them again for inference. Start in a new writable directory.">The CLI includes a training example. Save its weights, inspect the tensors and load them again for inference. Start in a new writable directory.</p>
       <div class="setup">
         <div class="choices">
@@ -128,14 +135,14 @@
 &amp; $xiyi demo train demo.safetensors
 &amp; $xiyi inspect demo.safetensors
 &amp; $xiyi demo predict demo.safetensors</code></pre>
-          <div class="command-foot"><span><i class="tiny-line"></i><span data-en="Weights saved to">Weights saved to</span> <b>demo.safetensors</b> · <span data-en="Expected prediction">Expected prediction</span> <b>5.0000</b></span><a id="route-file" data-en="Download MSI" class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-windows-x86_64.msi">Download MSI</a></div>
+          <div class="command-foot"><span><i class="tiny-line"></i><span data-en="Weights saved to">Weights saved to</span> <b>demo.safetensors</b> · <span data-en="Expected prediction">Expected prediction</span> <b>5.0000</b></span><a id="route-file" data-en="Download MSI" class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-windows-x86_64.msi">Download MSI</a></div>
           <p id="copy-status" class="sr" role="status"></p>
         </div>
       </div>
       <div class="model-note">
         <strong data-en="Create a Rust app">Create a Rust app</strong>
         <span data-en="Install Rust and a system linker. From the same terminal, create a project and edit src/model.rs to change the model.">Install Rust and a system linker. From the same terminal, create a project and edit src/model.rs to change the model.</span>
-        <a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/README.en.md" data-en="Project guide">Project guide</a>
+        <a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/README.en.md" data-en="Project guide">Project guide</a>
         <div class="recipe">
           <pre tabindex="0"><code id="project-commands">&amp; $xiyi new my-model
 cd my-model
@@ -185,9 +192,9 @@ cargo run --offline</code></pre>
     <section class="experiments section" id="experiments" aria-labelledby="exp-heading"><div class="wrap">
       <div class="section-head">
         <h2 id="exp-heading" data-en="Experiments on real datasets">Experiments on real datasets</h2>
-        <a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-examples.zip" data-en="Download offline examples">Download offline examples</a>
+        <a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-examples.zip" data-en="Download offline examples">Download offline examples</a>
       </div>
-      <p class="explainer"><span data-en="XiyiML v0.1.4-alpha trained 13 models and 30 linear readouts with fixed neuron encoders on CPU. Each result below comes from reloading the saved weights and evaluating on held-out data.">XiyiML v0.1.4-alpha trained 13 models and 30 linear readouts with fixed neuron encoders on CPU. Each result below comes from reloading the saved weights and evaluating on held-out data.</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/real-results.json" data-en="Run log and weight hashes">Run log and weight hashes</a></p>
+      <p class="explainer"><span data-en="XiyiML v0.1.4-alpha trained 13 models and 30 linear readouts with fixed neuron encoders on CPU. Each result below comes from reloading the saved weights and evaluating on held-out data.">XiyiML v0.1.4-alpha trained 13 models and 30 linear readouts with fixed neuron encoders on CPU. Each result below comes from reloading the saved weights and evaluating on held-out data.</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/real-results.json" data-en="Run log and weight hashes">Run log and weight hashes</a></p>
       <article class="digit-lab" aria-labelledby="digit-title">
         <div class="digit-copy">
           <div class="tag">SEMEION · 16 × 16</div>
@@ -272,7 +279,7 @@ cargo run --offline</code></pre>
         </tbody>
       </table>
       <h3 data-en="Reproduce the experiments">Reproduce the experiments</h3>
-      <p class="explainer" data-en="Install Rust and a system linker, then run these commands from the extracted examples or full source directory. The digit tutorial includes its data. Other tutorials need a separate download. The Python preparation scripts use the standard library.">Install Rust and a system linker, then run these commands from the extracted examples or full source directory. The digit tutorial includes its data. Other tutorials need a separate download. The Python preparation scripts use the standard library.</p>
+      <p class="explainer" data-en="Install Rust and a system linker, then run these commands from the extracted examples or full source directory. The SEMEION digit tasks include their data. Prepare other datasets with the Python standard library or download the Fashion-MNIST archive.">Install Rust and a system linker, then run these commands from the extracted examples or full source directory. The SEMEION digit tasks include their data. Prepare other datasets with the Python standard library or download the Fashion-MNIST archive.</p>
       <div class="recipes">
         <details class="experiment" id="run-all">
           <summary><strong data-en="Run all 43 experiments">Run all 43 experiments</strong><span class="dataset" data-en="11 datasets · Python 3.11+ and Rust">11 datasets · Python 3.11+ and Rust</span><span class="expand" aria-hidden="true"></span></summary>
@@ -281,7 +288,7 @@ cargo run --offline</code></pre>
             <pre tabindex="0"><code>python tools/real_world.py --prepare-only
 python tools/real_world.py --offline --out runs/first
 python tools/real_world.py --offline --out runs/first --eval</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/real-world.md" data-en="Splits and training settings">Splits and training settings</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/real-world.md" data-en="Splits and training settings">Splits and training settings</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-denoise">
@@ -290,18 +297,18 @@ python tools/real_world.py --offline --out runs/first --eval</code></pre>
             <p data-en="Train an autoencoder using the included SEMEION digits. Save the weights and load them in a separate process.">Train an autoencoder using the included SEMEION digits. Save the weights and load them in a separate process.</p>
             <pre tabindex="0"><code>cargo run --release --locked --offline --example real_vision -- denoise train data runs/denoise.safetensors
 cargo run --release --locked --offline --example real_vision -- denoise eval data runs/denoise.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_vision.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_vision.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-fashion">
           <summary><strong data-en="Fashion classification">Fashion classification</strong><span class="dataset">Fashion-MNIST</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Extract the IDX archive to data/fashion. Train a convolutional network and a PLIF classifier, each with a separate weights file.">Extract the IDX archive to data/fashion. Train a convolutional network and a PLIF classifier, each with a separate weights file.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-fashion-mnist-idx.zip" data-en="Download full IDX archive">Download full IDX archive</a>
+            <p data-en="Extract the IDX archive to data/fashion. Train a convolutional network and a PLIF classifier, each with a separate weights file.">Extract the IDX archive to data/fashion. Train a convolutional network and a PLIF classifier, each with a separate weights file.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip" data-en="Download full IDX archive">Download full IDX archive</a>
             <pre tabindex="0"><code>cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors
 cargo run --release --locked --offline --example real_vision -- cnn eval data runs/cnn.safetensors
 cargo run --release --locked --offline --example real_vision -- plif train data runs/plif.safetensors
 cargo run --release --locked --offline --example real_vision -- plif eval data runs/plif.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_vision.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_vision.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-tabular">
@@ -315,27 +322,27 @@ cargo run --release --locked --offline --example real_tabular -- seeds train dat
 cargo run --release --locked --offline --example real_tabular -- seeds eval data runs/seeds.safetensors
 cargo run --release --locked --offline --example real_tabular -- skin train data runs/skin.safetensors
 cargo run --release --locked --offline --example real_tabular -- skin eval data runs/skin.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_tabular.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_tabular.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-sequences">
           <summary><strong data-en="Forecasting and language">Forecasting and language</strong><span class="dataset">Mamba-3 · GRU · Transformer · LSTM</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Forecast monthly passenger counts, classify electricity demand, filter text messages and train a character-level language model. Keep the SMS cache private.">Forecast monthly passenger counts, classify electricity demand, filter text messages and train a character-level language model. Keep the SMS cache private.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/real-sequences.md" data-en="Sequence guide">Sequence guide</a>
+            <p data-en="Forecast monthly passenger counts, classify electricity demand, filter text messages and train a character-level language model. Keep the SMS cache private.">Forecast monthly passenger counts, classify electricity demand, filter text messages and train a character-level language model. Keep the SMS cache private.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/real-sequences.md" data-en="Sequence guide">Sequence guide</a>
             <pre tabindex="0"><code>python tools/prepare_sequences.py data/sequences
 cargo run --release --locked --offline --example real_sequences -- train data/sequences
 cargo run --release --locked --offline --example real_sequences -- eval data/sequences</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_sequences.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_sequences.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-spikes">
           <summary><strong data-en="Spiking models">Spiking models</strong><span class="dataset">SEMEION · SHD · Melbourne</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Recognize handwritten and spoken digits, then forecast daily minimum temperatures in Melbourne.">Recognize handwritten and spoken digits, then forecast daily minimum temperatures in Melbourne.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/docs/real-spikes.md" data-en="Spiking model guide">Spiking model guide</a>
+            <p data-en="Recognize handwritten and spoken digits, then forecast daily minimum temperatures in Melbourne.">Recognize handwritten and spoken digits, then forecast daily minimum temperatures in Melbourne.</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/real-spikes.md" data-en="Spiking model guide">Spiking model guide</a>
             <pre tabindex="0"><code>python tools/prepare_spikes.py data/spikes
 cargo run --release --locked --offline --example real_spikes -- all data/spikes runs/spikes
 cargo run --release --locked --offline --example real_spikes -- all data/spikes runs/spikes eval</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_spikes.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_spikes.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-cells">
@@ -345,7 +352,7 @@ cargo run --release --locked --offline --example real_spikes -- all data/spikes 
             <pre tabindex="0"><code>python tools/prepare_real.py data --only seeds
 cargo run --release --locked --offline --example real_tabular -- cells train data runs/cells
 cargo run --release --locked --offline --example real_tabular -- cells eval data runs/cells</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/examples/real_tabular/cells.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_tabular/cells.rs" data-en="Rust source">Rust source</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">Copy commands</span></button></div>
           </div>
         </details>
       </div>
@@ -361,26 +368,27 @@ cargo run --release --locked --offline --example real_tabular -- cells eval data
       </figure>
     </div></section>
     <section class="downloads" id="downloads" aria-labelledby="download-heading"><div class="wrap">
-      <div class="section-head"><div><h2 id="download-heading" data-en="Download XiyiML">Download XiyiML</h2></div><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.4-alpha" data-en="Release notes">Release notes</a></div>
-      <p class="explainer" data-en="Choose the CLI for your operating system or download the full Rust workspace. Only the full source archive includes the optional Vulkan module.">Choose the CLI for your operating system or download the full Rust workspace. Only the full source archive includes the optional Vulkan module.</p>
+      <div class="section-head"><div><h2 id="download-heading" data-en="Download XiyiML">Download XiyiML</h2></div><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha" data-en="Release notes">Release notes</a></div>
+      <p class="explainer"><span data-en="The GitHub .crate and crates.io provide the same CPU library. For Vulkan, download the full source ZIP from GitHub and fetch the GPU dependencies once with Cargo.">The GitHub .crate and crates.io provide the same CPU library. For Vulkan, download the full source ZIP from GitHub and fetch the GPU dependencies once with Cargo.</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/gpu.md" data-en="GPU setup">GPU setup</a></p>
       <div class="file-grid">
         <article><h3>Windows <small>x86_64</small></h3><p data-en="Per-user installer or standalone executable.">Per-user installer or standalone executable.</p><div class="file-links">
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-windows-x86_64.msi" data-en="MSI installer">MSI installer</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-windows-x86_64-portable.zip" data-en="Portable ZIP">Portable ZIP</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-windows-x86_64.exe">EXE</a></div></article>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-windows-x86_64.msi" data-en="MSI installer">MSI installer</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-windows-x86_64-portable.zip" data-en="Portable ZIP">Portable ZIP</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-windows-x86_64.exe">EXE</a></div></article>
         <article><h3>Linux <small>x86_64</small></h3><p data-en="DEB for Ubuntu and Debian, or a static binary.">DEB for Ubuntu and Debian, or a static binary.</p><div class="file-links">
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml_0.1.4.alpha-1_amd64.deb" data-en="DEB installer">DEB installer</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-linux-x86_64.tar.gz">tar.gz</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-linux-x86_64" data-en="Static binary">Static binary</a></div></article>
-        <article><h3 data-en="Rust source and library">Rust source and library</h3><p><span data-en="Add to your Rust project with">Add to your Rust project with</span><br><code>cargo add xiyiml@=0.1.4-alpha</code></p><div class="file-links">
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-examples.zip" data-en="Offline examples">Offline examples</a>
-          <a href="https://crates.io/crates/xiyiml/0.1.4-alpha">crates.io</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha-source.zip" data-en="Full source ZIP">Full source ZIP</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/xiyiml-0.1.4-alpha.crate">.crate</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.4-alpha/SHA256SUMS">SHA256SUMS</a></div></article>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml_0.1.5.alpha-1_amd64.deb" data-en="DEB installer">DEB installer</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-linux-x86_64.tar.gz">tar.gz</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-linux-x86_64" data-en="Static binary">Static binary</a></div></article>
+        <article><h3 data-en="Rust source and library">Rust source and library</h3><p><span data-en="Add the CPU library to a Rust project">Add the CPU library to a Rust project</span><br><code>cargo add xiyiml@=0.1.5-alpha</code></p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-examples.zip" data-en="Offline examples">Offline examples</a>
+          <a href="https://crates.io/crates/xiyiml/0.1.5-alpha">crates.io</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-source.zip" data-en="Full source ZIP with GPU">Full source ZIP with GPU</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha.crate">CPU .crate</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/LICENSE" data-en="License notices">License notices</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/SHA256SUMS">SHA256SUMS</a></div></article>
       </div>
     </div></section>
   </main>
-  <footer class="wrap footer"><a class="brand" href="#main"><img src="../mark.png" alt="" width="25" height="25">XiyiML</a><div><a href="https://github.com/w1767178707/XiyiML/issues" data-en="Report an issue">Report an issue</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/LICENSE">Apache 2.0</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.4-alpha/datasets/NOTICE.md" data-en="Dataset licenses">Dataset licenses</a></div></footer>
+  <footer class="wrap footer"><a class="brand" href="#main"><img src="../mark.png" alt="" width="25" height="25">XiyiML</a><div><a href="https://github.com/w1767178707/XiyiML/issues" data-en="Report an issue">Report an issue</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/LICENSE">Apache 2.0</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/datasets/NOTICE.md" data-en="Dataset licenses">Dataset licenses</a></div></footer>
 </body>
 </html>

@@ -9,21 +9,11 @@ use xiyiml::{
     random::Rng,
 };
 
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixture() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/nn_activations_cpu.txt")
-        .lines()
-        .filter(|s| !s.starts_with('#'))
-        .map(|line| {
-            let (k, v) = line.split_once('|').unwrap();
-            (
-                k,
-                v.split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/nn_activations_cpu.txt"))
 }
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());

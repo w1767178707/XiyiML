@@ -85,13 +85,7 @@ where
         },
     )?;
     if separate_mean {
-        Tensor::operation_with_graph(
-            vec![mean],
-            vec![],
-            vec![reduced],
-            move |g| Ok(vec![vec![g[0] * reciprocal]]),
-            move |g| Ok(vec![g.scale(reciprocal)?]),
-        )
+        super::scale_seed(reduced, mean, reciprocal)
     } else {
         Ok(reduced)
     }

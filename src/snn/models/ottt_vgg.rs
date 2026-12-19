@@ -44,6 +44,166 @@ impl Module for Scale {
     }
 }
 
+impl OtttSequential {
+    /// One online training frame. Pass `false` for an empty stream, then
+    /// `true` to consume the previous call's outputs after slot zero.
+    /// Voltages, traces and locked masks are detached between frames.
+    pub fn online_graph<'a>(&'a self, continuing: bool) -> Result<nn::ForwardGraph<'a>> {
+        let layers = self.layers();
+        if !self.is_training() {
+            return Err(invalid());
+        }
+        let mut slots = 0;
+        for (i, m) in layers.iter().enumerate() {
+            if let Some(cell) = layers.get_as::<OnlineLif>(i) {
+                slots += 1 + usize::from(cell.track);
+            } else if layers.get_as::<Dropout>(i).is_some() && m.is_training() {
+                slots += 1;
+            }
+        }
+        nn::ForwardGraph::build_multi(if continuing { slots + 1 } else { 1 }, |g, inputs| {
+            let mut x = inputs[0];
+            let mut outputs = vec![x];
+            let mut trace = None;
+            for (i, module) in layers.iter().enumerate() {
+                let layer = layers.get_any(i).ok_or_else(invalid)?;
+                if let Some(lif) = layer.downcast_ref::<OnlineLif>() {
+                    let prior = if continuing {
+                        Some(g.detach(inputs[outputs.len()])?)
+                    } else {
+                        None
+                    };
+                    let (spikes, v) = lif.graph_step.append(g, x, prior)?;
+                    outputs.push(g.detach(v)?);
+                    x = spikes;
+                    trace = if lif.track {
+                        let t = if continuing {
+                            let prev = g.affine(inputs[outputs.len()], lif.retention, 0.)?;
+                            g.add(prev, x)?
+                        } else {
+                            x
+                        };
+                        let t = g.detach(t)?;
+                        outputs.push(t);
+                        Some(t)
+                    } else {
+                        None
+                    };
+                    continue;
+                }
+                if let Some(dropout) = layer.downcast_ref::<Dropout>() {
+                    if !module.is_training() {
+                        continue;
+                    }
+                    let mask = if continuing {
+                        inputs[outputs.len()]
+                    } else {
+                        let ones = g.affine(x, 0., 1.)?;
+                        let ones = g.unsqueeze(ones, 1)?;
+                        let mask = g.apply(ones, dropout)?;
+                        g.squeeze(mask, Some(1))?
+                    };
+                    let mask = g.detach(mask)?;
+                    outputs.push(mask);
+                    x = g.mul(x, mask)?;
+                    if let Some(t) = trace {
+                        trace = Some(g.mul(t, mask)?);
+                    }
+                    continue;
+                }
+                let apply = |g: &mut nn::ForwardGraph<'a>, input| {
+                    if let Some(scale) = layer.downcast_ref::<Scale>() {
+                        return g.affine(input, scale.0, 0.);
+                    }
+                    macro_rules! supported {
+                        ($($t:ty),*) => {$(
+                            if let Some(op) = layer.downcast_ref::<$t>() {
+                                return g.apply(input, op);
+                            }
+                        )*};
+                    }
+                    supported!(
+                        nn::Conv2d,
+                        WsConv2d,
+                        nn::Linear,
+                        WsLinear,
+                        nn::AvgPool2d,
+                        nn::MaxPool2d,
+                        nn::AdaptiveAvgPool2d,
+                        nn::Flatten
+                    );
+                    Err(crate::Error::InvalidArgument(format!(
+                        "unsupported online layer {}",
+                        module.module_type_name()
+                    )))
+                };
+                let value = apply(g, x)?;
+                if let Some(t) = trace.take() {
+                    if module.parameters().is_empty() {
+                        trace = Some(apply(g, t)?);
+                        x = value;
+                    } else {
+                        // Exact forward values and the two replace_for_grad edges
+                        // of SpikeTrace::project. Only the trace path contributes
+                        // parameter gradients; its input derivative reaches spikes.
+                        let constant = g.detach(x)?;
+                        let delta = g.sub(x, constant)?;
+                        let proxy = g.add(t, delta)?;
+                        let projected = apply(g, proxy)?;
+                        let constant = g.detach(projected)?;
+                        let delta = g.sub(projected, constant)?;
+                        let actual = g.detach(value)?;
+                        x = g.add(actual, delta)?;
+                    }
+                } else {
+                    x = value;
+                }
+            }
+            outputs[0] = x;
+            Ok(outputs)
+        })
+    }
+
+    /// In evaluation mode each LIF scans the whole sequence and drops its
+    /// trace. Only fold frame-independent modules with known semantics.
+    pub(in crate::snn) fn evaluation_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        if self.is_training() {
+            return Ok(None);
+        }
+        let layers = self.layers();
+        let mut g = nn::ForwardGraph::new();
+        let mut x = g.input();
+        for (i, (name, module)) in layers.iter_named().enumerate() {
+            let layer = layers.get_any(i).ok_or_else(invalid)?;
+            if let Some(lif) = layer.downcast_ref::<OnlineLif>() {
+                let spikes = g.apply(x, &lif.sequence)?;
+                x = g.detach(spikes)?;
+            } else if let Some(scale) = layer.downcast_ref::<Scale>() {
+                x = g.affine(x, scale.0, 0.)?;
+            } else if layer.is::<Dropout>() && !module.is_training() {
+                continue;
+            } else if layer.is::<nn::Conv2d>()
+                || layer.is::<WsConv2d>()
+                || layer.is::<nn::Linear>()
+                || layer.is::<WsLinear>()
+                || layer.is::<nn::MaxPool2d>()
+                || layer.is::<nn::AvgPool2d>()
+                || layer.is::<nn::AdaptiveAvgPool2d>()
+                || layer
+                    .downcast_ref::<nn::Flatten>()
+                    .is_some_and(|f| f.start_dim() > 0)
+            {
+                let frames = g.flatten_range(x, 0, 1)?;
+                let y = g.apply_child(frames, layers, name)?;
+                x = g.restore_frames(y, x)?;
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(g))
+    }
+}
+
 impl OtttVggConfig {
     pub fn new(layout: OtttVggLayout, classes: usize) -> Self {
         Self {

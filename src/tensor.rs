@@ -188,6 +188,13 @@ impl JoinGradients {
     // Dense weight VJPs also return an owned F64 buffer. Share the existing
     // bounded pool with concatenation, without evicting a set of join buffers.
     pub(crate) fn weight(width: usize) -> Vec<f64> {
+        Self::weight_prefix(width, width)
+    }
+
+    // The caller appends complete worker blocks. Reserve the whole gradient
+    // once, but initialize only the part computed on this thread.
+    pub(crate) fn weight_prefix(width: usize, len: usize) -> Vec<f64> {
+        debug_assert!(len <= width);
         if (Self::LARGE..=Self::MAX).contains(&width) {
             let owned = JOIN_GRADS.with_borrow_mut(|pool| {
                 if pool.width == width {
@@ -202,11 +209,17 @@ impl JoinGradients {
                 }
             });
             if let Some(mut values) = owned {
-                values.resize(width, 0.);
+                values.resize(len, 0.);
                 return values;
             }
         }
-        vec![0.; width]
+        if len == width {
+            vec![0.; width]
+        } else {
+            let mut values = Vec::with_capacity(width);
+            values.resize(len, 0.);
+            values
+        }
     }
 
     fn acquire(width: usize, count: usize) -> Vec<Vec<f64>> {
@@ -1259,7 +1272,12 @@ impl Tensor {
         }
     }
     pub fn detach(&self) -> Self {
-        self.detached_on(self.0.storage.clone())
+        self.detached_on(self.0.storage.clone(), false)
+    }
+    /// A fresh port is a new leaf. Set its initial tracking flag before it
+    /// escapes, without invalidating graphs that reference the same storage.
+    pub(crate) fn input_leaf(&self) -> Self {
+        self.detached_on(self.0.storage.clone(), self.dtype().is_floating())
     }
     /// Project aliased checkpoint targets onto one independent, bit-exact storage.
     pub(crate) fn preview_storage_views(views: &[&Self]) -> Vec<Self> {
@@ -1273,10 +1291,10 @@ impl Tensor {
         });
         views
             .iter()
-            .map(|v| v.detached_on(storage.clone()))
+            .map(|v| v.detached_on(storage.clone(), false))
             .collect()
     }
-    fn detached_on(&self, storage: Rc<Storage>) -> Self {
+    fn detached_on(&self, storage: Rc<Storage>, requires_grad: bool) -> Self {
         Self(Rc::new(Node {
             cache_identity: Cell::new(0),
             storage,
@@ -1284,7 +1302,7 @@ impl Tensor {
             strides: self.strides(),
             offset: self.0.offset,
             grad: RefCell::new(None),
-            requires_grad: Cell::new(false),
+            requires_grad: Cell::new(requires_grad),
             parents: vec![],
             saved_output_version: None,
             backward: None,

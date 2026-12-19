@@ -5,6 +5,8 @@ use crate::{
     safetensors::{self, SafeTensors},
 };
 use std::collections::{BTreeMap, HashMap};
+mod sharded;
+pub use sharded::ShardedOptimizer;
 
 pub(super) fn schema(named: &[(String, Tensor)]) -> String {
     let mut ids = HashMap::new();
@@ -19,7 +21,7 @@ pub(super) fn schema(named: &[(String, Tensor)]) -> String {
 /// Reduction order must follow registered names; custom modules may enumerate
 /// optimizer parameters in a different order on different replicas.
 pub(super) fn named_trainable(
-    module: &impl Module,
+    module: &(impl Module + ?Sized),
     named: &[(String, Tensor)],
 ) -> Result<Vec<(String, Tensor)>> {
     let mut remaining = module
@@ -44,7 +46,7 @@ fn synchronize(
     group: &CpuProcessGroup,
     tag: &str,
     named: Vec<(String, Tensor)>,
-    module: &impl Module,
+    module: &(impl Module + ?Sized),
 ) -> Result<()> {
     let label = format!("{tag}/{}", schema(&named));
     let payload = if group.rank() == 0 {

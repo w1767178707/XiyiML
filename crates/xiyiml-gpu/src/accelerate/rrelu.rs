@@ -14,28 +14,25 @@ impl<'a> RRelu<'a> {
         if !(layer.bounds().1 as f32).is_finite() {
             return Err(invalid("RReLU bounds outside F32 range"));
         }
-        let seed = layer.rng_states()[0].1.state;
-        let stream = gpu.init(
-            &[seed as u32, (seed >> 32) as u32],
-            Usage::STORAGE | Usage::COPY_SRC,
-        );
         Ok(Self {
             layer,
-            stream,
+            stream: gpu.rng_stream(layer)?,
             capture: false,
             slopes: RefCell::default(),
         })
     }
 
+    pub(super) fn checkpoint_stream(&self) -> (&Buffer, String) {
+        let (lo, hi) = self.layer.bounds();
+        (
+            &self.stream,
+            format!("rrelu/{lo}/{hi}/{}", self.layer.is_training()),
+        )
+    }
+
     pub(super) fn sync_rng(&self, gpu: &Gpu) -> Result<()> {
         if self.layer.is_training() {
-            let mut state = self.layer.rng_states();
-            state[0].1.state = gpu.readback(
-                8,
-                |enc, buf| enc.copy_buffer_to_buffer(&self.stream, 0, buf, 0, 8),
-                |bytes| Ok(u64::from_le_bytes(bytes.try_into().unwrap())),
-            )?;
-            self.layer.load_rng_states(&state)?;
+            gpu.sync_rng_stream(self.layer, &self.stream)?;
         }
         Ok(())
     }

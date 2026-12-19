@@ -1,10 +1,12 @@
 //! Differentiable losses. Classification losses consume logits, never probabilities.
 use crate::{Error, Result, Tensor};
+mod binary;
 mod classification;
 mod ctc;
 mod extra;
 mod linear;
 mod mse;
+mod regression;
 pub use classification::{cross_entropy, cross_entropy_with_accuracy};
 pub use ctc::{CtcOptions, ctc_loss, ctc_loss_tensor};
 pub use extra::*;
@@ -12,6 +14,7 @@ pub use linear::{
     DistanceFunction, LinearCrossEntropyOptions, TripletDistanceOptions, linear_cross_entropy,
     triplet_margin_with_distance_loss,
 };
+use regression::Penalty;
 
 /// `BatchMean` divides the sum by the first dimension (primarily for KL).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +39,19 @@ pub(crate) fn reduce(value: Tensor, reduction: Reduction) -> Result<Tensor> {
             }
         }
     }
+}
+
+// The scalar carries the original F32 rounding boundary in a functional VJP.
+// Ordinary backward still uses F64 seeds. Keep the already reduced primal
+// value so a finite mean cannot overflow through an intermediate sum.
+fn scale_seed(reduced: Tensor, value: f64, factor: f64) -> Result<Tensor> {
+    Tensor::operation_with_graph(
+        vec![value],
+        vec![],
+        vec![reduced],
+        move |g| Ok(vec![vec![g[0] * factor]]),
+        move |g| Ok(vec![g.scale(factor)?]),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -66,7 +82,7 @@ pub struct BinaryCrossEntropyOptions {
 }
 
 fn matching_shape(prediction: &Tensor, target: &Tensor) -> Result<()> {
-    if prediction.shape() != target.shape() {
+    if prediction.shape_ref() != target.shape_ref() {
         return Err(Error::InvalidShape(format!(
             "loss requires equal shapes, got {:?} and {:?}",
             prediction.shape(),
@@ -102,18 +118,10 @@ pub fn mse(prediction: &Tensor, target: &Tensor) -> Result<Tensor> {
     prediction.sub(target)?.powf(2.0)?.mean()
 }
 
-/// Mean absolute error; the selected subgradient at zero is zero.
+/// Mean absolute error with zero subgradient at the origin.
 pub fn mae(prediction: &Tensor, target: &Tensor) -> Result<Tensor> {
-    if crate::amp::promote_precision(&[prediction, target]) {
-        return crate::amp::disabled(|| {
-            mae(
-                &prediction.to_dtype(crate::DType::F32)?,
-                &target.to_dtype(crate::DType::F32)?,
-            )
-        });
-    }
-    matching(prediction, target)?;
-    prediction.sub(target)?.abs()?.mean()
+    matching_shape(prediction, target)?;
+    mae_with_reduction(prediction, target, Reduction::Mean)
 }
 
 /// Stable binary cross entropy, averaged over all elements. Targets lie in `[0, 1]`.
@@ -126,44 +134,7 @@ pub fn binary_cross_entropy_with_logits(logits: &Tensor, targets: &Tensor) -> Re
             )
         });
     }
-    matching(logits, targets)?;
-    let x = logits.data();
-    let y = targets.data();
-    if y.iter().any(|t| !(0.0..=1.0).contains(t)) {
-        return Err(Error::InvalidArgument(
-            "binary targets must lie in [0, 1]".into(),
-        ));
-    }
-    let n = x.len() as f64;
-    let value = x
-        .iter()
-        .zip(&y)
-        .map(|(&a, &b)| (a.max(0.0) - a * b + (-a.abs()).exp().ln_1p()) / n)
-        .sum();
-    let derivative: Vec<f64> = x
-        .iter()
-        .zip(&y)
-        .map(|(&a, &b)| {
-            let sigmoid = if a >= 0.0 {
-                1.0 / (1.0 + (-a).exp())
-            } else {
-                let e = a.exp();
-                e / (1.0 + e)
-            };
-            (sigmoid - b) / n
-        })
-        .collect();
-    Tensor::operation(
-        vec![value],
-        vec![],
-        vec![logits.clone(), targets.clone()],
-        move |g| {
-            Ok(vec![
-                derivative.iter().map(|v| v * g[0]).collect(),
-                x.iter().map(|v| -v * g[0] / n).collect(),
-            ])
-        },
-    )
+    binary::logits(logits, targets, None)
 }
 
 fn finite(tensor: &Tensor) -> Result<()> {
@@ -496,63 +467,7 @@ pub fn binary_cross_entropy_with_logits_options(
             )
         });
     }
-    matching(logits, targets)?;
-    let weights = broadcast_constant(options.weight.as_ref(), &logits.shape())?;
-    let positive = broadcast_constant(options.pos_weight.as_ref(), &logits.shape())?;
-    let x = logits.data();
-    let y = targets.data();
-    if y.iter().any(|v| !(0.0..=1.0).contains(v)) {
-        return Err(Error::InvalidArgument(
-            "binary targets must lie in [0,1]".into(),
-        ));
-    }
-    let mut values = Vec::with_capacity(x.len());
-    let need_x = crate::is_grad_enabled() && logits.requires_grad();
-    let need_y = crate::is_grad_enabled() && targets.requires_grad();
-    let mut dx = if need_x {
-        Vec::with_capacity(x.len())
-    } else {
-        vec![]
-    };
-    let mut dy = if need_y {
-        Vec::with_capacity(x.len())
-    } else {
-        vec![]
-    };
-    for (((x, y), w), p) in x.into_iter().zip(y).zip(weights).zip(positive) {
-        let e = (-x.abs()).exp();
-        let tail = e.ln_1p();
-        let pos = x.max(0.0) + tail;
-        let neg = (-x).max(0.0) + tail;
-        values.push(w * ((1.0 - y) * pos + p * y * neg));
-        if need_x {
-            let (a, b) = if x >= 0.0 { (1.0, e) } else { (e, 1.0) };
-            dx.push(w * ((1.0 - y) * a - p * y * b) / (1.0 + e));
-        }
-        if need_y {
-            dy.push(w * (p * neg - pos));
-        }
-    }
-    let raw = Tensor::operation(
-        values,
-        logits.shape(),
-        vec![logits.clone(), targets.clone()],
-        move |g| {
-            Ok(vec![
-                if need_x {
-                    dx.iter().zip(g).map(|(x, g)| x * g).collect()
-                } else {
-                    vec![0.0; g.len()]
-                },
-                if need_y {
-                    dy.iter().zip(g).map(|(y, g)| y * g).collect()
-                } else {
-                    vec![0.0; g.len()]
-                },
-            ])
-        },
-    )?;
-    reduce(raw, options.reduction)
+    binary::logits(logits, targets, Some(options))
 }
 fn elementwise(
     prediction: &Tensor,
@@ -600,7 +515,7 @@ pub fn mse_with_reduction(x: &Tensor, y: &Tensor, reduction: Reduction) -> Resul
         });
     }
     if reduction == Reduction::Mean
-        && x.shape() == y.shape()
+        && x.shape_ref() == y.shape_ref()
         && let Some(result) = mse::fused(x, y)
     {
         return result;
@@ -616,6 +531,9 @@ pub fn mae_with_reduction(x: &Tensor, y: &Tensor, reduction: Reduction) -> Resul
                 reduction,
             )
         });
+    }
+    if let Some(value) = regression::fused(x, y, Penalty::Absolute, reduction) {
+        return value;
     }
     reduce(regression_difference(x, y)?.abs()?, reduction)
 }
@@ -634,6 +552,9 @@ pub fn huber_loss(x: &Tensor, y: &Tensor, delta: f64, reduction: Reduction) -> R
         return Err(Error::InvalidArgument(
             "Huber delta must be positive".into(),
         ));
+    }
+    if let Some(value) = regression::fused(x, y, Penalty::Huber(delta), reduction) {
+        return value;
     }
     let d = regression_difference(x, y)?;
     let values = d.data();
@@ -659,8 +580,7 @@ pub fn huber_loss(x: &Tensor, y: &Tensor, delta: f64, reduction: Reduction) -> R
             ])
         },
         move |g| {
-            let interior = d.abs()?.lt(&Tensor::full(&[], delta, d.dtype())?)?;
-            let slope = Tensor::where_cond(&interior, &d, &d.detach().clamp(-delta, delta)?)?;
+            let slope = regression::huber_slope(&d, delta)?;
             Ok(vec![g.mul(&slope)?])
         },
     )?;
@@ -674,6 +594,9 @@ pub fn smooth_l1_loss(x: &Tensor, y: &Tensor, beta: f64, reduction: Reduction) -
     }
     if beta == 0.0 {
         return mae_with_reduction(x, y, reduction);
+    }
+    if let Some(value) = regression::fused(x, y, Penalty::SmoothL1(beta), reduction) {
+        return value;
     }
     let raw = huber_loss(x, y, beta, Reduction::None)?.scale(1.0 / beta)?;
     reduce(raw, reduction)

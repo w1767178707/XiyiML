@@ -81,11 +81,16 @@ pub(super) fn with_time_axis(
 }
 
 mod attention;
+mod cross_attention;
 mod feedback;
 mod regularization;
 mod standardized;
+mod step_graph;
+pub use step_graph::FrameBatchNorm2d;
+pub(super) use step_graph::{LifStep, stack_frames};
 mod synapse;
 pub use attention::{MultiDimensionalAttention, TemporalWiseAttention};
+pub use cross_attention::{SpikingCrossAttention, SpikingCrossAttentionConfig};
 pub use feedback::{FeedbackCell, Recurrent, RecurrentState};
 pub use regularization::{DropConnectLinear, Dropout};
 pub use standardized::{WeightStandardized, WsConv2d, WsLinear};

@@ -6,21 +6,11 @@ use xiyiml::{
     random::Rng,
     scheduler::{LrScheduler, Scheduler},
 };
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixture() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/matrix_optimizers_cpu.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .map(|l| {
-            let (n, v) = l.split_once('|').unwrap();
-            (
-                n,
-                v.split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/matrix_optimizers_cpu.txt"))
 }
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());

@@ -17,34 +17,29 @@ pub(super) struct Fractional<'a> {
 }
 
 impl<'a> Fractional<'a> {
-    pub(super) fn lower(gpu: &Gpu, any: &'a dyn Any) -> Option<Self> {
+    pub(super) fn lower(gpu: &Gpu, any: &'a dyn Any) -> Result<Option<Self>> {
         let (config, source): (_, &dyn Module) =
             if let Some(l) = any.downcast_ref::<nn::FractionalMaxPool2d>() {
                 (Spec::D2(l.kernel_size(), l.output_spec()), l)
-            } else {
-                let l = any.downcast_ref::<nn::FractionalMaxPool3d>()?;
+            } else if let Some(l) = any.downcast_ref::<nn::FractionalMaxPool3d>() {
                 (Spec::D3(l.kernel_size(), l.output_spec()), l)
+            } else {
+                return Ok(None);
             };
-        let seed = source.rng_states()[0].1.state;
-        Some(Self {
+        Ok(Some(Self {
             source,
             config,
-            stream: gpu.init(
-                &[seed as u32, (seed >> 32) as u32],
-                Usage::STORAGE | Usage::COPY_SRC,
-            ),
+            stream: gpu.rng_stream(source)?,
             saved: RefCell::default(),
-        })
+        }))
+    }
+
+    pub(super) fn checkpoint_stream(&self) -> (&Buffer, String) {
+        (&self.stream, format!("fractional/{:?}", self.config))
     }
 
     pub(super) fn sync_rng(&self, gpu: &Gpu) -> Result<()> {
-        let mut state = self.source.rng_states();
-        state[0].1.state = gpu.readback(
-            8,
-            |enc, buf| enc.copy_buffer_to_buffer(&self.stream, 0, buf, 0, 8),
-            |bytes| Ok(u64::from_le_bytes(bytes.try_into().unwrap())),
-        )?;
-        self.source.load_rng_states(&state)
+        gpu.sync_rng_stream(self.source, &self.stream)
     }
 
     pub(super) fn run(&self, x: &GpuTensor, dy: Option<&GpuTensor>) -> Result<GpuTensor> {
@@ -79,11 +74,6 @@ pub struct GpuFractionalPool {
     indices: GpuTensor,
     samples: GpuTensor,
     uniform: Buffer,
-}
-
-fn grid(t: &GpuTensor) -> [u32; 2] {
-    let n = (t.numel() as u32).div_ceil(128);
-    [n.min(65535), n.div_ceil(65535)]
 }
 
 impl GpuFractionalPool {
@@ -122,7 +112,7 @@ impl GpuFractionalPool {
                     &self.samples.buffer,
                     &self.indices.buffer,
                 ],
-                grid(&dx),
+                grid_128(dx.numel()),
             )?
             .encode(enc);
             Ok(dx)
@@ -194,7 +184,7 @@ fn pool<const D: usize>(
             &gpu.0.pooling[4],
             &uniform,
             &[&output.buffer, &x.buffer, &samples.buffer, &indices.buffer],
-            grid(&output),
+            grid_128(output.numel()),
         )?
         .encode(enc);
         Ok(GpuFractionalPool {

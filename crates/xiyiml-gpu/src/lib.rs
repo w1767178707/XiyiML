@@ -1,15 +1,22 @@
-//! Explicit F32 Vulkan compute for XiyiML. Upload and download detach CPU autograd.
+//! Vulkan compute with F32 storage and opt-in F16 products on compatible GPUs.
+//! Upload and download detach CPU autograd.
 #![forbid(unsafe_code)]
 
 mod accelerate;
+pub use accelerate::GpuOttt;
+pub use accelerate::GpuTrainingState;
 pub use accelerate::{
     Accelerate, Accelerated, AcceleratedAdam, BilinearGrad, BoundInference, FusionReport,
 };
-pub use accelerate::{GpuFptt, GraphFptt};
+pub use accelerate::{DataParallel, GpuEma, GpuFptt, GraphFptt, GraphGradients};
+pub use accelerate::{GpuOperator, GpuRegistry};
 mod attention;
 pub use attention::AttentionGrad;
+mod decode;
+pub use decode::GpuKvCache;
 mod batched;
 mod commands;
+mod regression;
 mod storage;
 pub use commands::BoundCompute;
 use commands::{CommandEncoder, Program};
@@ -23,7 +30,7 @@ const SCAN: &str = concat!(
 mod embedding;
 pub use embedding::GpuEmbedding;
 mod events;
-pub use events::{GpuPackedSpikes, GpuSpikeLinear};
+pub use events::{GpuPackedSpikes, GpuSpikeLinear, PackedLinearGrad};
 mod few_spike;
 pub use few_spike::GpuFewSpike;
 mod mamba;
@@ -48,6 +55,7 @@ mod rows;
 mod runner;
 pub use plasticity::{GpuStdp, GpuStdpConfig, GpuStdpState};
 pub use runner::{Device, InferenceStream, ModelAdam, ModelRunner, PreparedBatch};
+pub use xiyiml::autograd::ModelGradients;
 mod recurrent;
 mod slot_coding;
 mod spikes;
@@ -75,6 +83,12 @@ fn backend(error: impl std::fmt::Display) -> Error {
     invalid(format!("Vulkan compute: {error}"))
 }
 
+// Flat 128-lane kernels reconstruct their group as x + 65535 * y.
+fn grid_128(elements: usize) -> [u32; 2] {
+    let groups = (elements as u32).div_ceil(128);
+    [groups.min(65535), groups.div_ceil(65535)]
+}
+
 #[derive(Debug)]
 struct Context {
     counters: Counters,
@@ -83,6 +97,7 @@ struct Context {
     queue: wgpu::Queue,
     limit: u64,
     attention: [ComputePipeline; 2],
+    kv: [ComputePipeline; 3],
     attention_grad: [[ComputePipeline; 2]; 5],
     attention_grad64: Option<[[ComputePipeline; 2]; 4]>,
     attention64: Option<ComputePipeline>,
@@ -98,6 +113,8 @@ struct Context {
     narrow: [ComputePipeline; 4],
     small_linear: ComputePipeline,
     objective: ComputePipeline,
+    mse: ComputePipeline,
+    regression: [ComputePipeline; 3],
     reduce: ComputePipeline,
     epoch: ComputePipeline,
     gather: ComputePipeline,
@@ -112,6 +129,9 @@ struct Context {
     map: ComputePipeline,
     pointwise: [ComputePipeline; 2],
     fptt: ComputePipeline,
+    ema: ComputePipeline,
+    half_gemm: Option<ComputePipeline>,
+    unscale: Option<ComputePipeline>,
     pad_axis: ComputePipeline,
     pad_plane: ComputePipeline,
     pad_plane_grad: ComputePipeline,
@@ -132,7 +152,7 @@ struct Context {
     pooling: [ComputePipeline; 6],
     patches: [ComputePipeline; 2],
     dropout: [ComputePipeline; 2],
-    events: [ComputePipeline; 4],
+    events: [ComputePipeline; 5],
     plasticity: [ComputePipeline; 4],
     spike_weight: ComputePipeline,
     temporal: [ComputePipeline; 2],
@@ -147,6 +167,7 @@ struct Context {
     bptt32: [ComputePipeline; 2],
     packed: ComputePipeline,
     dummy: Buffer,
+    unit_seed: Buffer,
     staging: Mutex<Option<Buffer>>,
     uniforms: Mutex<std::collections::HashMap<Vec<u32>, Buffer>>,
     products: storage::OpCache,
@@ -300,7 +321,14 @@ impl Gpu {
     }
 
     fn open(adapter: wgpu::Adapter) -> Result<Self> {
-        let mut descriptor = wgpu::DeviceDescriptor::default();
+        Self::open_with_features(adapter, wgpu::Features::SHADER_F16)
+    }
+
+    fn open_with_features(adapter: wgpu::Adapter, optional: wgpu::Features) -> Result<Self> {
+        let mut descriptor = wgpu::DeviceDescriptor {
+            required_features: adapter.features() & optional,
+            ..Default::default()
+        };
         let wide = adapter.limits().max_compute_workgroup_storage_size >= 24 * 1024;
         if wide {
             descriptor
@@ -309,6 +337,7 @@ impl Gpu {
         }
         let (device, queue) =
             pollster::block_on(adapter.request_device(&descriptor)).map_err(backend)?;
+        let fp16 = device.features().contains(wgpu::Features::SHADER_F16);
         let limits = device.limits();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let modules = std::cell::RefCell::new(std::collections::HashMap::new());
@@ -367,11 +396,16 @@ impl Gpu {
         });
         let gpu = Self(Arc::new(Context {
             counters: Counters::default(),
+            ema: compile(include_str!("accelerate/ema.wgsl"), "update", &[]),
+            half_gemm: fp16.then(|| compile(include_str!("accelerate/amp.wgsl"), "half_gemm", &[])),
+            unscale: fp16.then(|| compile(include_str!("accelerate/unscale.wgsl"), "unscale", &[])),
             name: adapter.get_info().name,
             limit: limits
                 .max_buffer_size
                 .min(limits.max_storage_buffer_binding_size),
             attention: attention(include_str!("attention.wgsl"), "attention"),
+            kv: ["append_kv", "decode_kv", "merge_kv"]
+                .map(|entry| compile(include_str!("decode.wgsl"), entry, &[])),
             attention_grad: [
                 "scores",
                 "normalize",
@@ -431,6 +465,9 @@ impl Gpu {
             }),
             small_linear: compile(include_str!("gemm.wgsl"), "small_linear", &[("mode", 1.)]),
             objective: compile(include_str!("objective.wgsl"), "objective", &[]),
+            mse: compile(include_str!("objective.wgsl"), "mse", &[]),
+            regression: ["regression", "regression_vjp", "regression_mean"]
+                .map(|entry| compile(include_str!("regression.wgsl"), entry, &[])),
             reduce: compile(include_str!("reduce.wgsl"), "reduce", &[]),
             epoch: compile(include_str!("epoch.wgsl"), "average", &[]),
             gather: compile(include_str!("gather.wgsl"), "gather", &[]),
@@ -535,8 +572,14 @@ impl Gpu {
             }),
             plasticity: ["spike_traces", "synapse_pairs", "conv_pairs", "pad_frames"]
                 .map(|entry| compile(include_str!("plasticity.wgsl"), entry, &[])),
-            events: ["accumulate", "as_float", "unpack_spikes", "spike_linear"]
-                .map(|entry| compile(include_str!("events.wgsl"), entry, &[])),
+            events: [
+                "accumulate",
+                "as_float",
+                "unpack_spikes",
+                "spike_linear",
+                "packed_weight_grad",
+            ]
+            .map(|entry| compile(include_str!("events.wgsl"), entry, &[])),
             spike_weight: compile(include_str!("spikes_weight.wgsl"), "spike_weight", &[]),
             embedding: ["lookup", "build_index", "clip", "summary", "gradient"]
                 .map(|entry| compile(include_str!("embedding.wgsl"), entry, &[])),
@@ -582,6 +625,11 @@ impl Gpu {
                 label: None,
                 contents: &[0; 16],
                 usage: Usage::STORAGE,
+            }),
+            unit_seed: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("scalar objective seed"),
+                contents: &1.0f32.to_ne_bytes(),
+                usage: Usage::STORAGE | Usage::COPY_SRC,
             }),
             device,
             queue,
@@ -847,6 +895,24 @@ impl Gpu {
             Product::WeightStep(lr) => (3, None, false, lr),
         };
         let k = a.shape[usize::from(mode != 3)] as u32;
+        if mode != 2 && lr == 0. && self.autocast_product() {
+            let pipeline = self
+                .0
+                .half_gemm
+                .as_ref()
+                .ok_or_else(|| invalid("GPU lacks SHADER_F16"))?;
+            return self.prepare(
+                pipeline,
+                &[m, n, k, extra.is_some() as u32, relu as u32, mode as u32],
+                &[
+                    &a.buffer,
+                    &b.buffer,
+                    extra.map_or(&self.0.dummy, |x| &x.buffer),
+                    &out.buffer,
+                ],
+                [n.div_ceil(64), m.div_ceil(64)],
+            );
+        }
         let (pipeline, grid) =
             if mode == 1 && k.is_multiple_of(4) && m.min(n) <= 32 && m * n <= 16384 {
                 (&self.0.small_linear, [n.div_ceil(4), m.div_ceil(8)])

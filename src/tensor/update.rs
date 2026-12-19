@@ -49,7 +49,15 @@ impl Tensor {
         };
         let span = start..start + gradient.len();
         let storage = self.0.storage.data.borrow();
-        let update = |v: f64, g: f64| v - rate * (g + decay * v);
+        // Positive zero decay can skip the extra multiply and add. Keep the
+        // literal formula for negative zero to preserve the sign of zero.
+        let update = |v: f64, g: f64| {
+            if decay.to_bits() == 0 {
+                v - rate * g
+            } else {
+                v - rate * (g + decay * v)
+            }
+        };
         let finite = match &*storage {
             Buffer::F32(values) => {
                 let out = candidate.f32_buffer(gradient.len());

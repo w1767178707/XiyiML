@@ -6,22 +6,11 @@ use xiyiml::{
     nn::functional::{self as f, ConvOptions, ConvTransposeOptions, EmbeddingOptions},
 };
 
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixtures() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/functional_nn_cpu.txt")
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .map(|line| {
-            let (name, values) = line.split_once('|').unwrap();
-            (
-                name,
-                values
-                    .split(',')
-                    .filter(|x| !x.is_empty())
-                    .map(|x| x.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/functional_nn_cpu.txt"))
 }
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());

@@ -33,32 +33,35 @@ impl<'a> Dropout<'a> {
             } else {
                 return Ok(None);
             };
-        let seed = source.rng_states()[0].1.state;
-        let stream = gpu.init(
-            &[seed as u32, (seed >> 32) as u32],
-            Usage::STORAGE | Usage::COPY_SRC,
-        );
         Ok(Some(Self {
             source,
             probability,
             channel,
             alpha,
-            stream,
+            stream: gpu.rng_stream(source)?,
             saved: RefCell::default(),
         }))
+    }
+
+    pub(super) fn checkpoint_stream(&self) -> (&Buffer, String) {
+        (
+            &self.stream,
+            format!(
+                "dropout/{}/{}/{}/{:?}/{}",
+                self.probability,
+                self.channel,
+                self.alpha,
+                self.source.step_mode(),
+                self.source.is_training()
+            ),
+        )
     }
 
     pub(super) fn sync_rng(&self, gpu: &Gpu) -> Result<()> {
         if !self.source.is_training() || self.probability == 0. || self.probability == 1. {
             return Ok(());
         }
-        let mut state = self.source.rng_states();
-        state[0].1.state = gpu.readback(
-            8,
-            |enc, buf| enc.copy_buffer_to_buffer(&self.stream, 0, buf, 0, 8),
-            |bytes| Ok(u64::from_le_bytes(bytes.try_into().unwrap())),
-        )?;
-        self.source.load_rng_states(&state)
+        gpu.sync_rng_stream(self.source, &self.stream)
     }
 
     pub(super) fn run(&self, x: &GpuTensor, reverse: bool) -> Result<GpuTensor> {

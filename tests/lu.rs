@@ -5,22 +5,11 @@ use xiyiml::{
     linalg,
 };
 
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixtures() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/lu_cpu.txt")
-        .lines()
-        .filter(|s| !s.starts_with('#'))
-        .map(|s| {
-            let (name, values) = s.split_once('|').unwrap();
-            (
-                name,
-                values
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|v| v.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/lu_cpu.txt"))
 }
 fn close(actual: &[f64], expected: &[f64], tolerance: f64) {
     assert_eq!(actual.len(), expected.len());

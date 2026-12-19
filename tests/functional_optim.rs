@@ -5,22 +5,11 @@ use xiyiml::{
         self as f, AdamOptions, AdamState, HyperParameter, SgdMomentum, SgdOptions, SgdState,
     },
 };
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn fixture() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/functional_optim_cpu.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .map(|line| {
-            let (name, values) = line.split_once('|').unwrap();
-            (
-                name,
-                values
-                    .split(',')
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/functional_optim_cpu.txt"))
 }
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());

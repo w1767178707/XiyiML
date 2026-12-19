@@ -10,7 +10,7 @@ mod containers;
 mod conv;
 mod criterion;
 mod distributed;
-pub use distributed::DistributedDataParallel;
+pub use distributed::{DistributedDataParallel, ShardedOptimizer};
 pub mod detection;
 pub(crate) mod dynamic_quantization;
 mod embedding_bag;
@@ -19,7 +19,8 @@ mod flow;
 mod fractional;
 pub use flow::{FlowExpr, FlowMethod, ScalarFlow};
 mod graph;
-pub use graph::{ForwardGraph, GraphFunction, GraphOp, GraphValue};
+pub use graph::exchange::GraphArchive;
+pub use graph::{ForwardGraph, GraphFunction, GraphOp, GraphValue, RegressionLoss};
 pub mod functional;
 mod functional_layers;
 mod fusion;
@@ -181,6 +182,20 @@ pub trait Module: Debug {
     }
     fn forward_graph(&self) -> Result<Option<ForwardGraph<'_>>> {
         Ok(None)
+    }
+    /// Run all ports of a custom graph. Eager single-input layers also work
+    /// with a one-element input list and return a single result.
+    fn forward_multi(&self, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
+        if let Some(graph) = self.forward_graph()? {
+            return graph.forward_multi(inputs);
+        }
+        let [input] = inputs else {
+            return Err(crate::Error::InvalidArgument(format!(
+                "{} expects a single input",
+                self.module_type_name()
+            )));
+        };
+        Ok(vec![self.forward(input)?])
     }
     /// Optional equivalent of forward followed by mean_dim(axis, false).
     /// Returning None must leave the module's state unchanged.

@@ -4,22 +4,11 @@ use xiyiml::{
     nn::{Gru, Lstm, Module, RecurrentConfig, Rnn, RnnBase, RnnCell, RnnNonlinearity, RnnOptions},
     random::Rng,
 };
+#[path = "support/numeric.rs"]
+mod numeric;
+
 fn refs() -> BTreeMap<&'static str, Vec<f64>> {
-    include_str!("fixtures/recurrent_options_cpu.txt")
-        .lines()
-        .filter(|s| !s.starts_with('#'))
-        .map(|line| {
-            let (name, values) = line.split_once('|').unwrap();
-            (
-                name,
-                values
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.parse().unwrap())
-                    .collect(),
-            )
-        })
-        .collect()
+    numeric::parse(include_str!("fixtures/recurrent_options_cpu.txt"))
 }
 fn close(a: &[f64], b: &[f64], tol: f64) {
     assert_eq!(a.len(), b.len());

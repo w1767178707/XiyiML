@@ -1,5 +1,12 @@
 use super::*;
-use crate::snn::layer::MultiStep;
+use crate::snn::layer::{FrameBatchNorm2d, LifStep, MultiStep, stack_frames};
+use nn::{ForwardGraph, GraphValue};
+
+#[derive(Debug)]
+pub(super) struct Unroll {
+    pub(super) steps: usize,
+    feedback: Option<Box<LifStep>>,
+}
 
 const EDGES: [(usize, usize, &str); 12] = [
     (0, 1, "e01"),
@@ -28,6 +35,97 @@ pub struct SnasCellConfig {
 }
 
 impl SnasCellConfig {
+    pub(super) fn graph<'a>(
+        self,
+        channels: usize,
+        layers: &'a Sequential,
+        unroll: Option<&'a Unroll>,
+    ) -> Result<Option<ForwardGraph<'a>>> {
+        let feedback = unroll.and_then(|u| u.feedback.as_deref());
+        if self.feedback && feedback.is_none() {
+            return Ok(None);
+        }
+        ForwardGraph::build(|g, x| {
+            let x = g.expect_rank(x, 5)?;
+            let x = g.expect_dim(x, 2, channels, Some(channels))?;
+            let steps = unroll.map_or(1, |u| u.steps);
+            let x = if unroll.is_some() {
+                g.expect_dim(x, 1, steps, Some(steps))?
+            } else {
+                x
+            };
+            let mut voltage = [None; 12];
+            let mut delayed = [None; 3];
+            let mut frames = Vec::new();
+            for t in 0..steps {
+                let mut edge = |g: &mut ForwardGraph<'a>, id: usize, input: GraphValue| {
+                    let (i, j, name) = EDGES[id];
+                    let op = self.connections[i][j];
+                    if op == 0 {
+                        return g.affine(input, 0., 0.);
+                    }
+                    if op == 1 {
+                        return Ok(input);
+                    }
+                    let Some(f) = feedback else {
+                        return g.apply_child(input, layers, name);
+                    };
+                    let index = layers
+                        .iter_named()
+                        .position(|(n, _)| n == name)
+                        .ok_or_else(invalid)?;
+                    if op == 4 {
+                        return g.apply(
+                            input,
+                            layers.get_as::<nn::AvgPool2d>(index).ok_or_else(invalid)?,
+                        );
+                    }
+                    let (spikes, v) = f.append(g, input, voltage[id])?;
+                    voltage[id] = Some(v);
+                    g.apply(
+                        spikes,
+                        layers.get_as::<Sequential>(index).ok_or_else(invalid)?,
+                    )
+                };
+                let mut nodes = [x; 4];
+                if feedback.is_some() {
+                    nodes[0] = g.select(x, 1, t as isize)?;
+                }
+                let mut next = [None; 3];
+                for target in 0..4 {
+                    if target > 0 {
+                        let start = (target - 1) * target / 2;
+                        let mut sum = edge(g, start, nodes[0])?;
+                        for (i, &source) in nodes[..target].iter().enumerate().skip(1) {
+                            let y = edge(g, start + i, source)?;
+                            sum = g.add(sum, y)?;
+                        }
+                        nodes[target] = sum;
+                    }
+                    if let Some(Some(prev)) = delayed.get(target) {
+                        nodes[target] = g.add(nodes[target], *prev)?;
+                    }
+                }
+                if feedback.is_none() {
+                    return Ok(nodes[3]);
+                }
+                // Execute the last frame's feedback too. Its BN buffers are observable.
+                for (id, &(i, j, _)) in EDGES.iter().enumerate().skip(6) {
+                    let y = edge(g, id, nodes[i])?;
+                    next[j] = Some(if let Some(sum) = next[j] {
+                        g.add(sum, y)?
+                    } else {
+                        y
+                    });
+                }
+                delayed = next;
+                frames.push(nodes[3]);
+            }
+            stack_frames(g, &frames)
+        })
+        .map(Some)
+    }
+
     pub fn new(connections: [[u8; 4]; 4], feedback: bool) -> Self {
         Self {
             connections,
@@ -38,21 +136,41 @@ impl SnasCellConfig {
     }
 
     fn neuron(self) -> Result<Neuron> {
-        Neuron::lif(
-            self.tau,
-            true,
-            NeuronConfig {
-                threshold: self.threshold,
-                detach_reset: true,
-                surrogate: Surrogate::ATan { alpha: 2. },
-                ..Default::default()
-            },
-        )
+        Neuron::lif(self.tau, true, self.neuron_config())
+    }
+
+    fn neuron_config(self) -> NeuronConfig {
+        NeuronConfig {
+            threshold: self.threshold,
+            detach_reset: true,
+            surrogate: Surrogate::ATan { alpha: 2. },
+            ..Default::default()
+        }
     }
 
     /// Input and output have shape `[batch, time, channels, height, width]`.
     /// Each forward call starts with fresh feedback and membrane states.
     pub fn build(self, channels: usize, rng: &mut Rng) -> Result<Sequential> {
+        self.build_inner(channels, None, rng)
+    }
+
+    /// Compile a cell for a fixed number of steps, including recurrent edges.
+    pub fn build_unrolled(
+        self,
+        channels: usize,
+        steps: usize,
+        rng: &mut Rng,
+    ) -> Result<Sequential> {
+        product(&[steps, channels])?;
+        self.build_inner(channels, Some(steps), rng)
+    }
+
+    fn build_inner(
+        self,
+        channels: usize,
+        steps: Option<usize>,
+        rng: &mut Rng,
+    ) -> Result<Sequential> {
         product(&[channels, channels, 9])?;
         self.neuron()?;
         let mut layers = Sequential::new();
@@ -67,10 +185,13 @@ impl SnasCellConfig {
                     let op = if self.feedback {
                         Sequential::new().add(layer.module).add(bn)
                     } else {
-                        Sequential::new()
+                        let seq = Sequential::new()
                             .add(SpikingLayer::sequence(self.neuron()?))
-                            .add(layer)
-                            .add(MultiStep::new(bn))
+                            .add(layer);
+                        match steps {
+                            Some(n) => seq.add(FrameBatchNorm2d::new(bn, n)?),
+                            None => seq.add(MultiStep::new(bn)),
+                        }
                     };
                     layers.push_named(name, op)?;
                 }
@@ -85,9 +206,19 @@ impl SnasCellConfig {
                 _ => return Err(invalid()),
             }
         }
+        let unroll = match steps {
+            Some(steps) => Some(Unroll {
+                steps,
+                feedback: self
+                    .feedback
+                    .then(|| LifStep::new(self.tau, true, self.neuron_config()).map(Box::new))
+                    .transpose()?,
+            }),
+            None => None,
+        };
         Ok(Sequential::new().add(Branch {
             layers,
-            path: Path::Snas(self, channels),
+            path: Path::Snas(self, channels, unroll),
         }))
     }
 
@@ -222,14 +353,14 @@ impl SnasNetConfig {
                 steps: self.steps,
                 size: Some([res; 2]),
             })
-            .add_named("cell1", self.cell.build(c, rng)?)?
-            .add(MultiStep::new(norm(c)?.module))
+            .add_named("cell1", self.cell.build_unrolled(c, self.steps, rng)?)?
+            .add(FrameBatchNorm2d::new(norm(c)?.module, self.steps)?)
             .add(lif()?)
             .add(conv(c, d, 3, 1, false, rng)?)
-            .add(MultiStep::new(norm(d)?.module))
+            .add(FrameBatchNorm2d::new(norm(d)?.module, self.steps)?)
             .add(SeqToAnn::new(nn::AvgPool2d::new([2; 2], [2; 2], [0; 2])?))
-            .add_named("cell2", self.cell.build(d, rng)?)?
-            .add(MultiStep::new(norm(d)?.module))
+            .add_named("cell2", self.cell.build_unrolled(d, self.steps, rng)?)?
+            .add(FrameBatchNorm2d::new(norm(d)?.module, self.steps)?)
             .add(lif()?)
             .add(SeqToAnn::new(nn::AvgPool2d::new([k; 2], [k; 2], [0; 2])?))
             .add(nn::Flatten::new(2))
@@ -253,6 +384,16 @@ impl SnasNetConfig {
 #[derive(Debug)]
 struct StaticInput(usize, usize);
 impl Module for StaticInput {
+    fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        nn::ForwardGraph::build(|g, x| {
+            let x = g.expect_rank(x, 4)?;
+            let x = g.expect_dim(x, 1, self.0, Some(self.0))?;
+            let x = g.expect_dim(x, 2, self.1, Some(self.1))?;
+            g.expect_dim(x, 3, self.1, Some(self.1))
+        })
+        .map(Some)
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let shape = x.shape();
         if shape.len() != 4

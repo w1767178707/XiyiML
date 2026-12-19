@@ -1,13 +1,10 @@
 use super::*;
+mod training;
+pub use training::PackedLinearGrad;
 use xiyiml::snn::{
     events::{Binning, EventStream},
     spike_ops::{PackedSpikes, SpikeLinear},
 };
-
-fn grid(n: usize) -> [u32; 2] {
-    let groups = (n as u32).div_ceil(128);
-    [groups.min(65535), groups.div_ceil(65535)]
-}
 
 struct Bins {
     origin: u64,
@@ -103,8 +100,13 @@ impl Gpu {
         let data = self.init(&indices, Usage::STORAGE);
         let out = self.allocate(&shape)?;
         let args = [n as u32, out.numel() as u32, 0, 0, 0, 0, 0, 0];
-        let add = self.prepare(&self.0.events[0], &args, &[&out.buffer, &data], grid(n))?;
-        let cast = self.prepare(&self.0.events[1], &args, &[&out.buffer], grid(out.numel()))?;
+        let add = self.prepare(&self.0.events[0], &args, &[&out.buffer, &data], grid_128(n))?;
+        let cast = self.prepare(
+            &self.0.events[1],
+            &args,
+            &[&out.buffer],
+            grid_128(out.numel()),
+        )?;
         self.record(|e| {
             e.compute([&add, &cast]);
             Ok(out)
@@ -130,7 +132,7 @@ impl Gpu {
         })
     }
 
-    /// Snapshot CPU SpikeLinear parameters for repeated packed inference.
+    /// Snapshot SpikeLinear parameters and trainable flags for packed execution.
     pub fn spike_linear(&self, layer: &SpikeLinear) -> Result<GpuSpikeLinear> {
         let w = &layer.0.weight;
         let b = layer.0.bias.as_ref();
@@ -138,6 +140,8 @@ impl Gpu {
             return Err(invalid("invalid SpikeLinear parameters"));
         }
         Ok(GpuSpikeLinear {
+            train_weight: w.requires_grad(),
+            train_bias: b.is_some_and(Tensor::requires_grad),
             weight: self.upload(w)?.transpose(0, 1)?,
             bias: b.map(|x| self.upload(x)).transpose()?,
         })
@@ -184,7 +188,7 @@ impl GpuPackedSpikes {
                 &gpu.0.events[2],
                 &[y.numel() as u32, 0, 0, 0, self.frame, 0, 0, 0],
                 &[&self.buffer, &y.buffer],
-                grid(y.numel()),
+                grid_128(y.numel()),
             )?;
             Ok(y)
         })
@@ -234,7 +238,7 @@ impl GpuPackedSpikes {
                     &weight.buffer,
                     bias.map_or(&gpu.0.dummy, |b| &b.buffer),
                 ],
-                grid(y.numel()),
+                grid_128(y.numel()),
             )?;
             Ok(y)
         })
@@ -243,6 +247,8 @@ impl GpuPackedSpikes {
 
 #[derive(Debug, Clone)]
 pub struct GpuSpikeLinear {
+    train_weight: bool,
+    train_bias: bool,
     weight: GpuTensor,
     bias: Option<GpuTensor>,
 }

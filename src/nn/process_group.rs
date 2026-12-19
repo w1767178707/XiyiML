@@ -89,16 +89,44 @@ fn word(stream: &mut TcpStream) -> Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum Operation {
+    Broadcast,
+    Sum,
+    Gather,
+    ScatterSum,
+}
+
 impl CpuProcessGroup {
     /// Rank zero binds the address. Other ranks retry until the timeout.
     pub fn connect(addr: SocketAddr, rank: usize, world: usize, timeout: Duration) -> Result<Self> {
-        if !addr.ip().is_loopback() || world == 0 || rank >= world || timeout.is_zero() {
+        if !addr.ip().is_loopback() {
+            return Err(invalid("expected a loopback address"));
+        }
+        Self::connect_trusted(addr, rank, world, timeout)
+    }
+
+    /// Explicitly allow a non-loopback coordinator on an isolated, trusted
+    /// network. Plain TCP provides neither authentication nor encryption.
+    /// Use an authenticated tunnel or caller-managed connections where needed.
+    pub fn connect_trusted(
+        addr: SocketAddr,
+        rank: usize,
+        world: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
+        if addr.ip().is_unspecified()
+            || addr.ip().is_multicast()
+            || rank >= world
+            || timeout.is_zero()
+        {
             return Err(invalid(
-                "expected loopback, positive timeout and rank < world size",
+                "expected a specific coordinator address, positive timeout and rank < world size",
             ));
         }
         if rank == 0 {
-            return Self::from_listener(TcpListener::bind(addr)?, world, timeout);
+            return Self::from_trusted_listener(TcpListener::bind(addr)?, world, timeout);
         }
         let start = Instant::now();
         let stream = loop {
@@ -149,9 +177,23 @@ impl CpuProcessGroup {
 
     /// Construct rank zero from a bound loopback listener, including an OS-assigned port.
     pub fn from_listener(listener: TcpListener, world: usize, timeout: Duration) -> Result<Self> {
-        if !listener.local_addr()?.ip().is_loopback() || world == 0 || timeout.is_zero() {
+        if !listener.local_addr()?.ip().is_loopback() {
+            return Err(invalid("expected a loopback listener"));
+        }
+        Self::from_trusted_listener(listener, world, timeout)
+    }
+
+    /// Like [`Self::from_listener`], explicitly allowing a specific interface
+    /// on a trusted network. All accepted peers must be trusted by the caller.
+    pub fn from_trusted_listener(
+        listener: TcpListener,
+        world: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let ip = listener.local_addr()?.ip();
+        if ip.is_unspecified() || ip.is_multicast() || world == 0 || timeout.is_zero() {
             return Err(invalid(
-                "expected loopback, positive timeout and world size",
+                "expected a specific address, positive timeout and world size",
             ));
         }
         listener.set_nonblocking(true)?;
@@ -223,7 +265,7 @@ impl CpuProcessGroup {
         self.world
     }
 
-    fn exchange(&self, label: &str, mut bytes: Vec<u8>, sum: bool) -> Result<Vec<u8>> {
+    fn exchange(&self, label: &str, mut bytes: Vec<u8>, op: Operation) -> Result<Vec<u8>> {
         let mut guard = self
             .streams
             .lock()
@@ -231,13 +273,30 @@ impl CpuProcessGroup {
         let streams = guard
             .as_mut()
             .ok_or_else(|| invalid("CPU process group is closed"))?;
-        let mut header = vec![u8::from(sum)];
+        let broadcast = op == Operation::Broadcast;
+        let chunk = bytes.len();
+        let mut header = vec![op as u8];
         header.extend_from_slice(&(label.len() as u64).to_le_bytes());
-        header.extend_from_slice(&(if sum { bytes.len() as u64 } else { 0 }).to_le_bytes());
+        header.extend_from_slice(&(if broadcast { 0 } else { chunk as u64 }).to_le_bytes());
         header.extend_from_slice(label.as_bytes());
         let mut run = || -> Result<()> {
+            if op == Operation::ScatterSum && !(chunk / 8).is_multiple_of(self.world) {
+                return Err(invalid("reduce-scatter expects one equal chunk per rank"));
+            }
+            let response = match op {
+                Operation::Gather => chunk
+                    .checked_mul(self.world)
+                    .filter(|&n| n <= isize::MAX as usize)
+                    .ok_or_else(|| invalid("gather payload too large"))?,
+                Operation::ScatterSum => chunk / self.world,
+                _ => chunk,
+            };
             if self.rank == 0 {
-                for peer in streams.iter_mut() {
+                if op == Operation::Gather {
+                    bytes.resize(response, 0);
+                }
+                let mut incoming = Vec::new();
+                for (index, peer) in streams.iter_mut().enumerate() {
                     let mut fixed = [0; 17];
                     peer.read_exact(&mut fixed)?;
                     if fixed != header[..17] {
@@ -248,8 +307,11 @@ impl CpuProcessGroup {
                     if tag != label.as_bytes() {
                         return Err(invalid("CPU collective label mismatch"));
                     }
-                    if sum {
-                        let mut incoming = vec![0; bytes.len()];
+                    if op == Operation::Gather {
+                        let start = (index + 1) * chunk;
+                        peer.read_exact(&mut bytes[start..start + chunk])?;
+                    } else if !broadcast {
+                        incoming.resize(chunk, 0);
                         peer.read_exact(&mut incoming)?;
                         for (a, b) in bytes
                             .as_chunks_mut::<8>()
@@ -261,25 +323,32 @@ impl CpuProcessGroup {
                         }
                     }
                 }
-                for peer in streams.iter_mut() {
+                for (index, peer) in streams.iter_mut().enumerate() {
                     peer.write_all(&[1])?;
-                    if !sum {
+                    if broadcast {
                         peer.write_all(&(bytes.len() as u64).to_le_bytes())?;
                     }
-                    peer.write_all(&bytes)?;
+                    let start = if op == Operation::ScatterSum {
+                        (index + 1) * response
+                    } else {
+                        0
+                    };
+                    peer.write_all(&bytes[start..start + response])?;
                 }
+                bytes.truncate(response);
             } else {
                 let peer = &mut streams[0];
                 peer.write_all(&header)?;
-                if sum {
+                if !broadcast {
                     peer.write_all(&bytes)?;
+                    bytes.resize(response, 0);
                 }
                 let mut ack = [0];
                 peer.read_exact(&mut ack)?;
                 if ack != [1] {
                     return Err(invalid("CPU collective was rejected"));
                 }
-                if !sum {
+                if broadcast {
                     let length = usize::try_from(word(peer)?)
                         .map_err(|_| invalid("invalid size of broadcast state"))?;
                     if length > crate::safetensors::SafeTensorLimits::default().max_file_bytes {
@@ -309,20 +378,47 @@ impl CpuProcessGroup {
     }
 
     pub(crate) fn sum(&self, tag: &str, values: &[f64]) -> Result<Vec<f64>> {
+        self.numeric(tag, values, Operation::Sum)
+    }
+
+    /// Wait until every rank reaches the same tagged synchronization point.
+    pub fn barrier(&self, tag: &str) -> Result<()> {
+        self.sum(&format!("barrier/{tag}"), &[]).map(|_| ())
+    }
+
+    /// Broadcast the rank-zero values. Other ranks may supply an empty slice.
+    pub fn broadcast_f64(&self, tag: &str, values: &[f64]) -> Result<Vec<f64>> {
+        self.numeric(&format!("broadcast/{tag}"), values, Operation::Broadcast)
+    }
+
+    /// Concatenate equal-length contributions in rank order on all ranks.
+    pub fn all_gather(&self, tag: &str, values: &[f64]) -> Result<Vec<f64>> {
+        self.numeric(&format!("gather/{tag}"), values, Operation::Gather)
+    }
+
+    /// Sum in rank order and return only this rank's contiguous chunk.
+    /// The input length must be divisible by the world size.
+    pub fn reduce_scatter_sum(&self, tag: &str, values: &[f64]) -> Result<Vec<f64>> {
+        self.numeric(&format!("scatter/{tag}"), values, Operation::ScatterSum)
+    }
+
+    fn numeric(&self, tag: &str, values: &[f64], op: Operation) -> Result<Vec<f64>> {
         if self.world == 1 {
             return Ok(values.to_vec());
         }
-        let bytes = values.iter().flat_map(|x| x.to_le_bytes()).collect();
-        Ok(self
-            .exchange(tag, bytes, true)?
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|s| f64::from_le_bytes(*s))
-            .collect())
+        let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
+        for x in values {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        let bytes = self.exchange(tag, bytes, op)?;
+        let (words, extra) = bytes.as_chunks::<8>();
+        if !extra.is_empty() {
+            return Err(invalid("invalid numeric collective response"));
+        }
+        Ok(words.iter().map(|s| f64::from_le_bytes(*s)).collect())
     }
 
     pub(super) fn broadcast(&self, tag: &str, bytes: Vec<u8>) -> Result<Vec<u8>> {
-        self.exchange(tag, bytes, false)
+        self.exchange(tag, bytes, Operation::Broadcast)
     }
 }

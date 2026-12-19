@@ -41,9 +41,7 @@ pub struct Conv2d {
 }
 
 impl Conv2d {
-    /// PyTorch-compatible uniform initialization, weight layout `[out, in/groups, kh, kw]`.
-    pub fn new(config: Conv2dConfig, rng: &mut Rng) -> Result<Self> {
-        let c = config;
+    fn validate_config(c: Conv2dConfig) -> Result<()> {
         if c.in_channels == 0
             || c.out_channels == 0
             || c.groups == 0
@@ -57,6 +55,40 @@ impl Conv2d {
                 "invalid convolution dimensions, stride, dilation, or groups".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn from_weights(
+        config: Conv2dConfig,
+        weight: Tensor,
+        bias: Option<Tensor>,
+    ) -> Result<Self> {
+        Self::validate_config(config)?;
+        let c = config;
+        let [h, w] = c.kernel_size;
+        if weight.shape_ref() != [c.out_channels, c.in_channels / c.groups, h, w]
+            || !matches!(weight.dtype(), crate::DType::F32 | crate::DType::F64)
+            || bias.is_some() != c.bias
+            || bias.as_ref().is_some_and(|b| {
+                b.shape_ref() != [c.out_channels] || b.dtype() != weight.dtype() || !b.all_finite()
+            })
+            || !weight.all_finite()
+        {
+            return Err(Error::Format(
+                "expected finite, compatible convolution weights".into(),
+            ));
+        }
+        Ok(Self {
+            weight,
+            bias,
+            config,
+        })
+    }
+
+    /// PyTorch-compatible uniform initialization, weight layout `[out, in/groups, kh, kw]`.
+    pub fn new(config: Conv2dConfig, rng: &mut Rng) -> Result<Self> {
+        Self::validate_config(config)?;
+        let c = config;
         let fan_in = (c.in_channels / c.groups)
             .checked_mul(c.kernel_size[0])
             .and_then(|n| n.checked_mul(c.kernel_size[1]))

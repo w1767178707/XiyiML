@@ -182,10 +182,6 @@ impl GpuStdp {
         let trace_post = gpu.allocate(&post.shape()[1..])?;
         let pairs = gpu.allocate(if rule != 0 { &full[..] } else { &[] })?;
         let history = gpu.allocate(if rule == 2 { &full[..] } else { &[] })?;
-        let grid = |count: usize| {
-            let k = (count as u32).div_ceil(128);
-            [k.min(65535), k.div_ceil(65535)]
-        };
         let dummy = &gpu.0.dummy;
         let uniform = gpu.init(&args, Usage::UNIFORM);
         let pad = padded
@@ -195,7 +191,7 @@ impl GpuStdp {
                     &gpu.0.plasticity[3],
                     &uniform,
                     &[&pre.buffer, &dest.buffer],
-                    grid(dest.numel()),
+                    grid_128(dest.numel()),
                 )
             })
             .transpose()?;
@@ -209,13 +205,13 @@ impl GpuStdp {
                 state.map_or(dummy, |s| &s.trace_post.buffer),
                 &traces.buffer,
             ],
-            grid(frame),
+            grid_128(frame),
         )?;
         let (kernel, dispatch) = if self.conv.is_some() {
             let count = delta.numel() as u32;
             (2, [count.min(65535), count.div_ceil(65535)])
         } else {
-            (1, grid(delta.numel()))
+            (1, grid_128(delta.numel()))
         };
         let update = gpu.bind(
             &gpu.0.plasticity[kernel],

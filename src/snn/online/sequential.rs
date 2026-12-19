@@ -34,7 +34,7 @@ pub struct OtttOutput {
 
 impl Module for OnlineLif {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(self.cell.single_step_with_state(x, None)?.0)
+        Ok(self.sequence.cell().single_step_with_state(x, None)?.0)
     }
     fn forward_with_state(&self, x: &Tensor, _: &FunctionalState<'_>) -> Result<Tensor> {
         self.forward(x)
@@ -119,7 +119,8 @@ impl OtttSequential {
                         return Err(invalid("invalid frozen OTTT trace"));
                     }
                     let (spike, voltage) = no_grad(|| {
-                        cell.cell
+                        cell.sequence
+                            .cell()
                             .single_step_with_state(&output, previous.map(|p| &p.voltage))
                     })?;
                     finite(&voltage)?;
@@ -252,6 +253,10 @@ impl OtttSequential {
 }
 
 impl Module for OtttSequential {
+    fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        self.evaluation_graph()
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(self.sequence(x, None, None, 1)?.0)
     }

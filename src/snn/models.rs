@@ -10,42 +10,52 @@ use crate::{
     random::Rng,
 };
 
+// All branch wrappers store their registered children in the same Sequential.
+macro_rules! delegate_layer_state {
+    () => {
+        fn parameters(&self) -> Vec<Tensor> {
+            self.layers.parameters()
+        }
+        fn named_parameters(&self) -> Vec<(String, Tensor)> {
+            self.layers.named_parameters()
+        }
+        fn named_buffers(&self) -> Vec<(String, Tensor)> {
+            self.layers.named_buffers()
+        }
+        fn named_children(&self) -> Vec<(String, &dyn Module)> {
+            self.layers.named_children()
+        }
+        fn named_mode_states(&self) -> Vec<(String, bool)> {
+            self.layers.named_mode_states()
+        }
+        fn load_mode_states(&mut self, s: &[(String, bool)]) -> Result<()> {
+            self.layers.load_mode_states(s)
+        }
+        fn train(&mut self) {
+            self.layers.train()
+        }
+        fn eval(&mut self) {
+            self.layers.eval()
+        }
+        fn is_training(&self) -> bool {
+            self.layers.is_training()
+        }
+    };
+}
+
 macro_rules! impl_branch_module {
     ($name:ident) => {
         impl Module for $name {
+            fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+                self.graph()
+            }
             fn forward(&self, x: &Tensor) -> Result<Tensor> {
                 self.run(x, None)
             }
             fn forward_with_state(&self, x: &Tensor, s: &FunctionalState<'_>) -> Result<Tensor> {
                 self.run(x, Some(s))
             }
-            fn parameters(&self) -> Vec<Tensor> {
-                self.layers.parameters()
-            }
-            fn named_parameters(&self) -> Vec<(String, Tensor)> {
-                self.layers.named_parameters()
-            }
-            fn named_buffers(&self) -> Vec<(String, Tensor)> {
-                self.layers.named_buffers()
-            }
-            fn named_children(&self) -> Vec<(String, &dyn Module)> {
-                self.layers.named_children()
-            }
-            fn named_mode_states(&self) -> Vec<(String, bool)> {
-                self.layers.named_mode_states()
-            }
-            fn load_mode_states(&mut self, s: &[(String, bool)]) -> Result<()> {
-                self.layers.load_mode_states(s)
-            }
-            fn train(&mut self) {
-                self.layers.train()
-            }
-            fn eval(&mut self) {
-                self.layers.eval()
-            }
-            fn is_training(&self) -> bool {
-                self.layers.is_training()
-            }
+            delegate_layer_state!();
         }
     };
 }
@@ -56,8 +66,11 @@ pub use ottt_vgg::{OtttVggConfig, OtttVggLayout};
 mod transformer;
 mod vision;
 pub use residual::{Connection, ResNetConfig, ResNetDepth};
+pub(super) use transformer::attention_graph;
 pub use transformer::{SpikformerConfig, spike_attention, spiking_self_attention};
-pub use vision::{DgsDirection, SpikeDhs, SpikeDhsConfig};
+pub use vision::{
+    DgsControl, DgsDirection, FixedSpikeDhs, SpikeDhs, SpikeDhsConfig, SpikeDhsGraph,
+};
 pub use vision::{
     MasnnConfig, MsBlock, MsResNetConfig, QkAxis, qk_attention, spike_driven_self_attention,
 };
@@ -164,6 +177,17 @@ pub enum Readout {
     Mean,
 }
 impl Module for Readout {
+    fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        nn::ForwardGraph::build(|g, x| {
+            let x = g.expect_rank(x, 3)?;
+            match self {
+                Self::Mean => g.mean_dim(x, 1, false),
+                Self::Sequence => Ok(x),
+            }
+        })
+        .map(Some)
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         if x.ndim() != 3 || x.shape().contains(&0) || !x.dtype().is_floating() {
             return Err(invalid());
@@ -188,6 +212,17 @@ struct ImageInput {
     minimum: usize,
 }
 impl Module for ImageInput {
+    fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
+        nn::ForwardGraph::build(|g, x| {
+            let x = g.expect_rank(x, 5)?;
+            let x = g.expect_dim(x, 2, self.channels, Some(self.channels))?;
+            let min = self.side.unwrap_or(self.minimum);
+            let x = g.expect_dim(x, 3, min, self.side)?;
+            g.expect_dim(x, 4, min, self.side)
+        })
+        .map(Some)
+    }
+
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let dims = x.shape();
         if dims.len() != 5

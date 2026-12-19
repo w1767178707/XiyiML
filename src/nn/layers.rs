@@ -13,6 +13,33 @@ pub struct Linear {
 }
 
 impl Linear {
+    /// Own decoded inference tensors without initializing a second weight matrix.
+    pub(super) fn from_weights(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
+        let [out_features, in_features] = *weight.shape_ref().as_array::<2>().ok_or_else(|| {
+            Error::InvalidShape("expected [out_features, in_features] linear weight".into())
+        })?;
+        if in_features == 0
+            || out_features == 0
+            || !matches!(weight.dtype(), crate::DType::F32 | crate::DType::F64)
+            || bias
+                .as_ref()
+                .is_some_and(|b| b.shape_ref() != [out_features] || b.dtype() != weight.dtype())
+            || !weight.all_finite()
+            || bias.as_ref().is_some_and(|b| !b.all_finite())
+        {
+            return Err(Error::Format(
+                "expected finite, compatible linear weights".into(),
+            ));
+        }
+        Ok(Self {
+            weight,
+            bias,
+            in_features,
+            out_features,
+            packed: Default::default(),
+        })
+    }
+
     /// Expected length of the input's final axis.
     pub fn in_features(&self) -> usize {
         self.in_features

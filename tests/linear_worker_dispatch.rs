@@ -6,6 +6,35 @@ use xiyiml::{
 };
 
 #[test]
+fn wide_weight_gradients_refill_all_blocks_and_preserve_f64_seeds() -> Result<()> {
+    let (m, k, n) = (16, 33, 4097);
+    let layer = Linear::new(k, n, true, &mut Rng::new(15))?;
+    layer.to_dtype(DType::F32)?;
+    let x = Tensor::from_f32_values(
+        (0..m * k).map(|i| (i % 29) as f32 / 17. - 1.).collect(),
+        vec![m, k],
+    )?;
+    let y = layer.forward(&x)?;
+    let values = x.data();
+    for sign in [1., -1.] {
+        let seed: Vec<_> = (0..m * n)
+            .map(|i| sign * ((i % 47) as f64 / 13. - 2.))
+            .collect();
+        layer.weight.zero_grad();
+        y.backward_with_grad(&seed)?;
+        let dw = layer.weight.grad().unwrap();
+        assert_eq!(dw.len(), n * k);
+        for (j, &result) in dw.iter().enumerate() {
+            let expected = (0..m).fold(0., |sum, i| {
+                sum + seed[i * n + j / k] * values[i * k + j % k]
+            });
+            assert_eq!(result.to_bits(), expected.to_bits());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn medium_batched_forward_matches_one_thread_after_an_aliased_update() -> Result<()> {
     let (m, k, n) = (65, 129, 193);
     let input = Tensor::new_with_dtype(

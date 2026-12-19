@@ -64,11 +64,6 @@ pub struct GpuEmbedding {
     limit: Option<(f32, f32)>,
 }
 
-fn grid(n: usize) -> [u32; 2] {
-    let groups = (n as u32).div_ceil(128);
-    [groups.min(65535), groups.div_ceil(65535)]
-}
-
 impl GpuEmbedding {
     pub fn from_cpu(gpu: &Gpu, layer: &Embedding) -> Result<Self> {
         let options = layer.options();
@@ -185,7 +180,7 @@ impl GpuEmbedding {
                     &ops[2],
                     &params,
                     &[&ids.buffer, &links.buffer, &self.weight.buffer],
-                    grid(ids.numel()),
+                    grid_128(ids.numel()),
                 )?;
             }
             gpu.dispatch(
@@ -193,7 +188,7 @@ impl GpuEmbedding {
                 &ops[0],
                 &params,
                 &[&ids.buffer, &self.weight.buffer, &output.buffer],
-                grid(output.numel()),
+                grid_128(output.numel()),
             )
         })?;
         Ok(output)
@@ -223,7 +218,7 @@ impl GpuEmbedding {
                     &ops[3],
                     &params,
                     &[&ids.buffer, &links.buffer, &self.weight.buffer],
-                    grid(extra),
+                    grid_128(extra),
                 )?;
             }
             gpu.dispatch(
@@ -231,7 +226,7 @@ impl GpuEmbedding {
                 &ops[4],
                 &params,
                 &[&links.buffer, &dy.buffer, &grad.buffer],
-                grid(grad.numel()),
+                grid_128(grad.numel()),
             )
         })?;
         Ok(grad)

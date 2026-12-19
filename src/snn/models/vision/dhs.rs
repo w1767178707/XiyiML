@@ -1,6 +1,8 @@
 use super::*;
 use nn::ModuleExt;
 
+const RESOLUTIONS: [usize; 8] = [32, 32, 16, 16, 16, 8, 8, 8];
+
 fn spike(alpha: f64) -> Result<SpikingLayer> {
     Cell {
         kind: CellKind::Lif {
@@ -33,12 +35,13 @@ impl DgsDirection {
     }
 }
 
+/// The learned three-way softmax for one active DGS search group.
 #[derive(Debug, Clone)]
-struct Control {
+pub struct DgsControl {
     logits: Tensor,
     stage: Tensor,
 }
-impl Module for Control {
+impl Module for DgsControl {
     fn parameters(&self) -> Vec<Tensor> {
         vec![self.logits.clone()]
     }
@@ -60,7 +63,7 @@ impl Module for Control {
 struct Group {
     name: String,
     paths: [[String; 2]; 3],
-    control: Control,
+    control: DgsControl,
     pair: bool,
 }
 
@@ -155,7 +158,157 @@ pub struct SpikeDhs {
     split: Option<usize>,
     config: Option<SpikeDhsConfig>,
 }
+
+/// Captures the current surrogate slopes and borrows active branch parameters.
+#[derive(Debug)]
+pub struct SpikeDhsGraph<'a> {
+    net: &'a SpikeDhs,
+    input: Input,
+    downsample: SeqToAnn<nn::MaxPool2d>,
+    spikes: Vec<Vec<SpikingLayer>>,
+}
+
+/// Main classifier snapshot outside a search stage.
+pub type FixedSpikeDhs<'a> = SpikeDhsGraph<'a>;
+
+impl SpikeDhsGraph<'_> {
+    /// Main classifier. Inactive branches and the auxiliary head are excluded.
+    pub fn graph<'a>(&'a self) -> Result<nn::ForwardGraph<'a>> {
+        self.build(false)
+    }
+
+    /// Both classifier heads in training mode. Output order is main, auxiliary.
+    pub fn graph_with_aux(&self) -> Result<nn::ForwardGraph<'_>> {
+        if !self.net.is_training() {
+            return Err(Error::InvalidArgument(
+                "auxiliary head requires training mode".into(),
+            ));
+        }
+        self.build(true)
+    }
+
+    fn build<'a>(&'a self, aux: bool) -> Result<nn::ForwardGraph<'a>> {
+        let layers = &self.net.layers;
+        nn::ForwardGraph::build_multi(1, |g, inputs| {
+            let x = g.apply(inputs[0], &self.input)?;
+            // DGS controls read only their own logits. Share one scalar
+            // placeholder across all groups, without any input gradient.
+            let control_input = if self.spikes[0].len() == 3 {
+                let flat = g.reshape(x, &[-1])?;
+                let scalar = g.select(flat, 0, 0)?;
+                Some(g.detach(scalar)?)
+            } else {
+                None
+            };
+            let group = |g: &mut nn::ForwardGraph<'a>, index: usize, x, y| {
+                let block = &self.net.groups[index];
+                let cells = &self.spikes[index];
+                let weights = control_input
+                    .map(|input| g.apply_child(input, layers, &block.name))
+                    .transpose()?;
+                let mut sum = None;
+                for (i, cell) in cells.iter().enumerate() {
+                    let paths = &block.paths[if weights.is_some() { i } else { 1 }];
+                    let mut z = g.apply_child(x, layers, &paths[0])?;
+                    if let Some(y) = y {
+                        let right = g.apply_child(y, layers, &paths[1])?;
+                        z = g.add(z, right)?;
+                    }
+                    let mut z = g.apply(z, cell)?;
+                    if let Some(w) = weights {
+                        let weight = g.select(w, 0, i as isize)?;
+                        z = g.mul(z, weight)?;
+                    }
+                    sum = Some(if let Some(prev) = sum {
+                        g.add(prev, z)?
+                    } else {
+                        z
+                    });
+                }
+                sum.ok_or_else(invalid)
+            };
+            let mut u = group(g, 0, x, None)?;
+            let mut v = u;
+            let mut auxiliary = None;
+            let (mut hu, mut hv) = (32, 32);
+            for (i, size) in RESOLUTIONS.into_iter().enumerate() {
+                let mut resize = |x, h| {
+                    if h == size {
+                        return Ok(x);
+                    }
+                    // Every change is an exact factor of two. Nearest samples
+                    // (2*i,2*j), identical to a stride-two 1x1 pooling window.
+                    if h != size * 2 {
+                        return Err(invalid());
+                    }
+                    g.apply(x, &self.downsample)
+                };
+                let a = resize(u, hu)?;
+                let b = resize(v, hv)?;
+                let p = group(g, 1 + 3 * i, a, Some(b))?;
+                let q = group(g, 2 + 3 * i, a, Some(b))?;
+                let r = group(g, 3 + 3 * i, p, Some(q))?;
+                u = v;
+                let pq = g.concat(p, q, 2)?;
+                v = g.concat(pq, r, 2)?;
+                if aux && i == 5 {
+                    auxiliary = Some(g.apply_child(v, layers, "aux")?);
+                }
+                (hu, hv) = (hv, size);
+            }
+            let mut outputs = vec![g.apply_child(v, layers, "head")?];
+            outputs.extend(auxiliary);
+            Ok(outputs)
+        })
+    }
+}
+
 impl SpikeDhs {
+    /// Snapshot the current fixed classifier. Finish any active DGS stage
+    /// first. Recreate the snapshot after changing slopes or loading weights.
+    pub fn fixed_classifier(&self) -> Result<FixedSpikeDhs<'_>> {
+        self.snapshot(false)
+    }
+
+    /// Capture a DGS training stage. Rebuild after each stage transition.
+    /// Weights and logits remain trainable through the returned graph.
+    pub fn search_classifier(&self) -> Result<SpikeDhsGraph<'_>> {
+        self.snapshot(true)
+    }
+
+    fn snapshot(&self, search: bool) -> Result<SpikeDhsGraph<'_>> {
+        let cfg = self.config.ok_or_else(invalid)?;
+        let mut spikes = Vec::with_capacity(self.groups.len());
+        for group in &self.groups {
+            let stage = group.control.stage.data();
+            if stage[1] != f64::from(search) || !stage[0].is_finite() || stage[0] < 0.2 - 1e-5 {
+                return Err(Error::InvalidArgument(
+                    "DGS stage does not match the requested classifier".into(),
+                ));
+            }
+            let alpha = stage[0];
+            spikes.push(if search {
+                vec![
+                    spike((alpha - 0.2).max(f64::EPSILON))?,
+                    spike(alpha)?,
+                    spike(alpha + 0.2)?,
+                ]
+            } else {
+                vec![spike(alpha)?]
+            });
+        }
+        Ok(SpikeDhsGraph {
+            net: self,
+            downsample: SeqToAnn::new(nn::MaxPool2d::new([1; 2], [2; 2], [0; 2])?),
+            input: Input {
+                channels: cfg.in_channels,
+                steps: cfg.steps,
+                size: Some([32; 2]),
+            },
+            spikes,
+        })
+    }
+
     pub fn stem(input: usize, output: usize, rng: &mut Rng) -> Result<Self> {
         let mut net = Self {
             layers: Sequential::new(),
@@ -189,7 +342,7 @@ impl SpikeDhs {
         if let Some(right) = right {
             product(&[right, out, 9])?;
         }
-        let control = Control {
+        let control = DgsControl {
             logits: Tensor::parameter(vec![0.001; 3], [3])?,
             stage: Tensor::new(vec![3., 0.], [2])?,
         };
@@ -351,7 +504,7 @@ impl SpikeDhs {
         let mut u = self.group(0, &x, None, state)?;
         let mut v = u.clone();
         let mut auxiliary = None;
-        for (i, size) in [32, 32, 16, 16, 16, 8, 8, 8].into_iter().enumerate() {
+        for (i, size) in RESOLUTIONS.into_iter().enumerate() {
             let a = resize(&u, size)?;
             let b = resize(&v, size)?;
             let p = self.group(1 + 3 * i, &a, Some(&b), state)?;
@@ -388,31 +541,5 @@ impl Module for SpikeDhs {
     fn forward_with_state(&self, x: &Tensor, s: &FunctionalState<'_>) -> Result<Tensor> {
         Ok(self.run(x, Some(s), false)?.0)
     }
-    fn parameters(&self) -> Vec<Tensor> {
-        self.layers.parameters()
-    }
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.layers.named_parameters()
-    }
-    fn named_buffers(&self) -> Vec<(String, Tensor)> {
-        self.layers.named_buffers()
-    }
-    fn named_children(&self) -> Vec<(String, &dyn Module)> {
-        self.layers.named_children()
-    }
-    fn named_mode_states(&self) -> Vec<(String, bool)> {
-        self.layers.named_mode_states()
-    }
-    fn load_mode_states(&mut self, s: &[(String, bool)]) -> Result<()> {
-        self.layers.load_mode_states(s)
-    }
-    fn train(&mut self) {
-        self.layers.train()
-    }
-    fn eval(&mut self) {
-        self.layers.eval()
-    }
-    fn is_training(&self) -> bool {
-        self.layers.is_training()
-    }
+    delegate_layer_state!();
 }

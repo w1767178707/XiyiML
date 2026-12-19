@@ -251,6 +251,38 @@ fn new_optimizers_and_dynamic_group_momentum_match_native_pytorch_every_update()
     }
     Ok(())
 }
+#[test]
+fn momentum_bounds_must_each_match_the_group_count() -> Result<()> {
+    let optimizer = Adam::new(vec![Tensor::parameter(vec![1.], [1])?], 0.1)?;
+    // The concatenation has the expected length and describes valid bounds,
+    // but one of the two ranges is missing.
+    let values = [0.7, 0.9];
+    for (low, high) in [(&values[..], &[][..]), (&[][..], &values[..])] {
+        assert!(
+            LrScheduler::one_cycle_groups_with_momentum(
+                &optimizer,
+                &[0.1],
+                OneCycleConfig::new(10),
+                low,
+                high,
+            )
+            .is_err()
+        );
+        assert!(
+            LrScheduler::cyclic_groups_with_momentum(
+                &optimizer,
+                &[0.01],
+                &[0.1],
+                CyclicConfig::new(3),
+                low,
+                high,
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+
 fn make_schedule(name: &str, optimizer: &impl Optimizer) -> Result<LrScheduler> {
     let base = [0.7, 0.6];
     let max = [0.95, 0.9];

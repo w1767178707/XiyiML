@@ -118,6 +118,9 @@ fn validate(layers: &[&Linear]) -> Result<()> {
 }
 
 impl GpuMlp {
+    pub(super) fn parameter_pairs(&self) -> impl Iterator<Item = (&GpuTensor, Option<&GpuTensor>)> {
+        self.layers.iter().map(|l| (&l.weight, l.bias.as_ref()))
+    }
     /// Capture weights, biases and their trainable flags. Tied storage is rejected.
     pub fn from_cpu(gpu: &Gpu, layers: &[&Linear]) -> Result<Self> {
         validate(layers)?;
@@ -537,7 +540,6 @@ impl Plan {
                 ops,
             });
         };
-        let cols = x.shape[1];
         let target = if let Some((_, Some(buffer))) = resident {
             GpuTensor {
                 gpu: gpu.clone(),
@@ -550,22 +552,9 @@ impl Plan {
         } else {
             gpu.allocate(x.shape())?
         };
-        let mut gradient = gpu.allocate(x.shape())?;
-        let losses = gpu.allocate(&[rows])?;
-        let result = gpu.allocate(&[])?;
+        let (result, mut gradient, objective) = x.prepare_objective(&target.buffer, classes)?;
+        ops.extend(objective);
         let rows = rows as u32;
-        ops.push(gpu.prepare(
-            &gpu.0.objective,
-            &[rows, cols as u32, classes as u32, 0],
-            &[&x.buffer, &target.buffer, &gradient.buffer, &losses.buffer],
-            [rows.div_ceil(128), 1],
-        )?);
-        ops.push(gpu.prepare(
-            &gpu.0.reduce,
-            &[rows],
-            &[&losses.buffer, &result.buffer],
-            [1, 1],
-        )?);
         let first = layers
             .iter()
             .position(|l| l.train_weight || l.train_bias)
@@ -626,6 +615,54 @@ impl Plan {
 }
 
 impl GpuTensor {
+    /// Shared by cached MLP plans and graph loss seeds. Classification and
+    /// narrow regression keep the per-row path and its reduction order.
+    pub(super) fn prepare_objective(
+        &self,
+        labels: &Buffer,
+        classes: bool,
+    ) -> Result<(Self, Self, [Dispatch; 2])> {
+        let gpu = &self.gpu;
+        let [rows, cols] = self.matrix()?.map(|v| v as u32);
+        let n = rows * cols;
+        let (pipeline, count, grid) =
+            if !classes && ((cols >= 32 && n >= 128) || rows.div_ceil(128) > 65535) {
+                let blocks = n.div_ceil(256);
+                (
+                    &gpu.0.mse,
+                    blocks,
+                    [blocks.min(65535), blocks.div_ceil(65535)],
+                )
+            } else {
+                (&gpu.0.objective, rows, [rows.div_ceil(128), 1])
+            };
+        let gradient = gpu.allocate(self.shape())?;
+        let partial = gpu.allocate(&[count as usize])?;
+        let loss = gpu.allocate(&[])?;
+        let seed = gpu.prepare(
+            pipeline,
+            &[rows, cols, classes as u32, count],
+            &[&self.buffer, labels, &gradient.buffer, &partial.buffer],
+            grid,
+        )?;
+        let reduce = if classes {
+            gpu.prepare(
+                &gpu.0.reduce,
+                &[count],
+                &[&partial.buffer, &loss.buffer],
+                [1, 1],
+            )?
+        } else {
+            gpu.prepare(
+                &gpu.0.regression[2],
+                &[n, 0, 0, count],
+                &[&self.buffer, labels, &loss.buffer, &partial.buffer],
+                [1, 1],
+            )?
+        };
+        Ok((loss, gradient, [seed, reduce]))
+    }
+
     pub(super) fn collect_losses(
         &self,
         opt: Update<'_>,

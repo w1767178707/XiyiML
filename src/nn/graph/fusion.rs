@@ -5,8 +5,53 @@ use crate::{
 };
 
 impl ForwardGraph<'_> {
+    // Match only a private sub -> square -> flatten -> mean chain. In
+    // particular, exported residuals and broadcast subtraction keep their
+    // original evaluation and reduction semantics.
+    pub(super) fn try_mse(
+        &self,
+        index: usize,
+        uses: &[usize],
+        tape: &[Tensor],
+    ) -> Option<Result<(Tensor, usize)>> {
+        use GraphFunction::{Mean, Reshape, Square};
+        use GraphOp::Function;
+        let [
+            (a, Some(b), _),
+            (i, _, Function(Square)),
+            (j, _, Function(Reshape(shape))),
+            (k, _, Function(Mean(0 | -1, false))),
+        ] = self.ops.get(index..index + 4)?
+        else {
+            return None;
+        };
+        let slot = self.inputs + index;
+        if [*i, *j, *k] != [slot, slot + 1, slot + 2]
+            || shape.as_slice() != [-1]
+            || uses[slot..slot + 3] != [1; 3]
+        {
+            return None;
+        }
+        let (x, y) = (&tape[*a], &tape[*b]);
+        if x.numel() == 0
+            || x.shape_ref() != y.shape_ref()
+            || x.dtype() != y.dtype()
+            || !matches!(x.dtype(), DType::F32 | DType::F64)
+        {
+            return None;
+        }
+        // An explicit loss rejects non-finite arguments. Let the original
+        // arithmetic propagate them unchanged instead.
+        crate::loss::mse(x, y).ok().map(|v| Ok((v, 4)))
+    }
+
     pub(super) fn consumers(&self) -> Vec<usize> {
-        let mut uses = vec![0; self.ops.len() + 1];
+        let mut uses = vec![0; self.ops.len() + self.inputs];
+        // An exported value escapes a fused region, even if it also has
+        // exactly one consumer inside that region.
+        for &slot in self.outputs.iter().chain(self.state_indices()) {
+            uses[slot] += 1;
+        }
         for (a, b, op) in &self.ops {
             uses[*a] += 1;
             if let Some(i) = b {
@@ -37,16 +82,17 @@ impl ForwardGraph<'_> {
         }
         let x = &tape[self.ops[index].0];
         let (a, b, next) = self.ops.get(index + 1)?;
-        if *a == index + 1 {
+        let slot = self.inputs + index;
+        if *a == slot {
             match next {
                 GraphOp::Layer(_, act)
                     if act.is::<Relu>()
                         && !crate::is_grad_enabled()
                         && (any.is::<Linear>() || any.is::<Conv2d>()) =>
                 {
-                    if uses[index + 2] == 1
+                    if uses[slot + 1] == 1
                         && let Some((i, _, GraphOp::Layer(_, last))) = self.ops.get(index + 2)
-                        && *i == index + 2
+                        && *i == slot + 1
                         && let Some(result) = Linear::try_feed_forward(x, any, *last)
                     {
                         return Some(result.map(|v| (v, 3)));
@@ -81,11 +127,11 @@ impl ForwardGraph<'_> {
             }
         };
         let matched = |v: &&Tensor| v.dtype() == x.dtype() && v.shape_ref() == x.shape_ref();
-        let value = other(index + 1, *a, *b).filter(matched)?;
-        let residual = if uses[index + 2] == 1
+        let value = other(slot, *a, *b).filter(matched)?;
+        let residual = if uses[slot + 1] == 1
             && let Some((a, b, GraphOp::Function(GraphFunction::Add))) = self.ops.get(index + 2)
         {
-            other(index + 2, *a, *b).filter(matched)
+            other(slot + 1, *a, *b).filter(matched)
         } else {
             None
         };
