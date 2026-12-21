@@ -464,6 +464,123 @@ impl Gpu {
         self.attention_vjp_strided([query, key, value], Some(mask), grad, options, 1)
     }
 
+    fn attention_dual_kernels(&self) -> Result<&[ComputePipeline; 2]> {
+        self.cached_program(
+            &self.0.attention_tangent,
+            ["scores", "softmax_pullback"],
+            &[("directional", 1.)],
+            include_str!("attention_grad.wgsl"),
+        )
+    }
+
+    /// Last-axis softmax VJP and its directional derivative in one reduction.
+    pub(super) fn softmax_dual_vjp(
+        &self,
+        [p, dp]: [&GpuTensor; 2],
+        [g, dg]: [&GpuTensor; 2],
+        scale: f32,
+    ) -> Result<(GpuTensor, GpuTensor)> {
+        let shape = p.shape();
+        if [dp, g, dg].iter().any(|v| v.shape() != shape) {
+            return Err(invalid("softmax derivative shape mismatch"));
+        }
+        let width = *shape
+            .last()
+            .ok_or_else(|| invalid("expected a softmax dimension"))?;
+        let rows = (p.numel() / width) as u32;
+        let out = self.allocate(shape)?;
+        let dout = self.allocate(shape)?;
+        let mut params = [0u32; 16];
+        params[0] = rows;
+        params[1] = width as u32;
+        params[4] = scale.to_bits();
+        let kernels = self.attention_dual_kernels()?;
+        self.record(|enc| {
+            self.dispatch(
+                enc,
+                &kernels[1],
+                &params,
+                &[
+                    &out.buffer,
+                    &dout.buffer,
+                    &p.buffer,
+                    &dp.buffer,
+                    &g.buffer,
+                    &dg.buffer,
+                ],
+                [rows.min(65535), rows.div_ceil(65535)],
+            )
+        })?;
+        Ok((out, dout))
+    }
+
+    /// Score and probability tangent in the same layout as the reverse kernel.
+    /// Retain both matrices for the graph's subsequent adjoint sweep.
+    pub(super) fn attention_probability_jvp(
+        &self,
+        [q, k, v]: [&GpuTensor; 3],
+        [dq, dk]: [&GpuTensor; 2],
+        mask: Option<&GpuTensor>,
+        options: AttentionOptions,
+    ) -> Result<(GpuTensor, GpuTensor, f32)> {
+        let mut layout = self.attention_layout(q, k, v, options)?;
+        let strides = layout.mask_strides(mask)?;
+        let Layout {
+            mut shape,
+            offsets,
+            params,
+            heads,
+        } = layout;
+        let [m, n, d, w, scale, diag, _, indirect] = params;
+        *shape.last_mut().unwrap() = n as usize;
+        let p = self.allocate(&shape)?;
+        let dp = self.allocate(&shape)?;
+        let indices = (!offsets.is_empty()).then(|| self.init(&offsets, Usage::STORAGE));
+        let idx = indices.as_ref().unwrap_or(&self.0.dummy);
+        let bias = mask.map_or(&self.0.dummy, |t| &t.buffer);
+        let scores = self.attention_dual_kernels()?;
+        self.record(|enc| {
+            let mut run = |pipeline: &ComputePipeline, tiles: u32, buffers: &[&Buffer]| {
+                let total = tiles
+                    .checked_mul(heads)
+                    .ok_or_else(|| invalid("attention tangent grid overflow"))?;
+                self.dispatch(
+                    enc,
+                    pipeline,
+                    &[
+                        m,
+                        n,
+                        d,
+                        w,
+                        scale,
+                        diag,
+                        indirect,
+                        heads,
+                        0,
+                        m,
+                        tiles,
+                        1,
+                        strides[0],
+                        strides[1],
+                        strides[2],
+                        u32::from(mask.is_some()),
+                    ],
+                    buffers,
+                    [total.min(65535), total.div_ceil(65535)],
+                )
+            };
+            run(
+                &scores[0],
+                m.div_ceil(32) * n.div_ceil(32),
+                &[
+                    &p.buffer, &dp.buffer, idx, &q.buffer, &k.buffer, &dk.buffer, &dq.buffer, bias,
+                ],
+            )?;
+            run(&self.0.attention_grad[1][0], m, &[&p.buffer, &dp.buffer])
+        })?;
+        Ok((p, dp, f32::from_bits(scale)))
+    }
+
     fn attention_vjp_strided(
         &self,
         [query, key, value]: [&GpuTensor; 3],

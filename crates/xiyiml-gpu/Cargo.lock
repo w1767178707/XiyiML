@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "xiyiml"
-version = "0.1.5-alpha"
+version = "0.1.6-alpha"
 dependencies = [
  "xiyiml-cpu-ann",
  "xiyiml-cpu-snn",
@@ -1001,32 +1001,32 @@ dependencies = [
 
 [[package]]
 name = "xiyiml-core"
-version = "0.1.5-alpha"
+version = "0.1.6-alpha"
 
 [[package]]
 name = "xiyiml-cpu-ann"
-version = "0.1.5-alpha"
+version = "0.1.6-alpha"
 dependencies = [
  "xiyiml-core",
 ]
 
 [[package]]
 name = "xiyiml-cpu-snn"
-version = "0.1.5-alpha"
+version = "0.1.6-alpha"
 dependencies = [
  "xiyiml-cpu-ann",
 ]
 
 [[package]]
 name = "xiyiml-datasets"
-version = "0.1.5-alpha"
+version = "0.1.6-alpha"
 dependencies = [
  "xiyiml-cpu-ann",
 ]
 
 [[package]]
 name = "xiyiml-gpu"
-version = "0.1.5-alpha"
+version = "0.1.6-alpha"
 dependencies = [
  "bytemuck",
  "pollster",

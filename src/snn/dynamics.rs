@@ -1,9 +1,11 @@
 //! Continuous dynamics use physical time per frame. Inputs are held constant within a frame.
+mod hh;
 mod scalar;
 mod sequence;
 use super::{Neuron, Surrogate};
 use crate::{Error, Result, Tensor};
 pub use scalar::Scalar;
+pub(in crate::snn) use scalar::{Arena, Dual, Symbol};
 use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,17 +63,26 @@ pub(super) fn integrate<M: Model<N>, S: Scalar, const N: usize>(
     dt: f64,
     solver: Solver,
 ) -> [S; N] {
+    integrate_with(x, dt, solver, |state| model.derivatives(state, drive))
+}
+
+fn integrate_with<S: Scalar, const N: usize>(
+    x: [S; N],
+    dt: f64,
+    solver: Solver,
+    mut derivative: impl FnMut([S; N]) -> [S; N],
+) -> [S; N] {
     let add = |k: [S; N], h: f64| std::array::from_fn(|i| x[i] + k[i] * h);
-    let k1 = model.derivatives(x, drive);
+    let k1 = derivative(x);
     if solver == Solver::Euler {
         return add(k1, dt);
     }
-    let k2 = model.derivatives(add(k1, dt * 0.5), drive);
+    let k2 = derivative(add(k1, dt * 0.5));
     if solver == Solver::Midpoint {
         return add(k2, dt);
     }
-    let k3 = model.derivatives(add(k2, dt * 0.5), drive);
-    let k4 = model.derivatives(add(k3, dt), drive);
+    let k3 = derivative(add(k2, dt * 0.5));
+    let k4 = derivative(add(k3, dt));
     std::array::from_fn(|i| x[i] + (k1[i] + k2[i] * 2. + k3[i] * 2. + k4[i]) * (dt / 6.))
 }
 

@@ -76,7 +76,7 @@ impl<'a> PoolOp<'a> {
         Ok(None)
     }
 
-    fn standard(layer: &nn::PoolNd) -> Result<Self> {
+    pub(super) fn standard(layer: &nn::PoolNd) -> Result<Self> {
         let c = layer.config();
         Self::window(
             c,
@@ -132,7 +132,7 @@ impl<'a> PoolOp<'a> {
         })
     }
 
-    fn adaptive(layer: &nn::AdaptivePoolNd) -> Result<Self> {
+    pub(super) fn adaptive(layer: &nn::AdaptivePoolNd) -> Result<Self> {
         let mut words = [0; 24];
         words[3] = ADAPTIVE | u32::from(layer.is_max());
         words[4..7].copy_from_slice(&dimensions(layer.output_size(), 1)?);
@@ -201,6 +201,21 @@ impl<'a> PoolOp<'a> {
         Ok((p, shape, partition))
     }
 
+    pub(super) fn jvp(&self, x: &GpuTensor, dx: &GpuTensor) -> Result<GpuTensor> {
+        if let Some(layer) = &self.fractional {
+            return layer.jvp(dx);
+        }
+        if self.words[3] & LP != 0 {
+            return Err(invalid("Lp pooling has no graph HVP rule"));
+        }
+        if self.words[3] & MAXIMUM == 0 {
+            return self.run(&x.gpu, dx, None);
+        }
+        let (params, shape, _) = self.layout(x.shape())?;
+        let uniform = x.gpu.init(&params, Usage::UNIFORM);
+        max_jvp(&uniform, &x.buffer, dx, &x.gpu.0.dummy, &shape)
+    }
+
     pub(super) fn run(
         &self,
         gpu: &Gpu,
@@ -264,6 +279,27 @@ impl<'a> PoolOp<'a> {
             Ok(out)
         })
     }
+}
+
+fn max_jvp(
+    uniform: &Buffer,
+    primal: &Buffer,
+    dx: &GpuTensor,
+    indices: &Buffer,
+    shape: &[usize],
+) -> Result<GpuTensor> {
+    let gpu = &dx.gpu;
+    let dy = gpu.allocate(shape)?;
+    gpu.record(|enc| {
+        gpu.bind(
+            &gpu.0.pooling[6],
+            uniform,
+            &[&dy.buffer, primal, &dx.buffer, indices],
+            grid_128(dy.numel()),
+        )?
+        .encode(enc);
+        Ok(dy)
+    })
 }
 
 macro_rules! pool_api {

@@ -3,10 +3,10 @@ struct Params {
     kind:u32, fill:f32, reverse:u32, start:i32, extent:i32, left:i32,
 }
 @group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage,read> x:array<f32>;
-@group(0) @binding(2) var<storage,read_write> y:array<f32>;
+@group(0) @binding(1) var<storage,read> x:array<PadReal>;
+@group(0) @binding(2) var<storage,read_write> y:array<PadReal>;
 
-fn at(base:u32, j:i32)->f32 {
+fn at(base:u32, j:i32)->PadReal {
     if j<0 || j>=i32(p.src) {return 0.;}
     return x[base+u32(j)*p.stride];
 }
@@ -27,7 +27,7 @@ fn pad_axis(@builtin(global_invocation_id) id:vec3u){
                 case 1u: {t=select(2*n-2-t,-t,t<0);}
                 case 2u: {t=clamp(t,0,n-1);}
                 case 3u: {t=select(t-n,t+n,t<0);}
-                default: {y[i]=p.fill;return;}
+                default: {y[i]=PadReal(p.fill);return;}
             }
         }
         y[i]=at(base,t+p.start);
@@ -37,7 +37,7 @@ fn pad_axis(@builtin(global_invocation_id) id:vec3u){
     let j=coord-p.start;
     if j<0 || j>=n {y[i]=0.;return;}
     let q=j+p.left;
-    var sum=0.;
+    var sum:PadReal=0.;
     switch p.kind {
         case 1u: {
             if j>0 {sum+=at(base,p.left-j);}

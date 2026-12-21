@@ -37,39 +37,7 @@ impl Convolution {
     }
 
     fn configured<const D: usize>(gpu: &Gpu, l: &ConfiguredConv<D>) -> Result<Self> {
-        let options = l.options();
-        let pairs = l.padding_pairs()?;
-        let shape = l.weight.shape();
-        let mut cfg = ConvNdConfig::new(shape[1] * options.groups, shape[0], shape[2..].to_vec());
-        cfg.stride = options.stride.to_vec();
-        cfg.dilation = options.dilation.to_vec();
-        cfg.groups = options.groups;
-        cfg.bias = l.bias.is_some();
-        // Symmetric zero padding can be folded into the regular convolution kernel.
-        let padding = if pairs.iter().all(|p| *p == [0, 0]) {
-            None
-        } else if options.padding_mode == ConvPaddingMode::Zeros
-            && pairs.iter().all(|[a, b]| a == b)
-        {
-            cfg.padding = pairs.iter().map(|p| p[0]).collect();
-            None
-        } else {
-            let mode = match options.padding_mode {
-                ConvPaddingMode::Zeros => PaddingMode::Constant(0.),
-                ConvPaddingMode::Reflect => PaddingMode::Reflect,
-                ConvPaddingMode::Replicate => PaddingMode::Replicate,
-                ConvPaddingMode::Circular => PaddingMode::Circular,
-            };
-            Some((
-                pairs
-                    .into_iter()
-                    .rev()
-                    .flatten()
-                    .map(|v| v as isize)
-                    .collect(),
-                mode,
-            ))
-        };
+        let (cfg, padding) = configured_spec(l)?;
         let layer = GpuConv2d::from_tensors(
             &cfg,
             gpu.upload(&l.weight)?,
@@ -133,4 +101,42 @@ impl Convolution {
         let dx = dx.map(|g| x.pad_vjp(pad, *mode, &g)).transpose()?;
         Ok((dx, dw, db))
     }
+}
+
+pub(crate) type Border = Option<(Vec<isize>, PaddingMode)>;
+pub(crate) fn configured_spec<const D: usize>(
+    l: &ConfiguredConv<D>,
+) -> Result<(ConvNdConfig, Border)> {
+    let options = l.options();
+    let pairs = l.padding_pairs()?;
+    let shape = l.weight.shape();
+    let mut cfg = ConvNdConfig::new(shape[1] * options.groups, shape[0], shape[2..].to_vec());
+    cfg.stride = options.stride.to_vec();
+    cfg.dilation = options.dilation.to_vec();
+    cfg.groups = options.groups;
+    cfg.bias = l.bias.is_some();
+    // Symmetric zero padding can be folded into the regular convolution kernel.
+    let padding = if pairs.iter().all(|p| *p == [0, 0]) {
+        None
+    } else if options.padding_mode == ConvPaddingMode::Zeros && pairs.iter().all(|[a, b]| a == b) {
+        cfg.padding = pairs.iter().map(|p| p[0]).collect();
+        None
+    } else {
+        let mode = match options.padding_mode {
+            ConvPaddingMode::Zeros => PaddingMode::Constant(0.),
+            ConvPaddingMode::Reflect => PaddingMode::Reflect,
+            ConvPaddingMode::Replicate => PaddingMode::Replicate,
+            ConvPaddingMode::Circular => PaddingMode::Circular,
+        };
+        Some((
+            pairs
+                .into_iter()
+                .rev()
+                .flatten()
+                .map(|v| v as isize)
+                .collect(),
+            mode,
+        ))
+    };
+    Ok((cfg, padding))
 }

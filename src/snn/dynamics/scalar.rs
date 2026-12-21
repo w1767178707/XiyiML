@@ -77,11 +77,11 @@ impl Scalar for f64 {
 // Four state variables plus at most three input channels. Derivatives are
 // local to one frame; the time dimension is traversed in reverse.
 #[derive(Clone, Copy)]
-pub(super) struct Dual {
+pub(in crate::snn) struct Dual<const P: usize = 7> {
     pub value: f64,
-    pub partials: [f64; 7],
+    pub partials: [f64; P],
 }
-impl Dual {
+impl<const P: usize> Dual<P> {
     pub fn variable(value: f64, index: usize) -> Self {
         let mut s = Self::constant(value);
         s.partials[index] = 1.;
@@ -100,11 +100,11 @@ impl Dual {
         }
     }
 }
-impl Scalar for Dual {
+impl<const P: usize> Scalar for Dual<P> {
     fn constant(value: f64) -> Self {
         Self {
             value,
-            partials: [0.; 7],
+            partials: [0.; P],
         }
     }
     fn value(self) -> f64 {
@@ -132,32 +132,32 @@ impl Scalar for Dual {
         self.unary(f64::from(self.value >= 0.), s.slope(self.value))
     }
 }
-impl Add for Dual {
+impl<const P: usize> Add for Dual<P> {
     type Output = Self;
     fn add(self, b: Self) -> Self {
         self.binary(b, self.value + b.value, 1., 1.)
     }
 }
-impl Sub for Dual {
+impl<const P: usize> Sub for Dual<P> {
     type Output = Self;
     fn sub(self, b: Self) -> Self {
         self.binary(b, self.value - b.value, 1., -1.)
     }
 }
-impl Mul for Dual {
+impl<const P: usize> Mul for Dual<P> {
     type Output = Self;
     fn mul(self, b: Self) -> Self {
         self.binary(b, self.value * b.value, b.value, self.value)
     }
 }
-impl Div for Dual {
+impl<const P: usize> Div for Dual<P> {
     type Output = Self;
     fn div(self, b: Self) -> Self {
         let y = self.value / b.value;
         self.binary(b, y, b.value.recip(), -y / b.value)
     }
 }
-impl Neg for Dual {
+impl<const P: usize> Neg for Dual<P> {
     type Output = Self;
     fn neg(self) -> Self {
         self.unary(-self.value, -1.)
@@ -167,13 +167,13 @@ impl Neg for Dual {
 // Only differentiable VJPs build tensor nodes. Borrow the replay's arena so
 // scalar expressions can use the same Copy-based equations as the CPU loop.
 #[derive(Default)]
-pub(super) struct Arena {
+pub(in crate::snn) struct Arena {
     tensors: RefCell<Vec<Tensor>>,
     error: RefCell<Option<Error>>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Symbol<'a> {
+pub(in crate::snn) enum Symbol<'a> {
     Constant(f64),
     Node(&'a Arena, usize, f64),
 }
@@ -263,7 +263,7 @@ macro_rules! binary {
             type Output=Self;
             fn $method(self,b:f64)->Self { self $op Self::Constant(b) }
         }
-        impl $trait<f64> for Dual {
+        impl<const P: usize> $trait<f64> for Dual<P> {
             type Output=Self;
             fn $method(self,b:f64)->Self { self $op Self::constant(b) }
         }

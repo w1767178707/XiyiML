@@ -230,34 +230,10 @@ impl GpuTensor {
     }
 
     pub fn permute(&self, axes: &[usize]) -> Result<Self> {
-        let rank = self.shape.len();
-        if axes.len() != rank
-            || rank > 8
-            || axes
-                .iter()
-                .enumerate()
-                .any(|(i, &d)| d >= rank || axes[..i].contains(&d))
-        {
-            return Err(Error::InvalidShape(
-                "expected permutation of at most eight GPU axes".into(),
-            ));
-        }
-        if axes
-            .iter()
-            .copied()
-            .filter(|&i| self.shape[i] > 1)
-            .is_sorted()
-        {
-            return self.reshape(&axes.iter().map(|&i| self.shape[i]).collect::<Vec<_>>());
-        }
-        let mut p = [0; 32];
-        p[1] = 38;
-        p[2] = rank as u32;
-        let shape = axes.iter().map(|&d| self.shape[d]).collect::<Vec<_>>();
-        for (j, &axis) in axes.iter().rev().enumerate() {
-            p[8 + j] = self.shape[axis] as u32;
-            p[16 + j] = self.shape[axis + 1..].iter().product::<usize>() as u32;
-        }
+        let (shape, params) = permutation(&self.shape, axes)?;
+        let Some(p) = params else {
+            return self.reshape(&shape);
+        };
         self.dispatch_map(&shape, p, None)
     }
 
@@ -313,35 +289,7 @@ impl GpuTensor {
 
     pub(super) fn binary_params(&self, op: u32, other: &Self) -> Result<(Vec<usize>, [u32; 32])> {
         self.gpu.check(other)?;
-        let mut p = [0; 32];
-        p[1] = op;
-        if self.shape == other.shape {
-            return Ok((self.shape.clone(), p));
-        }
-        let rank = self.shape.len().max(other.shape.len());
-        if rank > 8 {
-            return Err(Error::InvalidShape(
-                "broadcast supports up to eight axes".into(),
-            ));
-        }
-        p[2] = rank as u32;
-        let mut shape = vec![1; rank];
-        let mut strides = [1; 2];
-        for j in 0..rank {
-            let [a, b] = [self, other].map(|t| t.shape.iter().rev().nth(j).copied().unwrap_or(1));
-            if a != b && a != 1 && b != 1 {
-                return Err(Error::InvalidShape("incompatible broadcast axes".into()));
-            }
-            shape[rank - 1 - j] = a.max(b);
-            p[8 + j] = a.max(b) as u32;
-            for (idx, size) in [a, b].into_iter().enumerate() {
-                if size > 1 {
-                    p[16 + idx * 8 + j] = strides[idx];
-                    strides[idx] *= size as u32;
-                }
-            }
-        }
-        Ok((shape, p))
+        broadcast_params(op, self.shape(), other.shape())
     }
 
     pub fn broadcast_to(&self, shape: &[usize]) -> Result<Self> {
@@ -415,27 +363,7 @@ impl GpuTensor {
     }
 
     pub fn reshape_infer(&self, dims: &[isize]) -> Result<Self> {
-        let mut shape = Vec::with_capacity(dims.len());
-        let mut known = 1usize;
-        let mut infer = None;
-        for (axis, &d) in dims.iter().enumerate() {
-            if d == -1 && infer.is_none() {
-                infer = Some(axis);
-                shape.push(1);
-            } else if d > 0 {
-                known = known
-                    .checked_mul(d as usize)
-                    .ok_or_else(|| Error::InvalidShape("GPU shape overflow".into()))?;
-                shape.push(d as usize);
-            } else {
-                return Err(Error::InvalidShape(
-                    "expected positive dimensions with at most one -1".into(),
-                ));
-            }
-        }
-        if let Some(i) = infer {
-            shape[i] = self.numel() / known;
-        }
+        let shape = inferred_shape(self.numel(), dims)?;
         self.reshape(&shape)
     }
 
@@ -501,4 +429,96 @@ impl GpuTensor {
             Ok(out)
         })
     }
+}
+
+pub(crate) fn inferred_shape(numel: usize, dims: &[isize]) -> Result<Vec<usize>> {
+    let mut shape = Vec::with_capacity(dims.len());
+    let mut known = 1usize;
+    let mut infer = None;
+    for (axis, &d) in dims.iter().enumerate() {
+        if d == -1 && infer.is_none() {
+            infer = Some(axis);
+            shape.push(1);
+        } else if d > 0 {
+            known = known
+                .checked_mul(d as usize)
+                .ok_or_else(|| Error::InvalidShape("GPU shape overflow".into()))?;
+            shape.push(d as usize);
+        } else {
+            return Err(Error::InvalidShape(
+                "expected positive dimensions with at most one -1".into(),
+            ));
+        }
+    }
+    if let Some(i) = infer {
+        shape[i] = numel / known;
+    }
+    Ok(shape)
+}
+
+pub(crate) fn broadcast_params(
+    op: u32,
+    lhs: &[usize],
+    rhs: &[usize],
+) -> Result<(Vec<usize>, [u32; 32])> {
+    let mut p = [0; 32];
+    p[1] = op;
+    if lhs == rhs {
+        return Ok((lhs.to_vec(), p));
+    }
+    let rank = lhs.len().max(rhs.len());
+    if rank > 8 {
+        return Err(Error::InvalidShape(
+            "broadcast supports up to eight axes".into(),
+        ));
+    }
+    p[2] = rank as u32;
+    let mut shape = vec![1; rank];
+    let mut strides = [1; 2];
+    for j in 0..rank {
+        let [a, b] = [lhs, rhs].map(|t| t.iter().rev().nth(j).copied().unwrap_or(1));
+        if a != b && a != 1 && b != 1 {
+            return Err(Error::InvalidShape("incompatible broadcast axes".into()));
+        }
+        shape[rank - 1 - j] = a.max(b);
+        p[8 + j] = a.max(b) as u32;
+        for (idx, size) in [a, b].into_iter().enumerate() {
+            if size > 1 {
+                p[16 + idx * 8 + j] = strides[idx];
+                strides[idx] *= size as u32;
+            }
+        }
+    }
+    Ok((shape, p))
+}
+
+pub(crate) fn permutation(
+    input: &[usize],
+    axes: &[usize],
+) -> Result<(Vec<usize>, Option<[u32; 32]>)> {
+    let rank = input.len();
+    if axes.len() != rank
+        || rank > 8
+        || axes
+            .iter()
+            .enumerate()
+            .any(|(i, &d)| d >= rank || axes[..i].contains(&d))
+    {
+        return Err(Error::InvalidShape(
+            "expected permutation of at most eight GPU axes".into(),
+        ));
+    }
+    if axes.iter().copied().filter(|&i| input[i] > 1).is_sorted() {
+        return Ok((axes.iter().map(|&i| input[i]).collect(), None));
+    }
+    let mut p = [0; 32];
+    p[1] = 38;
+    p[2] = rank as u32;
+    let shape = axes.iter().map(|&d| input[d]).collect::<Vec<_>>();
+    for (j, &axis) in axes.iter().rev().enumerate() {
+        p[8 + j] = input[axis] as u32;
+        p[16 + j] = input[axis + 1..].iter().product::<usize>() as u32;
+    }
+
+    Ok((shape, Some(p)))
 }

@@ -61,10 +61,20 @@ impl Gpu {
 
 impl Target<'_> {
     pub(super) fn prepare(self, gpu: &Gpu, rows: usize, cols: usize) -> Result<(Buffer, bool)> {
+        self.prepare_for(gpu, rows, cols, &[rows, cols])
+    }
+
+    pub(super) fn prepare_for(
+        self,
+        gpu: &Gpu,
+        rows: usize,
+        cols: usize,
+        output: &[usize],
+    ) -> Result<(Buffer, bool)> {
         let targets = match self {
             Target::Mse(t) => {
                 gpu.check(t)?;
-                if t.shape() != [rows, cols] {
+                if t.tokens.is_some() || t.shape() != output || t.numel() != rows * cols {
                     return Err(Error::InvalidShape(
                         "MSE target must match network output".into(),
                     ));

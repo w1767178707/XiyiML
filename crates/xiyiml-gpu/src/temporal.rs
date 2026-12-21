@@ -58,7 +58,7 @@ fn projection(x: &Psn, cfg: &mut [u32; 20]) -> Result<Op> {
 }
 
 impl GpuTemporal {
-    /// Supports Delay, VotingLayer, SynapseFilter, NeuNorm, Psn and SpikingLayer<Psn>.
+    /// Supports Delay, VotingLayer, SynapseFilter, NeuNorm, Psn and `SpikingLayer<Psn>`.
     pub fn from_cpu<M: Module + 'static>(gpu: &Gpu, layer: &M) -> Result<Self> {
         Self::layer(gpu, layer)?
             .ok_or_else(|| invalid("unsupported temporal layer or streaming mode"))

@@ -32,6 +32,7 @@ fn start(head:u32, index:u32)->u32{
 
 @group(0) @binding(8) var<storage,read> bias:array<f32>;
 override masked: u32 = 0u;
+override directional: u32 = 0u;
 fn mask_base(head:u32) -> u32 {
     if (p.mask_head & 0x40000000u) != 0u {
         let h = p.mask_head & 0x3fffffffu;
@@ -47,8 +48,8 @@ fn mask_base(head:u32) -> u32 {
 var<workgroup> left:array<array<f32,33>,16>;
 var<workgroup> right:array<array<f32,33>,16>;
 
-fn product(a:u32,b:u32,qi:u32,ki:u32,lane:u32,tid:vec3u,diff:bool)->array<vec2f,4> {
-    let w=select(p.d,p.width,diff);
+fn product(a:u32,b:u32,qi:u32,ki:u32,lane:u32,tid:vec3u,da:bool,db:bool)->array<vec2f,4> {
+    let w=select(p.d,p.width,da && db);
     var sums:array<vec2f,4>;
     for(var base=0u;base<w;base+=16u){
         for(var i=lane;i<512u;i+=128u){
@@ -59,11 +60,11 @@ fn product(a:u32,b:u32,qi:u32,ki:u32,lane:u32,tid:vec3u,diff:bool)->array<vec2f,
             if base+t<w {
                 if qi+j<p.rows {
                     let idx=a+(p.first+qi+j)*head_stride()*w+base+t;
-                    if diff {x=dy[idx];}else{x=q[idx];}
+                    if da {x=dy[idx];}else{x=q[idx];}
                 }
                 if ki+j<p.n {
                     let idx=b+(ki+j)*head_stride()*w+base+t;
-                    if diff {y=v[idx];}else{y=k[idx];}
+                    if db {y=v[idx];}else{y=k[idx];}
                 }
             }
             left[t][j]=x;
@@ -91,8 +92,19 @@ fn scores(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_id) tid:vec3u
     let qi=(block%p.tiles)/cols*32u;
     let ki=(block%cols)*32u;
     if i32(ki)>=i32(p.first+qi+32u)+p.diag{return;}
-    let qk=product(start(head,0u),start(head,1u),qi,ki,lane,tid,false);
-    let ov=product(base_row(head,p.m)*p.width,start(head,2u),qi,ki,lane,tid,true);
+    let a=start(head,0u);
+    let b=start(head,1u);
+    let qk=product(a,b,qi,ki,lane,tid,false,false);
+    var ov:array<vec2f,4>;
+    if directional!=0u {
+        // JVP binds (dK,dQ) in place of (V,dY). Reuse the same row
+        // normalization and scale for dQ K^T + Q dK^T.
+        let left_term=product(a,b,qi,ki,lane,tid,true,false);
+        let right_term=product(a,b,qi,ki,lane,tid,false,true);
+        for(var i=0u;i<4u;i++){ov[i]=left_term[i]+right_term[i];}
+    } else {
+        ov=product(base_row(head,p.m)*p.width,start(head,2u),qi,ki,lane,tid,true,true);
+    }
     for(var i=0u;i<4u;i++){
         let row=qi+tid.y+8u*i;
         if row<p.rows {
@@ -101,7 +113,7 @@ fn scores(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_id) tid:vec3u
                 if col<p.n && i32(col)<=i32(p.first+row)+p.diag {
                     let idx=(head*p.rows+row)*p.n+col;
                     var score=qk[i][j]*p.scale;
-                    if masked!=0u{
+                    if masked!=0u || (directional!=0u && p.has_mask!=0u){
                         let addr=mask_base(head)+(p.first+row)*p.mask_row+col*p.mask_col;
                         score+=bias[addr];
                     }
@@ -299,4 +311,30 @@ fn key_grad(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_id) tid:vec
 @compute @workgroup_size(8,16)
 fn value_grad(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_id) tid:vec3u,@builtin(local_invocation_index) lane:u32){
     gradient(g,tid,lane,2u);
+}
+
+
+// Both adjoints share one row reduction. A fully masked row has P=dP=0.
+@group(0) @binding(3) var<storage,read> probability:array<f32>;
+@group(0) @binding(4) var<storage,read> tangent:array<f32>;
+@group(0) @binding(5) var<storage,read> seed:array<f32>;
+@group(0) @binding(6) var<storage,read> dseed:array<f32>;
+
+@compute @workgroup_size(128)
+fn softmax_pullback(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32) {
+    let row=g.x+g.y*65535u;
+    if row>=p.m {return;}
+    let base=row*p.n;
+    var acc=vec2f(0.);
+    for(var col=lane;col<p.n;col+=128u){
+        let i=base+col;
+        acc+=vec2f(probability[i]*seed[i],tangent[i]*seed[i]+probability[i]*dseed[i]);
+    }
+    let projection=aggregate(acc,lane,false);
+    for(var col=lane;col<p.n;col+=128u){
+        let i=base+col;
+        let residual=vec2f(seed[i],dseed[i])-projection;
+        prob[i]=p.scale*probability[i]*residual.x;
+        delta[i]=p.scale*(tangent[i]*residual.x+probability[i]*residual.y);
+    }
 }

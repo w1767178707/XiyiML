@@ -13,8 +13,9 @@ pub struct Linear {
 }
 
 impl Linear {
-    /// Own decoded inference tensors without initializing a second weight matrix.
-    pub(super) fn from_weights(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
+    /// Wrap a finite [output, input] matrix and optional bias without allocating
+    /// a second weight matrix. The tensors keep their identity and trainability.
+    pub fn from_weights(weight: Tensor, bias: Option<Tensor>) -> Result<Self> {
         let [out_features, in_features] = *weight.shape_ref().as_array::<2>().ok_or_else(|| {
             Error::InvalidShape("expected [out_features, in_features] linear weight".into())
         })?;

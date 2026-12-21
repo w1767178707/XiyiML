@@ -1,7 +1,11 @@
 //! Functional reverse-mode differentiation and gradient checking.
 use crate::{Error, Result, Tensor};
 mod activation_storage;
+mod higher;
 mod module;
+pub use higher::{
+    ModelDirection, module_hessian_vector_product, module_jvp, module_mse_hessian_vector_product,
+};
 #[doc(hidden)]
 pub use module::with_forward_state;
 pub use module::{ModelGradients, module_vjp, seeded_gradients};

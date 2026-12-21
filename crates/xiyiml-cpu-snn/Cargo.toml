@@ -1,6 +1,6 @@
 [package]
 name = "xiyiml-cpu-snn"
-version = "0.1.5-alpha"
+version = "0.1.6-alpha"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -8,7 +8,7 @@ description = "CPU spiking neurons and surrogate-gradient learning for XiyiML"
 publish = false
 
 [dependencies]
-xiyiml-cpu-ann = { path = "../xiyiml-cpu-ann", version = "=0.1.5-alpha" }
+xiyiml-cpu-ann = { path = "../xiyiml-cpu-ann", version = "=0.1.6-alpha" }
 
 [lints.rust]
 unsafe_code = "forbid"

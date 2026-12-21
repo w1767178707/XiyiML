@@ -19,6 +19,33 @@ impl GpuOperator for SearchWeights {
     ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
         Ok((input.affine(0., 0.)?, vec![output.softmax_vjp(0, dy)?]))
     }
+
+    fn jvp(
+        &self,
+        _: &GpuTensor,
+        output: &GpuTensor,
+        _: &[GpuTensor],
+        _: &GpuTensor,
+        dw: &[GpuTensor],
+    ) -> Result<GpuTensor> {
+        output.softmax_vjp(0, &dw[0])
+    }
+
+    fn hessian_vector_product(
+        &self,
+        input: &GpuTensor,
+        output: &GpuTensor,
+        g: &GpuTensor,
+        _: &[GpuTensor],
+        _: &GpuTensor,
+        dw: &[GpuTensor],
+    ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
+        let gpu = &input.gpu;
+        let dy = output.softmax_vjp(0, &dw[0])?;
+        let zero = gpu.allocate(g.shape())?;
+        let (_, hvp) = gpu.softmax_dual_vjp([output, &dy], [g, &zero], 1.)?;
+        Ok((gpu.allocate(input.shape())?, vec![hvp]))
+    }
 }
 
 pub(super) fn builtin(gpu: &Gpu, leaf: &Leaf<'_>) -> Result<Option<registry::Registered>> {

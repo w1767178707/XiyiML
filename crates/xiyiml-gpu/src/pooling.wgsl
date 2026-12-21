@@ -114,6 +114,22 @@ fn forward(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:
     dst[id]=bitcast<u32>(sum);
 }
 
+// A maximum selects a single tangent at the primal winner. Fractional
+// pooling records plane-local winners when sampling a window.
+@compute @workgroup_size(128)
+fn max_jvp(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32) {
+    let id=(g.y*65535u+g.x)*128u+lane;
+    let plane=id/product(p.output);
+    if plane>=p.planes {return;}
+    var pos:u32;
+    if (p.flags&MAXIMUM)!=0u {
+        pos=winner(plane,bounds(coords(id,p.output)));
+    } else {
+        pos=plane*product(p.input)+aux[id];
+    }
+    dst[id]=bitcast<u32>(dy[pos]);
+}
+
 // Disjoint windows cover every input once, including tied maxima.
 @compute @workgroup_size(128)
 fn max_partition_dx(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32) {

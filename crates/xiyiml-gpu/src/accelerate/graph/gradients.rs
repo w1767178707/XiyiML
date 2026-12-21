@@ -30,7 +30,7 @@ impl Routing {
 
 impl Accelerated<'_> {
     // Reuse the same reverse pass for the optimized sequential and MLP plans.
-    fn with_routing<R>(
+    pub(super) fn with_routing<R>(
         &self,
         run: impl FnOnce(&Routing, &[Kernel<'_>], &[Vec<Tensor>]) -> Result<R>,
     ) -> Result<R> {

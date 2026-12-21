@@ -1,10 +1,10 @@
-# 希夷（XiyiML）v0.1.5-alpha
+# 希夷（XiyiML）v0.1.6-alpha
 
-**简体中文** · [English](README.en.md) · [项目主页](https://w1767178707.github.io/XiyiML/) · [发行文件](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.5-alpha) · [API](https://docs.rs/xiyiml/0.1.5-alpha/xiyiml/)
+**简体中文** · [English](README.en.md) · [项目主页](https://w1767178707.github.io/XiyiML/) · [发行文件](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.6-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.6-alpha) · [API](https://docs.rs/xiyiml/0.1.6-alpha/xiyiml/)
 
 希夷是一个用 Rust 构建的神经网络研究框架。常规神经网络（ANN）和脉冲神经网络（SNN）共用张量、自动求导、训练接口和 SafeTensors 权重格式。默认 CPU 库不依赖第三方 crate，禁止使用 `unsafe`。
 
-**v0.1.5-alpha** 支持在多输入、多输出模型上联合求导，在 Rust 与 PyTorch 之间交换常见前馈网络的推理图和权重，并从帧间断点恢复在线脉冲训练。crates.io 提供 CPU 库。需要 Vulkan GPU、CLI 或完整示例时，请从 [GitHub 发行页](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha)选择对应文件。
+**v0.1.6-alpha** 支持在 CPU 和 Vulkan GPU 上训练多区室 Hodgkin–Huxley（HH）神经元。自定义模型可以复用多输入、多输出子图，并对输入和参数联合求导。crates.io 提供包含 HH 的 CPU 库。需要 Vulkan 扩展时，请从 [GitHub 发行页](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.6-alpha)下载完整源码。
 
 | 你的目标 | 从这里开始 |
 | --- | --- |
@@ -12,12 +12,13 @@
 | 查看权重或创建工程 | 使用 Windows 或 Linux 的命令行工具（CLI） |
 | 在 Rust 应用中定义网络 | [CPU 算子](docs/ann-operators.md) · [脉冲网络](docs/snn.md) · [模型与数据集](docs/datasets.md) |
 | 在 CPU 和 GPU 上训练自定义模型 | [多输入输出与求导](docs/portable-training.md) · [脉冲模型](docs/snn-gpu-graphs.md) · [设备限制](docs/gpu-coverage.md) |
+| 拟合多区室 HH 模型 | [树突形态与突触](docs/snn.md#hh-cable) · [在 CPU 或 GPU 上拟合电压记录](docs/gpu.md#hh-cable-training) |
 | 迁移已有模型或恢复训练 | [PyTorch 图交换](docs/graph-exchange.md) · [GPU 断点续训](docs/gpu-resume.md) |
 | 在自己的照片上检测目标 | [YOLO26-XiyiML](https://github.com/w1767178707/YOLO26-XiyiML) · [运行步骤与预测示例](#应用示例) |
 
 ## 1. 训练第一个模型
 
-本节只需下载[示例工程](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-examples.zip)。如需全部示例、CLI 和可选 GPU 模块，请下载[完整源码](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-source.zip)。可用同一版本的 `SHA256SUMS` 校验下载文件。解压后进入含有 `Cargo.toml` 的目录。
+本节只需下载[示例工程](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-examples.zip)。如需全部示例、CLI 和可选 GPU 模块，请下载[完整源码](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-source.zip)。可用同一版本的 `SHA256SUMS` 校验下载文件。解压后进入含有 `Cargo.toml` 的目录。
 
 安装 [rustup](https://rustup.rs/) 和系统链接器。Windows 可安装带 Windows SDK 的 [MSVC 构建工具](https://visualstudio.microsoft.com/visual-cpp-build-tools/)，Ubuntu 可安装 `gcc` 和 `libc6-dev`。首次准备工具链需要联网。
 
@@ -66,7 +67,7 @@ cargo run --release --locked --offline --example real_vision -- denoise eval dat
 | 获取方式 | 操作 |
 | --- | --- |
 | Windows x86-64 | 双击 MSI 安装，或解压便携 ZIP。默认安装路径为 `%LOCALAPPDATA%\Programs\XiyiML\xiyiml.exe` |
-| Debian / Ubuntu x86-64 | 在下载目录执行 `sudo apt install ./xiyiml_0.1.5.alpha-1_amd64.deb` |
+| Debian / Ubuntu x86-64 | 在下载目录执行 `sudo apt install ./xiyiml_0.1.6.alpha-1_amd64.deb` |
 | Linux x86-64 便携版 | 解压 `-linux-x86_64.tar.gz`，在解压后的目录中运行 `./xiyiml --version` |
 | 完整源码 | 在源码根目录执行下方命令，构建 CLI 并查看版本 |
 
@@ -117,13 +118,13 @@ cargo run --offline
 
 ## 4. 接入已有 Rust 应用
 
-在已有 Rust 项目的根目录执行 `cargo add xiyiml@=0.1.5-alpha`，即可从 crates.io 添加 CPU 库。GitHub 发行页的 [`.crate`](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha.crate) 是同一份独立 CPU 包，可下载后离线使用。
+在已有 Rust 项目的根目录执行 `cargo add xiyiml@=0.1.6-alpha`，即可从 crates.io 添加 CPU 库。GitHub 发行页的 [`.crate`](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha.crate) 是同一份独立 CPU 包，可下载后离线使用。
 
 若要使用本地依赖，将完整源码包或独立 `.crate` 解压到应用的同级目录，在应用的 `Cargo.toml` 中合入以下依赖，并根据实际目录调整路径。
 
 ```toml
 [dependencies]
-xiyiml = { path = "../xiyiml-0.1.5-alpha", version = "=0.1.5-alpha" }
+xiyiml = { path = "../xiyiml-0.1.6-alpha", version = "=0.1.6-alpha" }
 ```
 
 把第 2 节的 `demo.safetensors` 复制到应用根目录，创建 `examples/predict.rs`。加载权重时，模型的参数名、形状和类型应与文件匹配。
@@ -159,6 +160,12 @@ cargo run --release --locked --offline --example spiking_classifier -- predict s
 
 处理独立序列时应重置神经元状态。处理同一序列的连续片段时可以保留膜电位。参阅[状态与训练](docs/snn.md)、[事件分帧](docs/snn-events.md)和 [ANN 转 SNN](docs/snn-conversion.md)。
 
+### 用 HH 模型描述树突和突触
+
+用 `HhMorphology` 构建胞体与树突，再为 `HhCable` 添加突触。每个区室都有独立的膜参数和离子通道参数。可以用电压记录拟合这些参数、训练连续形态参数，并在相邻时间窗口之间传递状态。CPU 高阶求导需启用 `with_higher_order(true)`。
+
+在训练阶段之间增删树突分支时，可用 `HhModelEdit` 同步调整相邻线性层的维度，并迁移保留区室的优化器历史。梯度不会跨越编辑操作。参阅[构建神经元网络](docs/snn.md#hh-cable)、[编辑多层模型](docs/snn.md#编辑多层模型)和 [GPU 分阶段训练](docs/gpu.md#多层-hh-和相邻投影)。
+
 ### 在 Rust 与 PyTorch 之间交换推理图
 
 用 `ForwardGraph::save_exchange` 将图和权重写入同一个 SafeTensors 文件，再用 `nn::GraphArchive::load` 加载。以下示例导出卷积分类器，再用不同批量运行推理。
@@ -182,15 +189,25 @@ cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.t
 
 `placement` 用同一组 F32 参数和数据演示 `model.on(device)?`。第一条运行命令选择 CPU，第二条通过 `--gpu` 选择 Vulkan。
 
-**自定义模型**可在 `Module::forward_graph` 中用 `ForwardGraph` 定义分支、门控与残差。下例在 GPU 上训练分类器，保存权重，再由 CPU 加载并核对分类结果。请使用尚不存在的输出文件。
+[fit_cable 示例](crates/xiyiml-gpu/examples/fit_cable.rs)用合成电压记录拟合两个通过突触连接的神经元。先用 `cpu` 运行，再将 `cpu` 换成 `gpu` 使用 Vulkan。加上 `--implicit` 可选择全隐式求解，`--geometry` 可训练形态参数。
+
+```sh
+cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- cpu
+```
+
+**自定义模型**可在 `Module::forward_graph` 中用 `ForwardGraph` 定义分支、门控与残差。借用外部层的模型可用 `device.bind_module(&model)?` 绑定。下例在 GPU 上训练分类器，保存权重，再由 CPU 加载并核对分类结果。请使用尚不存在的输出文件。
 
 ```sh
 cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example custom -- custom.safetensors
 ```
 
-**多输入与自定义损失**可用 `ForwardGraph::build_multi` 构图。纯 CPU 库可直接调用 `autograd::module_vjp`。使用扩展时，通过 `device.bind_graph(&graph)?` 创建训练器，用 `forward_multi` 获得各路输出，或用 `vjp` 一次求出输入和参数的一阶梯度。`step_objective` 更新单个标量目标，`step_gradients` 接收每个输出的梯度。参阅[训练示例](docs/portable-training.md)。
+**多输入与自定义损失**可用 `ForwardGraph::build_multi` 构图，用 `call_graph` 或 `call_module` 复用多端口子图。`device.bind_graph(&graph)?` 返回的训练器可用 `forward_multi` 取得全部输出，用 `vjp` 求输入和参数梯度。`step_objective` 更新单个标量目标，`step_gradients` 接收每个输出的梯度。
 
-GPU 训练使用 F32 权重和浮点输入，嵌入索引可用 I64。在编译后的设备模型上调用 `supports_training()` 检查支持情况。未注册的层会在构图时报错。显式选择 `hybrid` 后，含 CPU 层的混合图仅用于推理。训练后复用原 CPU 模型前，请调用 `sync_to_cpu()?`。[GPU 指南](docs/gpu.md) · [算子与训练限制](docs/gpu-coverage.md)
+**自定义层与高阶求导**可用 `GpuRegistry::register_graph` 将已有层表示为受支持的算子组合，自动获得雅可比向量积（JVP）和海森向量积（HVP）。原始 `GpuOperator` 回调仍需提供高阶规则。仅用 CPU 库时可直接调用 `autograd::module_vjp`、`module_jvp` 和 `module_hessian_vector_product`。参阅[自定义缩放层与联合求导](docs/portable-training.md#自定义模型和二阶导数)。
+
+**精度与设备**　`device.bind(&model)?` 根据权重类型选择精度。F32 路径允许 I64 嵌入索引。F64 组合图需要设备支持 `shaderFloat64`，输入和权重均使用 F64，算子覆盖范围见[训练限制](docs/gpu-coverage.md)。用 `gpu.bind_sequence_f64` 可在同一 Adam 会话中处理不同长度的时间优先序列。
+
+F32 的 `Accelerated` 模型可用 `supports_training()` 检查训练支持。无法编译的层会在绑定时报错。显式选择 `hybrid` 后，含 CPU 层的混合图仅用于推理。训练后复用原 CPU 模型前，请调用 `sync_to_cpu()?`。参阅 [GPU 指南](docs/gpu.md)。
 
 - [脉冲计算图](docs/snn-gpu-graphs.md)支持可训练的脉冲交叉注意力。OTTT 可逐帧更新，也可用 `step_accumulated` 累加多帧梯度后执行一次 SGD，用[检查点](docs/gpu-resume.md)保存膜电位、迹和锁定的失活掩码。
 - [分布式训练](docs/distributed-training.md)支持微批次与优化器分片。通信经过主机，每张 GPU 都保留完整模型。自回归推理可使用固定容量的 [KV 缓存](docs/gpu-decode.md)。
@@ -211,7 +228,7 @@ python tools/real_world.py --offline --out runs/first --eval
 
 ### 单独复现示例
 
-先执行上面的 `--prepare-only` 准备数据。第 1 节的 `denoise` 和下方的 `semeion` 使用随包数据，可跳过准备步骤。完整 Fashion-MNIST 也可从[发行页下载 IDX 文件](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip)，解压到 `data/fashion`。
+先执行上面的 `--prepare-only` 准备数据。第 1 节的 `denoise` 和下方的 `semeion` 使用随包数据，可跳过准备步骤。完整 Fashion-MNIST 也可从[发行页下载 IDX 文件](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-fashion-mnist-idx.zip)，解压到 `data/fashion`。
 
 ```sh
 cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors

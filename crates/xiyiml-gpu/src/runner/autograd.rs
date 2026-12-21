@@ -4,7 +4,7 @@ use xiyiml::{
     autograd::{module_vjp, seeded_gradients, with_forward_state},
 };
 
-fn upload(gpu: &Gpu, inputs: &[&Tensor]) -> Result<Vec<GpuTensor>> {
+pub(super) fn upload(gpu: &Gpu, inputs: &[&Tensor]) -> Result<Vec<GpuTensor>> {
     inputs
         .iter()
         .map(|x| match x.dtype() {
@@ -14,11 +14,11 @@ fn upload(gpu: &Gpu, inputs: &[&Tensor]) -> Result<Vec<GpuTensor>> {
         .collect()
 }
 
-fn refs(tensors: &[GpuTensor]) -> Vec<&GpuTensor> {
+pub(super) fn refs(tensors: &[GpuTensor]) -> Vec<&GpuTensor> {
     tensors.iter().collect()
 }
 
-fn download_vjp(model: &Accelerated<'_>, g: GraphGradients) -> Result<ModelGradients> {
+pub(super) fn download_vjp(model: &Accelerated<'_>, g: GraphGradients) -> Result<ModelGradients> {
     let ids = model.parameter_ids();
     if ids.len() != g.parameters.len() {
         return Err(invalid("parameter and gradient counts differ"));
@@ -87,13 +87,14 @@ fn cpu_update(
 
 impl ModelRunner<'_> {
     /// Evaluate all ports without recording a host graph. Vulkan accepts F32
-    /// data and I64 token inputs. Use accelerated() for resident device tensors.
+    /// data and I64 tokens, or F64 data for double models.
     pub fn forward_multi(&self, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
         match &self.0 {
             Backend::Cpu(m, _) => {
                 with_forward_state(*m, None, || no_grad(|| m.forward_multi(inputs)))
                     .map(|ys| ys.iter().map(Tensor::detach).collect())
             }
+            Backend::Double(m) => m.forward_multi(inputs),
             Backend::Gpu(m) => {
                 let outputs = m.forward_multi(&refs(&upload(m.gpu(), inputs)?))?;
                 if outputs.iter().any(|x| x.tokens.is_some()) {
@@ -108,6 +109,7 @@ impl ModelRunner<'_> {
     /// gradients untouched. Supply one exact seed per output, including repeats.
     pub fn vjp(&self, inputs: &[&Tensor], seeds: &[&Tensor]) -> Result<ModelGradients> {
         match &self.0 {
+            Backend::Double(m) => m.vjp(inputs, seeds),
             Backend::Cpu(m, _) => module_vjp(*m, inputs, seeds),
             Backend::Gpu(m) => {
                 let x = upload(m.gpu(), inputs)?;
@@ -121,6 +123,7 @@ impl ModelRunner<'_> {
     pub fn step_objective(&mut self, inputs: &[&Tensor], lr: f32) -> Result<f64> {
         mlp::Update::sgd(lr)?;
         match &mut self.0 {
+            Backend::Double(m) => m.step_objective(inputs, lr as f64, None),
             Backend::Cpu(m, opt) => cpu_update(*m, sgd_for(*m, opt, lr)?, inputs, None)?
                 .ok_or_else(|| invalid("missing objective")),
             Backend::Gpu(m) => {
@@ -134,6 +137,7 @@ impl ModelRunner<'_> {
     pub fn step_gradients(&mut self, inputs: &[&Tensor], seeds: &[&Tensor], lr: f32) -> Result<()> {
         mlp::Update::sgd(lr)?;
         match &mut self.0 {
+            Backend::Double(m) => m.step_gradients(inputs, seeds, lr as f64, None),
             Backend::Cpu(m, opt) => {
                 cpu_update(*m, sgd_for(*m, opt, lr)?, inputs, Some(seeds)).map(drop)
             }
@@ -150,6 +154,7 @@ impl ModelAdam<'_, '_> {
     /// One scalar objective update. Returns the pre-update loss.
     pub fn step_objective(&mut self, inputs: &[&Tensor]) -> Result<f64> {
         match &mut self.0 {
+            AdamBackend::Double(m, opt) => m.step_objective(inputs, 0., Some(opt)),
             AdamBackend::Cpu(m, opt, done) => {
                 Self::check_cpu(*m, opt)?;
                 let value = cpu_update(*m, opt.as_mut(), inputs, None)?
@@ -167,6 +172,7 @@ impl ModelAdam<'_, '_> {
     /// Apply one exact seed per graph output with the current Adam-family optimizer.
     pub fn step_gradients(&mut self, inputs: &[&Tensor], seeds: &[&Tensor]) -> Result<()> {
         match &mut self.0 {
+            AdamBackend::Double(m, opt) => m.step_gradients(inputs, seeds, 0., Some(opt)),
             AdamBackend::Cpu(m, opt, done) => {
                 Self::check_cpu(*m, opt)?;
                 cpu_update(*m, opt.as_mut(), inputs, Some(seeds))?;

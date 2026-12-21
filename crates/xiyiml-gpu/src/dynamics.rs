@@ -3,17 +3,19 @@ use std::{any::Any, sync::OnceLock};
 use xiyiml::{
     nn::{Module, StepMode},
     snn::{
-        AdExConfig, ConductanceConfig, HhConfig, HindmarshRoseConfig, IfbConfig, IzhikevichConfig,
-        Model, MorrisLecarConfig, MorrisLecarFullConfig, PifConfig, Solver, SpikingLayer,
-        StatefulNeuron, WangBuzsakiConfig,
+        AdExConfig, ConductanceConfig, HhConfig, HhReadout, HindmarshRoseConfig, IfbConfig,
+        IzhikevichConfig, Model, MorrisLecarConfig, MorrisLecarFullConfig, PifConfig, Solver,
+        SpikingLayer, StatefulNeuron, WangBuzsakiConfig,
     },
 };
 
 #[derive(Debug)]
 struct Kernels {
     model: u32,
-    forward: OnceLock<ComputePipeline>,
-    backward: OnceLock<ComputePipeline>,
+    // Three readout modes with either full or checkpointed history.
+    forward: [OnceLock<ComputePipeline>; 6],
+    backward: [OnceLock<ComputePipeline>; 6],
+    unused: OnceLock<Buffer>,
 }
 
 /// GPU snapshot of a continuous-time cell. State tensors are stacked on axis 0
@@ -24,6 +26,7 @@ pub struct GpuStatefulNeuron {
     gpu: Gpu,
     params: [u32; 32],
     channels: usize,
+    checkpoint: bool,
     names: Vec<&'static str>,
     kernels: Arc<Kernels>,
 }
@@ -243,17 +246,31 @@ impl GpuStatefulNeuron {
             gpu: gpu.clone(),
             params,
             channels: M::CHANNELS,
+            checkpoint: false,
             names: cell.state_names().to_vec(),
             kernels: Arc::new(Kernels {
                 model,
-                forward: OnceLock::new(),
-                backward: OnceLock::new(),
+                forward: Default::default(),
+                backward: Default::default(),
+                unused: OnceLock::new(),
             }),
         })
     }
 
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// Store one HH state per eight solver substeps, replaying the intervening
+    /// steps locally during BPTT. Gradients propagate across block boundaries.
+    /// HH also selects this mode automatically if a full tape exceeds the
+    /// device's storage binding limit. Explicit trace outputs are unchanged.
+    pub fn with_hh_checkpointing(mut self) -> Result<Self> {
+        if self.kernels.model != 5 {
+            return Err(invalid("substep checkpointing requires an HH cell"));
+        }
+        self.checkpoint = true;
+        Ok(self)
     }
 
     pub fn state_names(&self) -> &[&'static str] {
@@ -278,11 +295,23 @@ impl GpuStatefulNeuron {
         Ok(None)
     }
 
-    fn pipeline(&self, reverse: bool) -> Result<&ComputePipeline> {
+    // An unused writable binding cannot alias the read-only GPU dummy.
+    fn unused(&self) -> &Buffer {
+        self.kernels.unused.get_or_init(|| {
+            self.gpu.0.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4,
+                usage: Usage::STORAGE,
+                mapped_at_creation: false,
+            })
+        })
+    }
+
+    fn pipeline(&self, reverse: bool, mode: usize) -> Result<&ComputePipeline> {
         let (entry, cache) = if reverse {
-            ("reverse_scan", &self.kernels.backward)
+            ("reverse_scan", &self.kernels.backward[mode])
         } else {
-            ("scan", &self.kernels.forward)
+            ("scan", &self.kernels.forward[mode])
         };
         if let Some(pipeline) = cache.get() {
             return Ok(pipeline);
@@ -293,6 +322,10 @@ impl GpuStatefulNeuron {
             label: Some(entry),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
+                    include_str!("hh_real.wgsl"),
+                    "\n",
+                    include_str!("hh_rates.wgsl"),
+                    "\n",
                     include_str!("dynamics.wgsl"),
                     "\n",
                     include_str!("surrogate.wgsl")
@@ -306,7 +339,12 @@ impl GpuStatefulNeuron {
             module: &module,
             entry_point: Some(entry),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[("model", self.kernels.model as f64)],
+                constants: &[
+                    ("model", self.kernels.model as f64),
+                    ("solver", self.params[3] as f64),
+                    ("hh_mode", (mode % 3) as f64),
+                    ("hh_checkpoint", (mode / 3) as f64),
+                ],
                 ..Default::default()
             },
             cache: None,
@@ -384,12 +422,11 @@ impl GpuStatefulNeuron {
             initial,
             false,
             false,
-            Some(Seeds {
+            Seeds {
                 spikes: grad_spikes,
                 state: grad_final,
-            }),
-        )?
-        .into_vjp()
+            },
+        )
     }
 
     pub fn spike_rate_vjp(
@@ -404,12 +441,11 @@ impl GpuStatefulNeuron {
             initial,
             true,
             false,
-            Some(Seeds {
+            Seeds {
                 spikes: grad_rate,
                 state: grad_final,
-            }),
-        )?
-        .into_vjp()
+            },
+        )
     }
 
     /// Differentiate both spikes and post-step trajectories. Supply state seeds
@@ -426,12 +462,11 @@ impl GpuStatefulNeuron {
             initial,
             false,
             true,
-            Some(Seeds {
+            Seeds {
                 spikes: grad_spikes,
                 state: Some(grad_trajectory),
-            }),
-        )?
-        .into_vjp()
+            },
+        )
     }
 
     fn forward(
@@ -441,8 +476,16 @@ impl GpuStatefulNeuron {
         rate: bool,
         trace: bool,
     ) -> Result<(GpuTensor, GpuTensor)> {
-        let output = self.scan(input, initial, rate, trace, None)?;
-        Ok((output.spikes, output.state))
+        let (output, state, _) = self.run(
+            input,
+            initial,
+            Scan {
+                rate,
+                trace,
+                ..Scan::default()
+            },
+        )?;
+        Ok((output, state))
     }
 
     fn scan(
@@ -451,10 +494,120 @@ impl GpuStatefulNeuron {
         initial: Option<&GpuTensor>,
         rate: bool,
         trace: bool,
-        seeds: Option<Seeds<'_>>,
-    ) -> Result<Output> {
+        seeds: Seeds<'_>,
+    ) -> Result<StatefulVjp> {
+        self.gpu.segment(|| {
+            let pass = self.training(
+                input,
+                initial,
+                Scan {
+                    rate,
+                    trace,
+                    ..Scan::default()
+                },
+            )?;
+            let (grad_input, grad_initial, _) = pass.backward(seeds.spikes, seeds.state)?;
+            Ok(StatefulVjp {
+                spikes: pass.output,
+                state: pass.state,
+                grad_input,
+                grad_initial,
+            })
+        })
+    }
+
+    /// Record one time-major HH sequence. Shared [Na, K, leak] log gains multiply
+    /// the configured conductances by exp(log_gains). The initial and terminal
+    /// state shapes are [4, ...]. No host transfer is needed to build a loss.
+    pub fn hh_training(
+        &self,
+        input: &GpuTensor,
+        initial: Option<&GpuTensor>,
+        log_gains: &GpuTensor,
+        readout: HhReadout,
+    ) -> Result<GpuHhPass> {
+        self.training(
+            input,
+            initial,
+            Scan {
+                gains: Some(log_gains),
+                voltage: readout == HhReadout::Voltage,
+                ..Scan::default()
+            },
+        )
+        .map(GpuHhPass)
+    }
+
+    /// As in `hh_training`, with all four post-step trajectories [4, time, ...].
+    pub fn hh_trace_training(
+        &self,
+        input: &GpuTensor,
+        initial: Option<&GpuTensor>,
+        log_gains: &GpuTensor,
+        readout: HhReadout,
+    ) -> Result<GpuHhPass> {
+        self.training(
+            input,
+            initial,
+            Scan {
+                gains: Some(log_gains),
+                voltage: readout == HhReadout::Voltage,
+                trace: true,
+                ..Scan::default()
+            },
+        )
+        .map(GpuHhPass)
+    }
+
+    pub(crate) fn training(
+        &self,
+        input: &GpuTensor,
+        initial: Option<&GpuTensor>,
+        options: Scan<'_>,
+    ) -> Result<Pass> {
+        let (output, state, tape) = self.run(
+            input,
+            initial,
+            Scan {
+                record: true,
+                ..options
+            },
+        )?;
+        Ok(Pass {
+            cell: self.clone(),
+            input: input.clone(),
+            output,
+            state,
+            gains: options.gains.cloned(),
+            tape: tape.ok_or_else(|| invalid("missing neuron history"))?,
+        })
+    }
+
+    pub(crate) fn layer_forward(&self, input: &GpuTensor, options: Scan<'_>) -> Result<GpuTensor> {
+        self.run(input, None, options).map(|(y, _, _)| y)
+    }
+
+    fn run(
+        &self,
+        input: &GpuTensor,
+        initial: Option<&GpuTensor>,
+        options: Scan<'_>,
+    ) -> Result<(GpuTensor, GpuTensor, Option<Tape>)> {
+        let Scan {
+            rate,
+            trace,
+            voltage,
+            gains,
+            record,
+        } = options;
         let gpu = &self.gpu;
         gpu.check(input)?;
+        if let Some(g) = gains {
+            if self.kernels.model != 5 {
+                return Err(invalid("log conductance gains require an HH cell"));
+            }
+            check(gpu, g, &[3])?;
+        }
         let mut shape = input.shape();
         if self.channels == 3 {
             let Some((&3, rest)) = shape.split_last() else {
@@ -471,109 +624,195 @@ impl GpuStatefulNeuron {
         let spikes_shape = if rate { frame } else { shape };
         let mut state_shape = vec![self.names.len()];
         state_shape.extend_from_slice(frame);
-        let check = |x: &GpuTensor, expected: &[usize]| -> Result<()> {
-            gpu.check(x)?;
-            if x.shape() != expected {
-                return Err(Error::InvalidShape(format!(
-                    "neuron expected {expected:?}, got {:?}",
-                    x.shape()
-                )));
-            }
-            Ok(())
-        };
         if let Some(state) = initial {
-            check(state, &state_shape)?;
+            check(gpu, state, &state_shape)?;
         }
         let mut output_shape = state_shape.clone();
         if trace {
             output_shape.insert(1, steps);
         }
-        if let Some(dy) = &seeds {
-            check(dy.spikes, spikes_shape)?;
-            if let Some(ds) = dy.state {
-                check(ds, &output_shape)?;
-            }
-        }
         let mut p = self.params;
         p[0] = steps as u32;
         p[1] = width as u32;
         p[4] = initial.is_some() as u32;
-        p[5] = seeds.as_ref().is_some_and(|s| s.state.is_some()) as u32;
         p[6] = rate as u32;
-        p[7] = (seeds.is_some() as u32) * 2 + trace as u32;
+        p[7] = (record as u32) * 2 + trace as u32;
+        let mut mode = if gains.is_some() {
+            1 + usize::from(voltage)
+        } else {
+            0
+        };
         let groups = p[1].div_ceil(128);
         let grid = [groups.min(65535), groups.div_ceil(65535)];
-        let spikes = gpu.allocate(spikes_shape)?;
+        let output = gpu.allocate(spikes_shape)?;
         let state = gpu.allocate(&output_shape)?;
-        let tape = if seeds.is_some() {
-            gpu.allocate(&[steps, width, p[2] as usize, self.names.len()])?
-        } else {
-            gpu.allocate(&[1])?
-        };
-        let uniform = gpu.init(&p, Usage::UNIFORM);
+        let tape = record
+            .then(|| -> Result<Tape> {
+                let substeps = p[0]
+                    .checked_mul(p[2])
+                    .ok_or_else(|| invalid("neuron substep count exceeds GPU indexing"))?;
+                let mut rows = substeps as usize;
+                if self.kernels.model == 5
+                    && (self.checkpoint || gpu.bytes(&[rows, width, 4]).is_err())
+                {
+                    rows = rows.div_ceil(8);
+                    mode += 3;
+                }
+                let history = gpu.allocate(&[rows, width, self.names.len()])?;
+                Ok(Tape {
+                    history,
+                    p,
+                    grid,
+                    state_shape,
+                    mode,
+                })
+            })
+            .transpose()?;
         let op = gpu.bind(
-            self.pipeline(false)?,
-            &uniform,
+            self.pipeline(false, mode)?,
+            &gpu.uniform(&p),
             &[
                 &input.buffer,
                 initial.map_or(&gpu.0.dummy, |x| &x.buffer),
-                &spikes.buffer,
+                &output.buffer,
                 &state.buffer,
-                &tape.buffer,
+                tape.as_ref()
+                    .map_or_else(|| self.unused(), |t| &*t.history.buffer),
+                gains.map_or(&gpu.0.dummy, |g| &g.buffer),
             ],
             grid,
         )?;
-        let mut grad = None;
-        let backward = if let Some(dy) = seeds {
-            let dx = gpu.allocate(input.shape())?;
-            let ds = gpu.allocate(&state_shape)?;
-            let reverse = gpu.bind(
-                self.pipeline(true)?,
-                &uniform,
-                &[
-                    &input.buffer,
-                    &dy.spikes.buffer,
-                    &dx.buffer,
-                    &ds.buffer,
-                    &tape.buffer,
-                    dy.state.map_or(&gpu.0.dummy, |x| &x.buffer),
-                ],
-                grid,
-            )?;
-            grad = Some((dx, ds));
-            Some(reverse)
-        } else {
-            None
-        };
         gpu.record(|enc| {
             op.encode(enc);
-            if let Some(backward) = backward {
-                backward.encode(enc);
-            }
-            Ok(Output {
-                spikes,
-                state,
-                grad,
-            })
+            Ok((output, state, tape))
         })
     }
 }
 
-struct Output {
-    spikes: GpuTensor,
-    state: GpuTensor,
-    grad: Option<(GpuTensor, GpuTensor)>,
+fn check(gpu: &Gpu, x: &GpuTensor, expected: &[usize]) -> Result<()> {
+    gpu.check(x)?;
+    if x.shape() != expected || x.tokens.is_some() {
+        return Err(Error::InvalidShape(format!(
+            "neuron expected continuous {expected:?}, got {:?}",
+            x.shape()
+        )));
+    }
+    Ok(())
 }
 
-impl Output {
-    fn into_vjp(self) -> Result<StatefulVjp> {
-        let (grad_input, grad_initial) =
-            self.grad.ok_or_else(|| invalid("missing neuron seeds"))?;
-        Ok(StatefulVjp {
-            spikes: self.spikes,
-            state: self.state,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Scan<'a> {
+    pub(crate) rate: bool,
+    pub(crate) voltage: bool,
+    pub(crate) gains: Option<&'a GpuTensor>,
+    pub(crate) trace: bool,
+    pub(crate) record: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Tape {
+    mode: usize,
+    history: GpuTensor,
+    p: [u32; 32],
+    grid: [u32; 2],
+    state_shape: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Pass {
+    cell: GpuStatefulNeuron,
+    input: GpuTensor,
+    pub(crate) output: GpuTensor,
+    state: GpuTensor,
+    gains: Option<GpuTensor>,
+    tape: Tape,
+}
+
+impl Pass {
+    pub(crate) fn backward(
+        &self,
+        grad_output: &GpuTensor,
+        grad_state: Option<&GpuTensor>,
+    ) -> Result<(GpuTensor, GpuTensor, Option<GpuTensor>)> {
+        let gpu = &self.cell.gpu;
+        check(gpu, grad_output, self.output.shape())?;
+        if let Some(g) = grad_state {
+            check(gpu, g, self.state.shape())?;
+        }
+        let mut p = self.tape.p;
+        p[5] = grad_state.is_some() as u32;
+        let dx = gpu.allocate(self.input.shape())?;
+        let ds = gpu.allocate(&self.tape.state_shape)?;
+        let dg = self
+            .gains
+            .as_ref()
+            .map(|_| gpu.allocate(&[3, p[1] as usize]))
+            .transpose()?;
+        let reverse = gpu.bind(
+            self.cell.pipeline(true, self.tape.mode)?,
+            &gpu.uniform(&p),
+            &[
+                &self.input.buffer,
+                &grad_output.buffer,
+                &dx.buffer,
+                &ds.buffer,
+                &self.tape.history.buffer,
+                self.gains.as_ref().map_or(&gpu.0.dummy, |g| &g.buffer),
+                grad_state.map_or(&gpu.0.dummy, |x| &x.buffer),
+                dg.as_ref()
+                    .map_or_else(|| self.cell.unused(), |g| &*g.buffer),
+            ],
+            self.tape.grid,
+        )?;
+        gpu.segment(|| {
+            gpu.record(|enc| {
+                reverse.encode(enc);
+                Ok(())
+            })?;
+            let grad = dg.map(|g| g.sum_dim(1, false)).transpose()?;
+            Ok((dx, ds, grad))
+        })
+    }
+}
+
+/// A reusable, device-resident HH forward pass. The state history is released
+/// when this handle is dropped.
+#[derive(Debug)]
+pub struct GpuHhPass(Pass);
+
+/// Gradients of currents, stacked initial states and three shared channel gains.
+#[derive(Debug)]
+pub struct GpuHhGradients {
+    pub grad_input: GpuTensor,
+    pub grad_initial: GpuTensor,
+    pub grad_log_gains: GpuTensor,
+}
+
+impl GpuHhPass {
+    /// Bytes used by the saved state history, excluding inputs and user outputs.
+    pub fn history_bytes(&self) -> u64 {
+        self.0.tape.history.buffer.size()
+    }
+
+    pub fn output(&self) -> &GpuTensor {
+        &self.0.output
+    }
+
+    pub fn state(&self) -> &GpuTensor {
+        &self.0.state
+    }
+
+    /// Seed the chosen readout and optionally the terminal state (or trajectory).
+    pub fn backward(
+        &self,
+        grad_output: &GpuTensor,
+        grad_state: Option<&GpuTensor>,
+    ) -> Result<GpuHhGradients> {
+        let (grad_input, grad_initial, gains) = self.0.backward(grad_output, grad_state)?;
+        Ok(GpuHhGradients {
             grad_input,
             grad_initial,
+            grad_log_gains: gains.ok_or_else(|| invalid("missing HH conductance gradient"))?,
         })
     }
 }

@@ -50,42 +50,15 @@ impl GpuConv2d {
         weight: GpuTensor,
         bias: Option<GpuTensor>,
     ) -> Result<Self> {
-        if !c.transposed && c.output_padding.iter().any(|&n| n != 0) {
-            return Err(invalid("output padding requires a transposed convolution"));
-        }
-        let rank = c.kernel_size.len();
-        let expand = |v: &[usize], neutral: usize| match v {
-            [x] if rank == 1 => Ok([neutral, *x]),
-            [y, x] if rank == 2 => Ok([*y, *x]),
-            [_, y, x] if rank == 3 => Ok([*y, *x]),
-            _ => Err(invalid("expected one to three matching spatial axes")),
-        };
-        let output_padding = expand(&c.output_padding, 0)?;
+        let (config, output_padding) = normalize_conv(c)?;
         let conv = Self {
-            config: Conv2dConfig {
-                in_channels: c.in_channels,
-                out_channels: c.out_channels,
-                groups: c.groups,
-                bias: c.bias,
-                kernel_size: expand(&c.kernel_size, 1)?,
-                stride: expand(&c.stride, 1)?,
-                padding: expand(&c.padding, 0)?,
-                dilation: expand(&c.dilation, 1)?,
-            },
-            rank,
+            config,
+            rank: c.kernel_size.len(),
             nd: Some(Arc::new(c.clone())),
-            output_padding: c.transposed.then_some(output_padding),
+            output_padding,
             weight,
             bias,
         };
-        if c.kernel_size.contains(&0)
-            || c.stride.contains(&0)
-            || c.dilation.contains(&0)
-            || (0..rank)
-                .any(|i| c.output_padding[i] >= c.stride[i] && c.output_padding[i] >= c.dilation[i])
-        {
-            return Err(invalid("invalid convolution window or output padding"));
-        }
         conv.validate(&conv.weight.gpu)?;
         Ok(conv)
     }
@@ -174,7 +147,8 @@ impl GpuConv2d {
             x
         };
         let mut layout = Layout::new(
-            input,
+            gpu,
+            input.shape(),
             self.config,
             None,
             0,
@@ -426,21 +400,59 @@ fn transposed_span(n: usize, k: usize, s: usize, p: usize, d: usize, op: usize) 
     Ok(padded as usize - 2 * p)
 }
 
-struct Layout {
-    params: [u32; 26],
-    output: Vec<usize>,
+pub(crate) fn normalize_conv(c: &ConvNdConfig) -> Result<(Conv2dConfig, Option<[usize; 2]>)> {
+    if !c.transposed && c.output_padding.iter().any(|&n| n != 0) {
+        return Err(invalid("output padding requires a transposed convolution"));
+    }
+    let rank = c.kernel_size.len();
+    let expand = |v: &[usize], neutral: usize| match v {
+        [x] if rank == 1 => Ok([neutral, *x]),
+        [y, x] if rank == 2 => Ok([*y, *x]),
+        [_, y, x] if rank == 3 => Ok([*y, *x]),
+        _ => Err(invalid("expected one to three matching spatial axes")),
+    };
+    let output_padding = expand(&c.output_padding, 0)?;
+    if c.stride.len() != rank
+        || c.dilation.len() != rank
+        || c.kernel_size.contains(&0)
+        || c.stride.contains(&0)
+        || c.dilation.contains(&0)
+        || (0..rank)
+            .any(|i| c.output_padding[i] >= c.stride[i] && c.output_padding[i] >= c.dilation[i])
+    {
+        return Err(invalid("invalid convolution window or output padding"));
+    }
+    Ok((
+        Conv2dConfig {
+            in_channels: c.in_channels,
+            out_channels: c.out_channels,
+            groups: c.groups,
+            bias: c.bias,
+            kernel_size: expand(&c.kernel_size, 1)?,
+            stride: expand(&c.stride, 1)?,
+            padding: expand(&c.padding, 0)?,
+            dilation: expand(&c.dilation, 1)?,
+        },
+        c.transposed.then_some(output_padding),
+    ))
+}
+
+pub(crate) struct Layout {
+    pub(crate) params: [u32; 26],
+    pub(crate) output: Vec<usize>,
 }
 
 impl Layout {
-    fn new(
-        input: &GpuTensor,
+    pub(crate) fn new(
+        gpu: &Gpu,
+        input: &[usize],
         c: Conv2dConfig,
         adaptive: Option<[usize; 2]>,
         kind: usize,
         output_padding: Option<[usize; 2]>,
         volume: Option<&ConvNdConfig>,
     ) -> Result<Self> {
-        let (n, channels, depth, h, w) = match *input.shape() {
+        let (n, channels, depth, h, w) = match *input {
             [batch, ch, z, h, w] if volume.is_some() => (batch, ch, z, h, w),
             [ch, z, h, w] if volume.is_some() => (1, ch, z, h, w),
             [batch, ch, h, w] => (batch, ch, 1, h, w),
@@ -467,7 +479,7 @@ impl Layout {
             _ => [span(h, kh, sy, py, dy)?, span(w, kw, sx, px, dx)?],
         };
         let mut output = vec![c.out_channels, rows, cols];
-        if input.shape().len() == 4 + usize::from(volume.is_some()) {
+        if input.len() == 4 + usize::from(volume.is_some()) {
             output.insert(0, n);
         }
         let mut params = [
@@ -512,13 +524,13 @@ impl Layout {
                 span(depth, k, s, p, d)?
             };
             output.insert(output.len() - 2, planes);
-            input.gpu.bytes(&output)?;
+            gpu.bytes(&output)?;
             params[2] = (depth * h) as u32;
             params[5] = (planes * rows) as u32;
             params[7] = (k * kh) as u32;
             params[20..].copy_from_slice(&[h, rows, kh, s, p, d].map(|v| v as u32));
         } else {
-            input.gpu.bytes(&output)?;
+            gpu.bytes(&output)?;
         }
         // Transposition swaps the two grids. All three kernels share this convention.
         if output_padding.is_some() {
@@ -736,7 +748,7 @@ impl Gpu {
             padding: op.padding,
             ..Default::default()
         };
-        let mut layout = Layout::new(x, c, op.adaptive, op.kind, None, None)?;
+        let mut layout = Layout::new(&x.gpu, x.shape(), c, op.adaptive, op.kind, None, None)?;
         if let Some(dy) = dy {
             layout.check_seed(self, dy)?;
         }

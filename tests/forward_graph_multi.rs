@@ -307,3 +307,59 @@ fn invalid_step_counts_time_axes_and_state_changes_return_errors() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn inline_graph_remaps_ports_checks_shapes_and_keeps_aliases() -> Result<()> {
+    let child = ForwardGraph::build_multi(3, |g, x| {
+        let mask = g.expect_dim(x[0], 0, 2, Some(2))?;
+        let value = g.where_positive(mask, x[1], x[2])?;
+        let y = g.apply_named(value, "selected", &Relu)?;
+        Ok(vec![x[1], y, g.detach(y)?, y])
+    })?;
+    let foreign = ForwardGraph::new().input();
+    let model = ForwardGraph::build_multi(3, |g, x| {
+        assert!(g.call_graph(&child, &x[..2]).is_err());
+        assert!(g.call_graph(&child, &[x[0], foreign, x[2]]).is_err());
+        assert!(g.call_graph(&child.unrolled(2, 0, None)?, x).is_err());
+        assert!(g.operations().is_empty());
+        let y = g.call_graph(&child, &[x[2], x[1], x[0]])?;
+        let z = g.call_module(&child, &[x[2], y[1], x[0]])?;
+        Ok(vec![y[0], y[1], y[2], y[3], z[1]])
+    })?;
+    assert_eq!(model.layer_name(3), Some("selected"));
+    assert_eq!(model.layer_name(7), Some("selected_2"));
+    let a = Tensor::parameter(vec![2., 3.], [2])?;
+    let b = Tensor::parameter(vec![5., 7.], [2])?;
+    let mask = Tensor::parameter(vec![-1., 1.], [2])?;
+    assert!(
+        model
+            .forward_multi(&[&a, &b, &Tensor::parameter(vec![1.], [1])?])
+            .is_err()
+    );
+    let y = model.forward_multi(&[&a, &b, &mask])?;
+    assert_eq!(y[0].id(), b.id());
+    assert_eq!(y[1].id(), y[3].id());
+    assert_eq!(y[4].data(), [2., 7.]);
+    y[4].add(&y[2])?.sum()?.backward()?;
+    assert_eq!(a.grad().unwrap(), [1., 0.]);
+    assert_eq!(b.grad().unwrap(), [0., 1.]);
+    Ok(())
+}
+
+#[test]
+fn inline_module_rejects_undeclared_parameters() -> Result<()> {
+    #[derive(Debug)]
+    struct Partial(Tensor);
+    impl Module for Partial {
+        fn parameters(&self) -> Vec<Tensor> {
+            vec![self.0.clone()]
+        }
+        fn forward_graph(&self) -> Result<Option<ForwardGraph<'_>>> {
+            Ok(Some(ForwardGraph::new()))
+        }
+    }
+    let partial = Partial(Tensor::parameter(vec![1.], [])?);
+    let mut g = ForwardGraph::new();
+    assert!(g.call_module(&partial, &[g.input()]).is_err());
+    Ok(())
+}

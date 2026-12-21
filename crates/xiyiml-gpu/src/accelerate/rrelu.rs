@@ -42,6 +42,20 @@ impl<'a> RRelu<'a> {
         if !self.layer.is_training() {
             return x.activate(Activation::LeakyRelu(((lower + upper) * 0.5) as f32));
         }
+        let (output, slopes) = self.sampled(x)?;
+        if self.capture {
+            self.slopes.replace(Some(slopes));
+        }
+        Ok(output)
+    }
+
+    /// Return the actual sampled slopes, including slopes at exactly zero.
+    pub(super) fn sampled(&self, x: &GpuTensor) -> Result<(GpuTensor, GpuTensor)> {
+        let (lower, upper) = self.layer.bounds();
+        if !self.layer.is_training() {
+            let act = Activation::LeakyRelu(((lower + upper) * 0.5) as f32);
+            return Ok((x.activate(act)?, x.activation_vjp(act, &x.affine(0., 1.)?)?));
+        }
         let gpu = &x.gpu;
         let n = x.numel() as u32;
         let groups = n.div_ceil(256);
@@ -81,10 +95,7 @@ impl<'a> RRelu<'a> {
         ];
         gpu.record(|enc| {
             enc.compute(&ops);
-            if self.capture {
-                self.slopes.replace(Some(slopes));
-            }
-            Ok(y)
+            Ok((y, slopes))
         })
     }
 

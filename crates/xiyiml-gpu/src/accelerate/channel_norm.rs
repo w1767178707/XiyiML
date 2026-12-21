@@ -3,10 +3,10 @@ use training::LayerStep;
 
 #[derive(Debug, Clone)]
 pub(super) struct ChannelNorm {
-    groups: usize,
+    pub(super) groups: usize,
     channels: usize,
     spatial_rank: Option<usize>,
-    eps: f32,
+    pub(super) eps: f32,
     pub(super) params: Vec<GpuTensor>,
     pub(super) running: Vec<(Tensor, GpuTensor)>,
     momentum: Option<f32>,
@@ -64,11 +64,11 @@ impl ChannelNorm {
         }))
     }
 
-    fn frozen_stats(&self) -> bool {
+    pub(super) fn frozen_stats(&self) -> bool {
         !self.running.is_empty() && self.momentum.is_none()
     }
 
-    fn layout(&self, x: &GpuTensor) -> Result<[usize; 3]> {
+    pub(super) fn layout(&self, x: &GpuTensor) -> Result<[usize; 3]> {
         let shape = x.shape();
         let batch = match self.spatial_rank {
             Some(d) if shape.len() == d + 1 && shape[0] == self.channels => 1,

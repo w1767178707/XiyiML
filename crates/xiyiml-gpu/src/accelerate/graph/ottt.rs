@@ -19,10 +19,10 @@ impl Gpu {
     pub fn accelerate_ottt<'a>(&self, net: &'a OtttSequential) -> Result<GpuOttt<'a>> {
         net.validate_initialized()?;
         let mut builder = Builder::default();
-        builder.expand(self, 0, &net.online_graph(false)?, "initial", 0)?;
+        builder.root(self, &net.online_graph(false)?, "initial")?;
         let mut first = std::mem::take(&mut builder.graph);
         builder.graph.reused.resize(builder.layers.len(), false);
-        let out = builder.expand(self, 0, &net.online_graph(true)?, "next", 0)?;
+        let out = builder.root(self, &net.online_graph(true)?, "next")?;
         first.reused.resize(builder.layers.len(), false);
         for (a, b) in first.reused.iter_mut().zip(&builder.graph.reused) {
             *a |= b;

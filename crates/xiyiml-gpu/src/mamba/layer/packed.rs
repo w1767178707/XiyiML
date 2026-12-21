@@ -263,7 +263,7 @@ impl GpuMamba3 {
         })
     }
 
-    /// Gradients use the same [tokens,D] offset intervals as the input.
+    /// Gradients use the same `[tokens,D]` offset intervals as the input.
     pub fn vjp_packed(
         &self,
         x: &GpuTensor,

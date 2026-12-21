@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "xiyiml"
-version = "0.1.5-alpha"
+version = "0.1.6-alpha"
 edition = "2024"
 rust-version = "1.100"
 description = "希夷（XiyiML）是一套使用安全 Rust 构建的人工智能研究框架。"
@@ -68,9 +68,9 @@ include = [
 ]
 
 [dependencies]
-xiyiml-cpu-ann = { path = "crates/xiyiml-cpu-ann", version = "=0.1.5-alpha" }
-xiyiml-cpu-snn = { path = "crates/xiyiml-cpu-snn", version = "=0.1.5-alpha" }
-xiyiml-datasets = { path = "crates/xiyiml-datasets", version = "=0.1.5-alpha" }
+xiyiml-cpu-ann = { path = "crates/xiyiml-cpu-ann", version = "=0.1.6-alpha" }
+xiyiml-cpu-snn = { path = "crates/xiyiml-cpu-snn", version = "=0.1.6-alpha" }
+xiyiml-datasets = { path = "crates/xiyiml-datasets", version = "=0.1.6-alpha" }
 
 [lints.rust]
 unsafe_code = "forbid"

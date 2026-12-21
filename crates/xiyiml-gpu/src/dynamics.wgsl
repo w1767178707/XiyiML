@@ -1,5 +1,5 @@
 struct Params {
-    steps: u32, width: u32, substeps: u32, solver: u32,
+    steps: u32, width: u32, substeps: u32, _solver: u32,
     has_state: u32, has_final: u32, rate: u32, output_kind: u32,
     dt: f32, surrogate: u32, alpha: f32, detach_reset: u32,
     threshold: f32, beta: f32, terms: u32, soft: u32,
@@ -9,6 +9,10 @@ struct Params {
     h: f32, j: f32, k: f32, l: f32,
 }
 override model: u32;
+override solver: u32;
+// 0 = fixed coefficients, 1 = learn HH with spikes, 2 = learn HH with voltage.
+override hh_mode: u32;
+override hh_checkpoint: u32;
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> currents: array<f32>;
@@ -17,7 +21,25 @@ override model: u32;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 @group(0) @binding(4) var<storage, read_write> state: array<f32>;
 @group(0) @binding(5) var<storage, read_write> history: array<f32>;
-@group(0) @binding(6) var<storage, read> final_seed: array<f32>;
+@group(0) @binding(6) var<storage, read> log_gains: array<f32>;
+@group(0) @binding(7) var<storage, read> final_seed: array<f32>;
+@group(0) @binding(8) var<storage, read_write> grad_log_gains: array<f32>;
+
+fn train_channels() -> bool {
+    return model == 5u && hh_mode != 0u;
+}
+
+fn conductances() -> vec3f {
+    let base = vec3f(p.a,p.b,p.c);
+    if !train_channels() { return base; }
+    let z = vec3f(log_gains[0],log_gains[1],log_gains[2]);
+    let g = base*exp(z);
+    let mask = vec3u(0x7f800000u);
+    if any((bitcast<vec3u>(z) & mask) == mask) || any((bitcast<vec3u>(g) & mask) == mask) {
+        return vec3f(bitcast<f32>(0x7fc00000u));
+    }
+    return g;
+}
 
 fn nstate() -> u32 {
     if model == 5u { return 4u; }
@@ -28,6 +50,8 @@ fn nstate() -> u32 {
 struct Derivative {
     value: vec4f,
     adjoint: mat4x4f,
+    // Derivative of the total inward current w.r.t. the three log gains.
+    channel: vec3f,
 }
 
 fn derivative(v: f32, w: f32, dv: vec2f, dw: vec2f) -> Derivative {
@@ -38,55 +62,41 @@ fn derivative(v: f32, w: f32, dv: vec2f, dw: vec2f) -> Derivative {
     return r;
 }
 
-// x/expm1(x) and its derivative. A local series avoids cancellation near zero.
-fn inverse_exprel(x: f32) -> vec2f {
-    if abs(x) < 0.25 {
-        let z = x * x;
-        return vec2f(1.0 - 0.5*x + z*(1.0/12.0 - z*(1.0/720.0 - z/30240.0)),
-                    -0.5 + x*(1.0/6.0 - z*(1.0/180.0 - z/5040.0)));
-    }
-    let e = exp(x);
-    let m = e - 1.0;
-    return vec2f(x/m,(m-x*e)/(m*m));
-}
-
-fn gate(change: vec2f, decay: vec2f, variable: f32) -> vec3f {
+fn gate(r: GateRates, k: u32, variable: f32) -> vec3f {
+    let change = vec2f(r.open[k],r.dv_open[k]);
+    let decay = vec2f(r.close[k],r.dv_close[k]);
     return vec3f((change*(1.0-variable) - decay*variable)*p.g, -(change.x+decay.x)*p.g);
 }
 
-fn ionic(x: vec4f, current: f32) -> Derivative {
+fn ionic(x: vec4f, current: f32, g: vec3f) -> Derivative {
     let hh = model == 5u;
     let v = x.x;
     let h = select(x.y,x.z,hh);
     let n = select(x.z,x.w,hh);
-    let sodium = inverse_exprel(-(v+select(35.0,40.0,hh))/10.0)*vec2f(1.0,-0.1);
-    let close_m = 4.0*exp(-(v+select(60.0,65.0,hh))/18.0)*vec2f(1.0,-1.0/18.0);
-    let sum = sodium+close_m;
-    let m = select(sodium.x/sum.x,x.y,hh);
-    let open_h = 0.07*exp(-(v+select(58.0,65.0,hh))/20.0)*vec2f(1.0,-0.05);
-    let bh = 1.0/(exp(-(v+select(28.0,35.0,hh))/10.0)+1.0);
-    let close_h = vec2f(bh,0.1*bh*(1.0-bh));
-    let potassium = inverse_exprel(-(v+select(34.0,55.0,hh))/10.0)*vec2f(0.1,-0.01);
-    let close_n = 0.125*exp(-(v+select(44.0,65.0,hh))/80.0)*vec2f(1.0,-1.0/80.0);
-    let dm = gate(sodium,close_m,m);
-    let dh = gate(open_h,close_h,h);
-    let dn = gate(potassium,close_n,n);
-    let g_na = m*m*m*h*p.a;
-    let g_k = n*n*n*n*p.b;
-    let dv = (current-g_na*(v-p.d)-g_k*(v-p.e)-(v-p.f)*p.c)/p.cap;
-    let jv = -(g_na+g_k+p.c)/p.cap;
-    let jm = -3.0*m*m*h*p.a*(v-p.d)/p.cap;
-    let jh = -m*m*m*p.a*(v-p.d)/p.cap;
-    let jn = -4.0*n*n*n*p.b*(v-p.e)/p.cap;
+    let rates = gate_rates(v,hh);
+    let sum_m = rates.open.x + rates.close.x;
+    let m = select(rates.open.x/sum_m,x.y,hh);
+    let dm = gate(rates,0u,m);
+    let dh = gate(rates,1u,h);
+    let dn = gate(rates,2u,n);
+    let g_na = m*m*m*h*g.x;
+    let g_k = n*n*n*n*g.y;
+    let currents_out = vec3f(g_na*(v-p.d),g_k*(v-p.e),(v-p.f)*g.z);
+    let dv = (current-currents_out.x-currents_out.y-currents_out.z)/p.cap;
+    let jv = -(g_na+g_k+g.z)/p.cap;
+    let jm = -3.0*m*m*h*g.x*(v-p.d)/p.cap;
+    let jh = -m*m*m*g.x*(v-p.d)/p.cap;
+    let jn = -4.0*n*n*n*g.y*(v-p.e)/p.cap;
     var r: Derivative;
     if hh {
+        r.channel = -currents_out;
         r.value = vec4f(dv,dm.x,dh.x,dn.x);
         r.adjoint[0] = vec4f(jv,jm,jh,jn);
         r.adjoint[1] = vec4f(dm.y,dm.z,0.0,0.0);
         r.adjoint[2] = vec4f(dh.y,0.0,dh.z,0.0);
         r.adjoint[3] = vec4f(dn.y,0.0,0.0,dn.z);
     } else {
-        let dm_inf = (sodium.y - m*sum.y) / sum.x;
+        let dm_inf = (rates.dv_open.x - m*(rates.dv_open.x+rates.dv_close.x)) / sum_m;
         r.value = vec4f(dv,dh.x,dn.x,0.0);
         r.adjoint[0] = vec4f(jv+jm*dm_inf,jh,jn,0.0);
         r.adjoint[1] = vec4f(dh.y,dh.z,0.0,0.0);
@@ -128,7 +138,7 @@ fn morris_lecar(x: vec4f, current: f32) -> Derivative {
 }
 
 // Columns of adjoint are gradients of individual RHS components.
-fn rhs(x: vec4f, current: f32) -> Derivative {
+fn rhs(x: vec4f, current: f32, g: vec3f) -> Derivative {
     let v = x.x;
     let w = x.y;
     if model == 0u {
@@ -159,7 +169,7 @@ fn rhs(x: vec4f, current: f32) -> Derivative {
         r.adjoint[2][2] = -1.0/p.f;
         return r;
     }
-    if model == 5u || model == 6u { return ionic(x,current); }
+    if model == 5u || model == 6u { return ionic(x,current,g); }
     if model == 7u {
         let square = v*v;
         r.value = vec4f(w-square*v*p.a+square*p.b-x.z+current,
@@ -174,6 +184,7 @@ fn rhs(x: vec4f, current: f32) -> Derivative {
 struct Stages {
     next: vec4f,
     j1: mat4x4f, j2: mat4x4f, j3: mat4x4f, j4: mat4x4f,
+    channel: mat4x3f,
 }
 
 fn refractory_margin() -> f32 {
@@ -184,7 +195,7 @@ fn can_fire(x: vec4f) -> bool {
     return model != 4u || x.y < p.dt-refractory_margin();
 }
 
-fn integrate(x: vec4f, current: f32) -> Stages {
+fn integrate(x: vec4f, current: f32, g: vec3f) -> Stages {
     var s: Stages;
     let dt = p.dt;
     if model == 4u {
@@ -196,25 +207,29 @@ fn integrate(x: vec4f, current: f32) -> Stages {
         }
         return s;
     }
-    let k1 = rhs(x,current);
+    let k1 = rhs(x,current,g);
     s.j1 = k1.adjoint;
-    if p.solver == 0u {
+    s.channel[0] = k1.channel;
+    if solver == 0u {
         s.next = x+k1.value*dt;
         if model == 1u && p.e != 0.0 {
             s.next.y = x.y+(s.next.x*p.b-x.y)*(dt*p.a);
         }
         return s;
     }
-    let k2 = rhs(x+k1.value*(dt*0.5),current);
+    let k2 = rhs(x+k1.value*(dt*0.5),current,g);
     s.j2 = k2.adjoint;
-    if p.solver == 1u {
+    s.channel[1] = k2.channel;
+    if solver == 1u {
         s.next = x+k2.value*dt;
         return s;
     }
-    let k3 = rhs(x+k2.value*(dt*0.5),current);
-    let k4 = rhs(x+k3.value*dt,current);
+    let k3 = rhs(x+k2.value*(dt*0.5),current,g);
+    let k4 = rhs(x+k3.value*dt,current,g);
     s.j3 = k3.adjoint;
     s.j4 = k4.adjoint;
+    s.channel[2] = k3.channel;
+    s.channel[3] = k4.channel;
     s.next = x+(k1.value+k2.value*2.0+k3.value*2.0+k4.value)*(dt/6.0);
     return s;
 }
@@ -222,6 +237,23 @@ fn integrate(x: vec4f, current: f32) -> Stages {
 struct Pullback {
     state: vec4f,
     current: f32,
+    channel: vec3f,
+}
+
+// The three HH gates couple to voltage but never directly to each other.
+fn apply_adjoint(a: mat4x4f, k: vec4f) -> vec4f {
+    if model == 5u {
+        let dv = dot(vec3f(a[1].x,a[2].x,a[3].x),k.yzw);
+        return a[0]*k.x + vec4f(dv,a[1].y*k.y,a[2].z*k.z,a[3].w*k.w);
+    }
+    return a*k;
+}
+
+// Each stage injects its applied and ionic currents through dv/dt.
+fn finish(s: Stages, prior: vec4f, kv: vec4f) -> Pullback {
+    var dg = vec3f(0.0);
+    if train_channels() { dg = (s.channel*kv)/p.cap; }
+    return Pullback(prior,(kv.x+kv.y+kv.z+kv.w)/p.cap,dg);
 }
 
 // Reverse the actual Runge–Kutta stages in their discrete order.
@@ -229,11 +261,11 @@ fn pullback(s: Stages, q: vec4f, x: vec4f, current: f32) -> Pullback {
     let dt = p.dt;
     if model == 4u {
         if can_fire(x) {
-            return Pullback(vec4f(q.x,-q.x*(current+p.a)/p.cap,0.0,0.0),q.x*(dt-x.y)/p.cap);
+            return Pullback(vec4f(q.x,-q.x*(current+p.a)/p.cap,0.0,0.0),q.x*(dt-x.y)/p.cap,vec3f(0.0));
         }
-        return Pullback(vec4f(q.x,select(0.0,q.y,x.y>dt+refractory_margin()),0.0,0.0),0.0);
+        return Pullback(vec4f(q.x,select(0.0,q.y,x.y>dt+refractory_margin()),0.0,0.0),0.0,vec3f(0.0));
     }
-    if p.solver == 0u {
+    if solver == 0u {
         var prior = q;
         var k = q*dt;
         if model == 1u && p.e != 0.0 {
@@ -241,22 +273,22 @@ fn pullback(s: Stages, q: vec4f, x: vec4f, current: f32) -> Pullback {
             prior.y *= 1.0-p.a*dt;
             k = vec4f(prior.x*dt,0.0,0.0,0.0);
         }
-        return Pullback(prior+s.j1*k,k.x/p.cap);
+        return finish(s,prior+apply_adjoint(s.j1,k),vec4f(k.x,0.0,0.0,0.0));
     }
-    if p.solver == 1u {
+    if solver == 1u {
         let k2 = q*dt;
-        let u2 = s.j2*k2;
+        let u2 = apply_adjoint(s.j2,k2);
         let k1 = u2*(dt*0.5);
-        return Pullback(q+u2+s.j1*k1,(k1.x+k2.x)/p.cap);
+        return finish(s,q+u2+apply_adjoint(s.j1,k1),vec4f(k1.x,k2.x,0.0,0.0));
     }
     let k4 = q*(dt/6.0);
-    let u4 = s.j4*k4;
+    let u4 = apply_adjoint(s.j4,k4);
     let k3 = 2.0*k4+u4*dt;
-    let u3 = s.j3*k3;
+    let u3 = apply_adjoint(s.j3,k3);
     let k2 = 2.0*k4+u3*(dt*0.5);
-    let u2 = s.j2*k2;
+    let u2 = apply_adjoint(s.j2,k2);
     let k1 = k4+u2*(dt*0.5);
-    return Pullback(q+u4+u3+u2+s.j1*k1,(k1.x+k2.x+k3.x+k4.x)/p.cap);
+    return finish(s,q+u4+u3+u2+apply_adjoint(s.j1,k1),vec4f(k1.x,k2.x,k3.x,k4.x));
 }
 
 fn reset_voltage() -> f32 {
@@ -295,6 +327,8 @@ fn scan(@builtin(global_invocation_id) gid: vec3u) {
         for (var k = 0u; k<nstate(); k++) { x[k] = source[k*p.width+i]; }
     }
     let nan = bitcast<f32>(0x7fc00000u);
+    let g = conductances();
+    let voltage = model == 5u && hh_mode == 2u;
     var total = 0.0;
     var legal = valid(x);
     for (var t = 0u; t<p.steps; t++) {
@@ -311,13 +345,14 @@ fn scan(@builtin(global_invocation_id) gid: vec3u) {
         }
         var count = 0.0;
         for (var sub = 0u; sub<p.substeps; sub++) {
-            if p.output_kind >= 2u {
-                let start = (t*p.substeps+sub)*nstate();
+            let step = t*p.substeps+sub;
+            if p.output_kind >= 2u && (hh_checkpoint == 0u || step%8u == 0u) {
+                let start = select(step,step/8u,hh_checkpoint != 0u)*nstate();
                 for (var k = 0u; k<nstate(); k++) {
                     history[(start+k)*p.width+i] = select(nan,x[k],legal);
                 }
             }
-            let next = integrate(x,current).next;
+            let next = integrate(x,current,g).next;
             let fire = next.x>=p.threshold && can_fire(x);
             if model < 5u {
                 x = next;
@@ -328,17 +363,25 @@ fn scan(@builtin(global_invocation_id) gid: vec3u) {
                     x.y += jump();
                 }
             } else {
-                count += select(0.0,1.0,fire && x.x<p.threshold);
+                if !voltage { count += select(0.0,1.0,fire && x.x<p.threshold); }
                 x = next;
             }
             legal = legal && valid(x);
             if !legal { x = vec4f(nan); count = nan; }
         }
-        if p.rate != 0u { total += count; } else { output[j] = count; }
+        let value = select(count,x.x,voltage);
+        if p.rate != 0u { total += value; } else { output[j] = value; }
         if (p.output_kind & 1u) != 0u { write_state(j,p.steps*p.width,x); }
     }
     if (p.output_kind & 1u) == 0u { write_state(i,p.width,x); }
     if p.rate != 0u { output[i] = total/f32(p.steps); }
+}
+
+fn read_state(step: u32, lane: u32) -> vec4f {
+    var x = vec4f(0.0);
+    let start = step*nstate();
+    for (var k = 0u; k<nstate(); k++) { x[k] = history[(start+k)*p.width+lane]; }
+    return x;
 }
 
 @compute @workgroup_size(128)
@@ -346,12 +389,16 @@ fn reverse_scan(@builtin(global_invocation_id) gid: vec3u) {
     let i = gid.x + gid.y*65535u*128u;
     if i >= p.width { return; }
     var carry = vec4f(0.0);
+    let g = conductances();
+    let voltage = model == 5u && hh_mode == 2u;
+    var dg = vec3f(0.0);
+    var block: array<vec4f, 8>;
     if p.has_final != 0u && p.output_kind == 2u {
         for (var k = 0u; k<nstate(); k++) { carry[k] = final_seed[k*p.width+i]; }
     }
     for (var t = p.steps; t>0u; t--) {
         let j = (t-1u)*p.width + i;
-        if p.output_kind == 3u {
+        if p.has_final != 0u && p.output_kind == 3u {
             for (var k = 0u; k<nstate(); k++) {
                 carry[k] += final_seed[k*p.width*p.steps+j];
             }
@@ -360,32 +407,51 @@ fn reverse_scan(@builtin(global_invocation_id) gid: vec3u) {
         let current = currents[base];
         var dy: f32;
         if p.rate != 0u { dy = source[i]/f32(p.steps); } else { dy = source[j]; }
+        // Voltage is sampled once at the frame boundary, not at each substep.
+        if voltage { carry.x += dy; }
         var dx = 0.0;
         for (var sub = p.substeps; sub>0u; sub--) {
-            var x = vec4f(0.0);
-            let start = ((t-1u)*p.substeps+sub-1u)*nstate();
-            for (var k = 0u; k<nstate(); k++) { x[k] = history[(start+k)*p.width+i]; }
-            let stages = integrate(x,current);
+            let step = (t-1u)*p.substeps + (sub-1u);
+            var x: vec4f;
+            if hh_checkpoint != 0u {
+                // Replay each block once. A block can span several different
+                // current frames, and the last one need not contain 8 steps.
+                let offset = step%8u;
+                if offset==7u || (t==p.steps && sub==p.substeps) {
+                    var replay = read_state(step/8u, i);
+                    block[0] = replay;
+                    for (var k = 0u; k<offset; k++) {
+                        let frame = (step-offset+k)/p.substeps;
+                        replay = integrate(replay,currents[frame*p.width+i],g).next;
+                        if !valid(replay) { replay = vec4f(bitcast<f32>(0x7fc00000u)); }
+                        block[k+1u] = replay;
+                    }
+                }
+                x = block[offset];
+            } else {
+                x = read_state(step,i);
+            }
+            let stages = integrate(x,current,g);
             let v = stages.next.x;
             let fire = v>=p.threshold && can_fire(x);
             var extra = 0.0;
-            let slope = surrogate_slope(v-p.threshold);
             if model < 5u {
-                var dg = dy;
+                var event_grad = dy;
                 if p.detach_reset == 0u {
                     let dv = reset_voltage()-select(v,p.threshold,p.soft!=0u);
-                    dg += carry.x*dv + carry.y*jump();
+                    event_grad += carry.x*dv + carry.y*jump();
                 }
                 if p.soft==0u && fire { carry.x = 0.0; }
-                if can_fire(x) { carry.x += dg*slope; }
-            } else {
-                if x.x<p.threshold { carry.x += dy*slope; }
+                if can_fire(x) { carry.x += event_grad*surrogate_slope(v-p.threshold); }
+            } else if !voltage {
+                if x.x<p.threshold { carry.x += dy*surrogate_slope(v-p.threshold); }
                 if fire { extra = -dy*surrogate_slope(x.x-p.threshold); }
             }
             let back = pullback(stages,carry,x,current);
             carry = back.state;
             carry.x += extra;
             dx += back.current;
+            dg += back.channel;
         }
         output[base] = dx;
         if model == 3u {
@@ -394,4 +460,9 @@ fn reverse_scan(@builtin(global_invocation_id) gid: vec3u) {
         }
     }
     write_state(i,p.width,carry);
+    if train_channels() {
+        grad_log_gains[i] = dg.x;
+        grad_log_gains[p.width+i] = dg.y;
+        grad_log_gains[2u*p.width+i] = dg.z;
+    }
 }

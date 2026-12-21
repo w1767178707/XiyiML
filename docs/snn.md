@@ -4,7 +4,7 @@
 
 `xiyiml::snn` 与框架的张量、自动微分、优化器和 SafeTensors 共用一套接口。神经元可接入 `SpikingLayer`，用 17 种二值发放替代梯度之一通过时间训练输入连接。连续模型保留完整动作电位，复位模型在发放时重置指定状态。
 
-Backpropagation through time (BPTT) uses hard firing events and a choice of 17 surrogate derivatives. Physical coefficients in configuration structs are fixed. You can differentiate currents, floating initial states and synaptic weights. KLIF, PLIF, parametric IF and SRM also expose trainable internal parameters.
+Backpropagation through time (BPTT) uses hard firing events and a choice of 17 surrogate derivatives. You can differentiate currents, floating initial states and synaptic weights. KLIF, PLIF, parametric IF, SRM and `TrainableHh` also expose trainable internal parameters.
 
 ## 神经元选择 · Choosing a cell
 
@@ -76,6 +76,257 @@ fn main() -> Result<()> {
 - HH、Wang–Buzsáki、Morris–Lecar、IFB 使用 ms、mV、µA/cm²。HR 为无量纲。电导型输入末轴为 `[I, Δg_e, Δg_i]`，单位分别是 pA、nS、nS。每帧只在开始时加入一次非负电导增量，电导跨复位保留。
 
 The solver holds current constant for each frame and evaluates events at substep boundaries. Increase the substep count to check convergence. Continuous waveforms count upward threshold crossings. Reset cells emit at most once per substep. For conductance input `[T, ..., 3]`, the last axis holds applied current (pA) and two nonnegative synaptic increments (nS), applied once at frame onset. The output is `[T, ...]`. The default integrator is RK4. PIF uses the exact active part of each interval after its refractory clamp expires. The numerical solver uses F64 internally and stores frame states in the input dtype except for the F64 refractory clock.
+
+## HH 电导拟合 · Learning channel conductances
+
+`TrainableHh` 可直接放进 `SpikingLayer`、`Sequential` 和 `ForwardGraph`。它从 `HhConfig` 初始化，每次前向都使用新初态。唯一的可学习张量 `log_gains` 形状为 `[3]`，顺序为钠、钾、漏电导。每路电导等于基础值乘以对应参数的指数，三个参数初值均为 0。所有样本、神经元和时间步共享这组参数。基础电导为 0 的通道始终关闭。膜电容、反转电位、门速率、阈值和时间步由配置指定。
+
+```rust
+use xiyiml::{
+    DType, Result, Tensor, loss, nn::Module,
+    optim::{Adam, Optimizer},
+    snn::{HhConfig, HhReadout, Neuron, SpikingLayer, TrainableHh},
+};
+
+fn fit(current: &Tensor, target_mv: &Tensor) -> Result<Tensor> {
+    let cell = Neuron::hodgkin_huxley(HhConfig::default())?;
+    let model = SpikingLayer::sequence(
+        TrainableHh::new(cell, HhReadout::Voltage, DType::F32)?
+    );
+    let mut opt = Adam::with_config(model.trainable_parameters()?, Default::default())?;
+    for _ in 0..20 {
+        opt.zero_grad();
+        loss::mse(&model.forward(current)?, target_mv)?.backward()?;
+        opt.step()?;
+    }
+    Ok(model.cell().log_gains().clone())
+}
+```
+
+上例的电流和目标均为 F32，默认布局为 `[batch, time, ...]`。电流密度用 µA/cm²，电导密度用 mS/cm²，电压用 mV，时间用 ms。第一个电压样本对应第一帧积分结束的时刻。拟合电压用 `HhReadout::Voltage`，对积分步骤直接求导。训练发放行为用 `HhReadout::Spikes`，对向上越阈事件使用替代梯度。`SpikingLayer::rate` 沿时间取均值，分别得到平均电压或每帧平均发放次数。
+
+需要连接多个时间窗口时，用 `cell.hh_with_log_gains(input, initial, log_gains)` 返回脉冲和四个末态张量，或用 `hh_trace_with_log_gains` 取四条完整轨迹。输入为 `[time, ...]`，初态和末态按 `[v, m, h, n]` 排列。将上一个窗口的末态传给下一个窗口可以跨窗口求导。CPU 支持一阶反传和高阶求导，单输出层只生成所选读出。多种刺激可能产生相近的电压轨迹，拟合误差下降不能证明三个电导都已被唯一确定。
+
+Use `HhReadout::Voltage` for post-frame voltage regression and `HhReadout::Spikes` for surrogate gradients. The shared log gains multiply the configured Na, K and leak conductances by their exponentials. The CPU layer accepts F32 or F64. The [Vulkan training guide](gpu.md#hh-training) includes a runnable example for both devices.
+
+## HH cable
+
+多区室模型使用 `HhCable`。下面构造两个神经元。在第一个细胞的分叉处接出两条树突，向第二个胞体添加兴奋性连接，再从第二个胞体接回抑制性连接。使用完整源码中的示例可在 [CPU 或 GPU 上拟合电压记录](gpu.md#hh-cable-training)。
+
+```rust
+use xiyiml::{
+    DType, Result, Tensor,
+    snn::{HhCable, HhConfig, HhMorphology, HhSolver, HhSynapse},
+};
+
+fn circuit() -> Result<HhCable> {
+    let mut tree = HhMorphology::new();
+    let soma = tree.soma(18.)?;
+    let trunk = tree.dendrite(soma, 40., 2., 120.)?;
+    let left = tree.branch(trunk, 90., 1.5, 120., 3)?;
+    let tip = tree.dendrite(trunk, 60., 1.2, 120.)?;
+    let post = tree.soma(16.)?;
+    let cell = HhCable::new(tree, HhConfig::default(), DType::F32)?
+        .with_solver(HhSolver::RushLarsen, 2)?
+        .with_synapses(vec![
+            HhSynapse::excitatory(soma, post, 0.15),
+            HhSynapse::inhibitory(post, tip, 0.05),
+        ])?;
+    cell.edit_membranes(|i, m| {
+        if left.contains(&i) {
+            m.g_na *= 0.8;
+            m.capacitance *= 1.1;
+        }
+        if i == post {
+            m.e_k = -78.;
+            m.rate_h *= 0.9;
+        }
+    })?;
+    Ok(cell)
+}
+
+fn simulate() -> Result<(Tensor, Tensor)> {
+    let cell = circuit()?;
+    let n = cell.morphology().len();
+    let drive = Tensor::full(&[32, 4, n], 8., DType::F32)?;
+    let (_, state) = cell.multi_step_with_state(&drive, None)?;
+    cell.multi_step_with_state(&drive, Some(&state))
+}
+```
+
+### 形态、电流与状态
+
+- 在线推理时，CPU 的 `HhCable` 和 GPU 的 `GpuHhCable` 都提供 `single_step_with_state(&frame, previous.as_ref())`。输入单帧 `[..., N]`，返回同形状读出和下一帧需要的状态。首帧可传 `None`，此后将返回的状态保存到 `Some(state)`。每个流单独保存状态，开始新样本时清空。
+- `soma(diameter)` 创建一个等电位球形胞体。每个胞体都是一棵新树的根。`dendrite(parent, length, diameter, resistivity)` 添加一个圆柱区室。`branch` 的最后一个参数将总长等分，返回新建区室的索引范围。长和直径用 µm，电阻率用 Ω·cm。圆柱面积不计端面，相邻中心之间累加两侧半段电阻，胞体串联电阻取零。几何约定参考 [NEURON 的区室几何](https://www.neuronsimulator.org/en/latest/progref/modelspec/programmatic/topology/geometry.html)。
+- 已有离散模型可用 `add_compartment(parent, area_cm2, axial_ms)`，面积用 cm²，连接到父区室的总电导用 mS。父节点必须先创建，根节点传 `None` 和零电导。多个独立单区室细胞可直接用 `HhCable::population(count, config, dtype)`。
+- 设有 N 个区室和 S 条突触。直接调用时电流密度为 `[时间, ..., N]`，单位 µA/cm²，最后一维按区室添加顺序排列。默认逐帧输出同形状的电压（mV）。显式状态为 `[..., 4*N+S]`，依次存放每个区室的 `(v,m,h,n)`，再按连接顺序存放 S 个突触开放比例。缺省初态使用 `v_init`、平衡门控和关闭的突触。可用 `initial_state(&[batch])` 显式构造。
+- 上例的第二个窗口会向第一个窗口传递一阶梯度。截断反传时传入 `state.detach()` 得到的状态。常规训练可用 `SpikingLayer::sequence(cell)`，其默认输入是 `[批次, 时间, N]`。`SpikingLayer::rate` 取时间平均。需要脉冲时调用 `with_readout(HhReadout::Spikes)`，向上越过阈值时发放，使用 ATan 替代梯度。
+
+### 参数与求解
+
+`membranes()` 按区室返回物理量。`edit_membranes` 校验所有修改后一次性写入。请在绑定设备前编辑，训练后先同步回 CPU。每个区室的参数仅跨批次和时间共享。优化器看到的 `channels()` 形状为 `[N, 10]`。
+
+| 列（从 0 开始） | 物理量 | 优化变量 |
+| --- | --- | --- |
+| 0–2 | Na、K、漏电导密度（mS/cm²） | 相对基础值的对数增益 |
+| 3–5 | Na、K、漏反转电位（mV） | 电位本身 |
+| 6 | 膜电容密度（µF/cm²） | 相对基础值的对数增益 |
+| 7–9 | m、h、n 的速率倍率 | 相对 `rate_scale` 的对数增益 |
+
+基础值为零的通道保持关闭。速率倍率同时缩放对应门的开关速率，保留原 HH 电压依赖曲线。每条突触通过 `synapse_log_gains()` 训练峰值电导密度相对 `g_max` 的对数增益。突触的 `e_rev`、`v_half`、`slope` 分别使用 mV，时间常数 `tau` 使用 ms。
+
+### 训练形态与突触时间常数
+
+默认保留固定形态和原有参数布局。在上面的 `circuit()` 基础上，使用 `with_trainable_geometry()` 注册一个额外的参数张量。建议在绑定优化器前设置几何参数。
+
+```rust
+fn fitted_tree() -> Result<HhCable> {
+    let cell = circuit()?
+        .with_trainable_geometry()?
+        .with_solver(HhSolver::Implicit, 2)?
+        .with_iterations(32, 1e-5)?;
+    cell.set_compartment_scale(1, 1.08, 0.94, 1.03)?;
+    cell.set_synapse_tau(0, 2.5)?;
+    Ok(cell)
+}
+```
+
+- `set_compartment_scale(i, diameter, length, axial)` 接收相对原始形态的三个正倍率。示例把第 1 号区室的直径改为原来的 1.08 倍、长度改为 0.94 倍，再把由新尺寸算出的轴向电导乘以 1.03。`set_synapse_tau` 接收绝对时间常数。训练后可从 `effective_geometry()?` 读取各区室的面积和连接电导，用 `synapse_time_constants()?` 读取时间常数。
+- `geometry_log_gains()` 为长度 `3*N+S` 的一维张量。前面按区室交错存放直径、长度、轴向电导的对数倍率，末尾按突触顺序存放时间常数的对数倍率。圆柱面积正比于直径与长度的乘积，半段电阻正比于长度除以直径平方。相邻树突会共享几何变化引起的电阻梯度。
+- 胞体和手工指定的区室按直径倍率平方缩放面积，长度倍率须为 1。根节点的轴向倍率须为 1。这些无效槽位梯度为零。完全独立的等电位细胞在电流密度驱动下，面积会从方程中约掉。一次前向和反向期间，树的父子关系、区室数量和突触端点保持固定。重新调用 `with_synapses` 会重置边上的电导与时间倍率。
+
+### 在训练步骤之间搜索树突连接
+
+`cell.reparent(branch, Some(parent))?` 将一段圆柱树突和所有后代移接到编号更小的父区室。`None` 让这段树突成为独立树的根，原有化学突触仍保留。重新连接时按两端的半段电阻重算轴向电导，继续应用已有的几何倍率。移动操作不会重编号，输入、状态和优化器中的权重位置均可沿用。已经绑定到 GPU 的模型需要先同步权重，修改后重新绑定。
+
+`select_parent` 可以根据验证损失挑选连接。它同时评估当前连接，损失相同时保留原连接，发生错误时保留原拓扑。下例在上面的七区室模型上尝试改接 2 号区室。评分期间不要更新参数。这里做离散搜索，梯度用于优化每种拓扑下的连续参数。
+
+```rust
+fn choose_branch(cell: &mut HhCable, x: &Tensor, target: &Tensor) -> Result<Option<usize>> {
+    cell.select_parent(2, &[Some(0), Some(1), None], |candidate| {
+        xiyiml::no_grad(|| {
+            let (y, _) = candidate.multi_step_with_state(x, None)?;
+            let diff = y.sub(target)?;
+            diff.mul(&diff)?.mean()?.item()
+        })
+    })
+}
+```
+
+### 调整区室数量
+
+在两次训练更新之间用 `edit_topology` 增删区室、子树和突触。闭包中的索引随删除立即更新。整个编辑成功后才会替换原模型。下面假设 `cell` 是前文的七区室模型，`state` 和 `input` 对应编辑前的一段序列边界和下一段电流。
+
+```rust
+let mapping = cell.edit_topology(|tree| {
+    tree.remove_subtree(2)?;
+    tree.dendrite(0, 80., 1.8, 100.)?;
+    Ok(())
+})?;
+let state = mapping.remap_state(&state)?;
+let input = mapping.remap_input(&input)?;
+let (output, next) = cell.multi_step_with_state(&input, Some(&state))?;
+```
+
+`mapping.compartments()` 和 `mapping.synapses()` 给出新位置对应的旧索引。保留的行沿用已有权重及可训练标记。新增区室按静息状态初始化，新增电流和突触状态为零。直接调用 `edit_topology` 会产生新的叶张量，原优化器不能继续引用旧张量。正在训练的模型可以保留优化历史。
+
+- CPU 使用 `cell.edit_with_adam(&mut adam, edit)?` 或 `cell.edit_with_sgd(&mut sgd, edit)?`。编辑闭包与上例相同。几何增益、通道参数和突触的保留坐标沿用原有历史。新增坐标以零矩或零动量开始。若出现全新的突触参数张量，它加入首个可训练区室参数的参数组，步数从零开始。编辑失败时保留原模型和优化器。
+- GPU 可用[持续编辑会话](gpu.md#编辑后延续-adam)直接调用 `edit_topology`、`edit_batch` 或 `edit_window`，会话负责更新形状和迁移优化器历史。
+
+### 训练树突连接概率
+
+`HhTopology` 让梯度参与父节点选择。例如给 2 号区室提供三个候选连接，训练时同时优化 `logits()` 和所有候选树共享的通道、突触及几何参数。
+
+```rust
+use xiyiml::snn::HhTopology;
+
+let search = HhTopology::from_parents(cell, 2, &[Some(0), Some(1), None])?
+    .with_temperature(0.8)?;
+let (readout, state) = search.multi_step_with_state(&input, None)?;
+readout.sub(&target)?.square()?.mean()?.backward()?;
+let probabilities = search.probabilities()?;
+```
+
+每棵候选树独立积分，按 `softmax(logits / temperature)` 混合读出。候选树的区室数和编号必须一致，状态首轴为候选编号。脉冲读出得到加权计数。计算和历史内存随候选数量增长。也可将模型传给 `SpikingLayer::sequence` 或 `SpikingLayer::rate`，在 CPU 或 F32 GPU 上训练。训练后先同步权重，调用 `search.into_hard()?` 选出单棵树，再用验证集复核。区室增删仍属于离散编辑。
+
+### 学习已有树上的连接强度
+
+如果目标是筛选现有轴向连接，可用 `HhGatedTree` 同时学习多条边。每条父子连接的有效电导乘以 `sigmoid(logit)`，每个样本只需积分一棵树。状态、区室编号和化学突触端点保持原布局。下面的正则项惩罚预期保留边数。
+
+```rust
+use xiyiml::snn::HhGatedTree;
+let tree = HhGatedTree::new(cell, 0.8)?;
+let (voltage, _) = tree.multi_step_with_state(&input, None)?;
+let penalty = tree.probabilities()?.sum()?.scale(1e-4)?;
+voltage.sub(&target)?.square()?.mean()?.add(&penalty)?.backward()?;
+```
+
+初始概率须在 0 和 1 之间，根节点的保留概率为零。CPU 支持 F32 和 F64，GPU 可将该模型封装为 F32 的 `SpikingLayer::sequence` 或 `SpikingLayer::rate`。示例中的显式正则项由 CPU 计算图构造。训练结束后同步权重，调用 `tree.into_hard(0.5)?` 断开低概率连接。断开后的子树成为独立的根，保留边恢复到未乘门控的物理电导。建议在验证集复核。需要变更父节点时可用前面的候选树学习或离散编辑。
+
+#### 编辑多层模型
+
+当区室数决定相邻投影的宽度时，用一个 `snn::HhModelEdit` 描述整次编辑。`change.cable(&layer, |tree| ...)` 生成新层和区室映射。用 `change.linear(&bridge, Some(&left), Some(&right))?` 分别迁移输入列和输出行。未变化的轴传 `None`，新增坐标默认补零。若新增连接需要参与信号传播，按模型需要设置初值。自定义参数可用 `change.parameter(&weight, &[Some(&right), Some(&left)], 0.)?` 按张量轴的顺序迁移。
+
+```rust
+let mut change = xiyiml::snn::HhModelEdit::new();
+let candidate = model.grow(&mut change)?;
+let next_optimizer = change.adam(&model, &candidate, &optimizer)?;
+model = candidate;
+optimizer = next_optimizer;
+```
+
+CPU 可用 `change.adam` 或 `change.sgd` 保留未删除位置的优化器历史。原优化器应包含模型的全部可训练叶子。GPU 训练使用[多层编辑会话](gpu.md#多层-hh-和相邻投影)。[CPU 形状与历史测试](../tests/snn_cable_edit.rs)和[多层网络完整用例](../crates/xiyiml-gpu/tests/cable_model_edit.rs)给出了模型构造方法。
+
+### 选择积分器
+
+每个子步时长为 `dt / substeps`（ms）。三种积分器都通过 [Hines 树形消元](https://pubmed.ncbi.nlm.nih.gov/6698635/) 求解膜电压，突触释放为 `sigmoid((V_pre - v_half) / slope)`，允许双向反馈与自连接。
+
+| `HhSolver` | 门控和突触 | 电压 |
+| --- | --- | --- |
+| `RushLarsen`（默认） | 按起点电压进行 [指数门控更新](https://finsberg.github.io/gotranx/docs/schemes/rush_larsen.html)，突触指数松弛 | 用新电导做一次隐式求解 |
+| `BackwardEuler` | 按起点电压进行后向欧拉门控更新，突触指数松弛 | 用新电导做一次隐式求解 |
+| `Implicit` | 在子步终点电压上对门控和突触同时使用后向欧拉 | 迭代更新电压、门控、突触，直到耦合方程收敛 |
+
+`Implicit` 首先使用不动点迭代。CPU 在迭代停滞时，对独立区室使用带区间保护的牛顿步，对耦合系统尝试阻尼牛顿法。满足直接消元条件的树形伴随方程用 Hines 求解，复杂反馈等情形使用重启 GMRES。奇异雅可比和极端步长仍可能导致失败。GPU 对独立细胞使用带区间保护的标量牛顿迭代及解析伴随。耦合网络按残差调整松弛系数，把局部自反馈计入对角项，并按未松弛的原方程残差判定收敛。强反馈可能产生多个满足容差的根。此时要减小时间步复核轨迹，单次残差很小也无法保证解唯一。训练历史只保存子步端点。`with_iterations(max, tolerance)` 默认取 32 次和 1e-6，前向容差单位为 mV，反向使用相对容差。CPU 在正向或伴随未收敛时返回错误。请适当减小 `dt`、增加子步数，或增加迭代上限。F32 计算可先试 1e-5 mV。[GPU 误差检查和精度选择](gpu.md#hh-cable-training)也适用于训练。
+
+#### 检查隐式方程的奇异性
+
+对 `HhSolver::Implicit`，可在 CPU 上调用 `cell.check_implicit_jacobian(&input, initial.as_ref())?`。没有初态时传 `None`。该函数沿时间优先输入逐子步检查约化电压雅可比，无需构建损失。发生错误时可按样本、时间步、子步和主元区室定位。主元编号只表明消元中断的位置。输入、参数、拓扑或初态改变后需重新检查。
+
+CPU 首先用行占优等条件确认可逆性，必要时对稀疏系统做行缩放和部分选主元消元，可以检测与损失种子正交的奇异方向。高连通图可能产生较多额外非零元。GPU 一阶反传对纯树与局部自反馈使用树形检查。存在跨区室定向反馈时，在缓冲区容量允许的情况下，对每个不超过 64 个区室的弱连通分量进行附加秩检查。较大分量、存储受限的设备和独立 GPU 高阶路径建议先做 CPU 预检。有限精度的秩判定受容差影响，局部可逆也不能保证全局解唯一。
+
+#### 检查隐式解的连续性
+
+在有强反馈的模型中，先用代表性的时间优先电流和初态检查步长。下面的 `cell` 使用 `HhSolver::Implicit`，`input` 形状为 `[time, batch, compartments]`。
+
+```rust
+let report = cell.implicit_diagnostics(&input, None)?;
+let (refined, accepted) = cell.calibrate_implicit(
+    &input, None, xiyiml::snn::HhRefinement::default(),
+)?;
+```
+
+`implicit_diagnostics` 比较当前网格与子步数翻倍的网格。报告包括对齐端点的电压误差、门控与突触状态误差、最大单步电压变化、雅可比矩阵的最小对角占优裕度，以及脉冲读出时逐帧计数的差异。非正裕度表示这项判据无法确认局部可逆性。
+
+`calibrate_implicit` 在 CPU 上用双精度反复细化，要求连续两轮比较通过，超过 `max_substeps` 仍不满足时返回错误。返回的 `refined` 与原模型共享参数，训练或绑定 GPU 时使用选定的固定子步数。求导针对细化后的离散方程。这个检查只覆盖给定轨迹，不能证明全局唯一性，也不能给奇异方程定义梯度。电流、参数或拓扑变化较大时请重新检查，并在目标设备上复核轨迹。
+
+### 二阶导数与 Hessian 向量积
+
+CPU 支持 F32 和 F64，区室求解内部用 F64。两端默认使用一阶求导。调用 `with_higher_order(true)` 启用 CPU 可微分重放。下面以全 1 方向计算损失对几何参数的 Hessian 向量积。
+
+```rust
+fn geometry_hvp() -> Result<Tensor> {
+    let cell = fitted_tree()?.with_higher_order(true);
+    let params = cell.geometry_log_gains().unwrap().clone();
+    let x = Tensor::full(&[3, cell.morphology().len()], 8., DType::F32)?;
+    let y = cell.multi_step_with_state(&x, None)?.0;
+    let parents = [params];
+    let grad = y.sum()?.gradients(&parents, None, true)?.remove(0);
+    grad.sum()?.gradients(&parents, None, false).map(|mut h| h.remove(0))
+}
+```
+
+重放会增加计算图和内存开销。全隐式模式的导数保证到二阶，有耦合时会构造局部稠密电压雅可比矩阵，适合小网络与短窗口。精密二阶分析建议从建模开始使用 F64。CPU 脉冲读出沿用替代梯度。GPU 的电压和脉冲读出都可直接调用[设备端 Hessian 向量积](gpu.md#hh-cable-training)。
 
 ## 脉冲响应模型 · Spike response model
 

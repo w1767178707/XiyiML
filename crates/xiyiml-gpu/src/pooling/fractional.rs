@@ -42,6 +42,20 @@ impl<'a> Fractional<'a> {
         gpu.sync_rng_stream(self.source, &self.stream)
     }
 
+    pub(super) fn jvp(&self, dx: &GpuTensor) -> Result<GpuTensor> {
+        let saved = self.saved.borrow();
+        let pass = saved
+            .as_ref()
+            .ok_or_else(|| invalid("missing fractional pooling forward"))?;
+        max_jvp(
+            &pass.uniform,
+            &dx.gpu.0.dummy,
+            dx,
+            &pass.indices.buffer,
+            pass.output.shape(),
+        )
+    }
+
     pub(super) fn run(&self, x: &GpuTensor, dy: Option<&GpuTensor>) -> Result<GpuTensor> {
         if let Some(dy) = dy {
             return self

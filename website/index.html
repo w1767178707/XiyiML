@@ -5,18 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#071634">
   <meta name="application-name" content="XiyiML">
-  <meta name="version" content="0.1.5-alpha">
-  <meta name="description" data-content-en="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解人工与脉冲神经网络、命令行应用、离线示例、自定义模型和完整源码中的可选 Vulkan 模块。">
+  <meta name="version" content="0.1.6-alpha">
+  <meta name="description" data-content-en="Train custom neural networks in Rust on CPU or Vulkan GPU. Explore automatic differentiation, multicompartment Hodgkin–Huxley models and reproducible examples." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解如何在 CPU 或 Vulkan GPU 上训练自定义模型，使用自动求导拟合多区室 Hodgkin–Huxley 神经元，并复现示例工程。">
   <meta property="og:title" data-content-en="XiyiML · Deep learning and neuromorphic computing in Rust" content="希夷 XiyiML · Rust 深度学习与类脑计算框架">
-  <meta property="og:description" data-content-en="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解人工与脉冲神经网络、命令行应用、离线示例、自定义模型和完整源码中的可选 Vulkan 模块。">
+  <meta property="og:description" data-content-en="Train custom neural networks in Rust on CPU or Vulkan GPU. Explore automatic differentiation, multicompartment Hodgkin–Huxley models and reproducible examples." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解如何在 CPU 或 Vulkan GPU 上训练自定义模型，使用自动求导拟合多区室 Hodgkin–Huxley 神经元，并复现示例工程。">
   <meta property="og:url" data-content-en="https://w1767178707.github.io/XiyiML/en/" content="https://w1767178707.github.io/XiyiML/">
   <meta property="og:locale" data-content-en="en_US" content="zh_CN">
   <meta property="og:site_name" content="XiyiML">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" data-content-en="XiyiML · Deep learning and neuromorphic computing in Rust" content="希夷 XiyiML · Rust 深度学习与类脑计算框架">
-  <meta name="twitter:description" data-content-en="Build artificial and spiking neural networks in Rust with XiyiML. Explore the CLI, offline examples, custom models and optional Vulkan support in the full source archive." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解人工与脉冲神经网络、命令行应用、离线示例、自定义模型和完整源码中的可选 Vulkan 模块。">
+  <meta name="twitter:description" data-content-en="Train custom neural networks in Rust on CPU or Vulkan GPU. Explore automatic differentiation, multicompartment Hodgkin–Huxley models and reproducible examples." content="希夷 XiyiML 是用 Rust 构建的开源神经网络框架。了解如何在 CPU 或 Vulkan GPU 上训练自定义模型，使用自动求导拟合多区室 Hodgkin–Huxley 神经元，并复现示例工程。">
   <meta name="twitter:image" content="https://w1767178707.github.io/XiyiML/hero.webp">
-  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"XiyiML","alternateName":"希夷","codeRepository":"https://github.com/w1767178707/XiyiML","url":"https://w1767178707.github.io/XiyiML/","license":"https://github.com/w1767178707/XiyiML/blob/main/LICENSE","programmingLanguage":"Rust","keywords":["AI","machine learning","deep learning","brain-inspired computing","neuromorphic computing","spiking neural networks","Mamba-3","人工智能","机器学习","深度学习","类脑计算","脉冲神经网络"]}</script>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"XiyiML","alternateName":"希夷","codeRepository":"https://github.com/w1767178707/XiyiML","url":"https://w1767178707.github.io/XiyiML/","license":"https://github.com/w1767178707/XiyiML/blob/main/LICENSE","programmingLanguage":"Rust","keywords":["AI","machine learning","deep learning","brain-inspired computing","neuromorphic computing","spiking neural networks","Mamba-3","Hodgkin–Huxley","automatic differentiation","人工智能","机器学习","深度学习","类脑计算","脉冲神经网络"]}</script>
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://w1767178707.github.io/XiyiML/hero.webp">
   <link rel="canonical" href="https://w1767178707.github.io/XiyiML/">
@@ -44,7 +44,7 @@
         <a href="#yolo26" data-en="Apps">视觉应用</a>
         <a href="#experiments" data-en="Examples">示例工程</a>
         <a href="#downloads" data-en="Downloads">下载</a>
-        <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/README.md" data-en="Docs">文档</a>
+        <a class="doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/README.md" data-en="Docs">文档</a>
       </nav>
       <div class="head-actions">
         <a class="language" id="language" href="./en/index.html" lang="en" aria-label="Switch to English">EN</a>
@@ -57,9 +57,9 @@
     <section class="hero" aria-labelledby="hero-title">
       <img class="hero-image" src="./hero.webp" alt="" fetchpriority="high" width="2000" height="800">
       <div class="wrap intro">
-        <a class="version" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha"><span class="pip" aria-hidden="true"></span><span data-en="XiyiML v0.1.5-alpha">希夷 · XiyiML v0.1.5-alpha</span> <span aria-hidden="true">↗</span></a>
+        <a class="version" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.6-alpha"><span class="pip" aria-hidden="true"></span><span data-en="XiyiML v0.1.6-alpha">希夷 · XiyiML v0.1.6-alpha</span> <span aria-hidden="true">↗</span></a>
         <h1 id="hero-title"><span data-en="Build neural networks">用 Rust 构建</span><span data-en="in Rust">人工与脉冲神经网络</span></h1>
-        <p class="lead" data-en="Train custom models on CPU or Vulkan, then exchange supported inference graphs and weights with PyTorch in one SafeTensors file.">在 CPU 或 Vulkan GPU 上训练自定义模型。将支持的推理图与权重保存为一个 SafeTensors 文件，在 Rust 与 PyTorch 之间交换。</p>
+        <p class="lead" data-en="Run custom models on a CPU or Vulkan GPU. Use automatic differentiation to train an image classifier or fit a neuron’s channel and dendrite parameters to voltage traces.">在 CPU 或 Vulkan GPU 上运行自定义模型。用自动求导训练图像分类器，或从膜电位记录中学习离子通道和树突参数。</p>
         <div class="hero-actions"><a class="btn solid" href="#start"><span data-en="Get started">快速开始</span><span aria-hidden="true">→</span></a><a class="btn outline" href="#downloads" data-en="Download XiyiML">下载希夷</a></div>
       </div>
     </section>
@@ -79,13 +79,26 @@
           <canvas role="img" data-diagram="spikes" aria-label="神经元膜电位达到阈值后发放脉冲并复位" data-aria-en="A neuron fires at its threshold and resets"></canvas>
           <div><h3 data-en="Spiking neural networks">脉冲神经网络</h3>
           <p data-en="Train spiking cross-attention or use online training through time (OTTT). Save voltages and traces to resume between frames.">训练脉冲交叉注意力，或使用在线脉冲训练（OTTT）。保存膜电位与迹，从帧间断点继续训练。</p>
-          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/snn-gpu-graphs.md" data-en="Spiking models on CPU and GPU">CPU 与 GPU 脉冲模型</a></div>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/snn-gpu-graphs.md" data-en="Spiking models on CPU and GPU">CPU 与 GPU 脉冲模型</a></div>
         </article>
         <article>
           <canvas role="img" data-diagram="sequence" aria-label="序列模型逐步更新并传递状态" data-aria-en="A sequence model passes state from one step to the next"></canvas>
           <div><h3 data-en="Sequence models">序列模型</h3>
           <p data-en="Model text and time series with GRU, Transformer or Mamba-3. Cache attention keys and values on the GPU for autoregressive decoding.">用 GRU、Transformer 或 Mamba-3 处理文本与时间序列。自回归解码时，可在 GPU 上缓存注意力的键和值。</p>
-          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/mamba3.md" data-en="Mamba-3 guide">Mamba-3 指南</a> · <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/gpu-decode.md" data-en="GPU decoding">GPU 解码</a></div>
+          <div class="links">
+            <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/mamba3.md" data-en="Mamba-3 guide">Mamba-3 指南</a>
+            <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/gpu-decode.md" data-en="GPU decoding">GPU 解码</a>
+          </div></div>
+        </article>
+        <article id="hh-cable">
+          <canvas role="img" data-diagram="cable" aria-label="两处树突末端接受电流刺激，胞体通过兴奋性突触连接第二个神经元" data-aria-en="Current enters two dendritic tips. An excitatory synapse connects the soma to a second neuron."></canvas>
+          <div><h3 data-en="Multicompartment Hodgkin–Huxley neurons">多区室 Hodgkin–Huxley 神经元</h3>
+          <p data-en="Use HhCable to model branching dendrites and synapses. Fit channel conductances, dendritic geometry and synaptic time constants to voltage traces. Edit branches across layers between training stages and keep Adam history for retained parameters.">用 HhCable 构建分叉树突，通过突触连接神经元。根据膜电位记录拟合通道电导、树突几何参数和突触时间常数。分阶段训练时，可调整多层模型的树突分支，保留原有参数的 Adam 状态。</p>
+          <div class="links">
+            <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/snn.md#hh-cable" data-en="Neuron model">构建神经元</a>
+            <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/gpu.md#hh-cable-training" data-en="CPU/GPU training">CPU 与 GPU 训练</a>
+            <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/crates/xiyiml-gpu/examples/fit_cable.rs" data-en="Rust code">Rust 示例</a>
+          </div></div>
         </article>
       </div>
     </section>
@@ -93,13 +106,14 @@
       <div class="custom-copy">
         <p class="eyebrow" data-en="Custom models">自定义模型</p>
         <h2 id="custom-heading" data-en="Share a graph across devices">在 CPU 与 GPU 上共用模型图</h2>
-        <p data-en="Use ForwardGraph for residual connections or multiple inputs and outputs. This fragment combines two projections with a sigmoid gate and uses an output gradient dy for one SGD update.">用 ForwardGraph 定义残差连接或多输入输出模型。示例片段用 Sigmoid 门控组合两个投影层，再传入输出梯度 dy，执行一次 SGD 更新。</p>
-        <p data-en="Bind the graph to Device::Cpu or Device::Gpu(&amp;gpu). GPU training requires Vulkan compute support, F32 weights and floating-point inputs, and I64 indices for embeddings. Graphs with CPU fallback support inference only.">绑定模型图时选择 Device::Cpu 或 Device::Gpu(&amp;gpu)。GPU 训练需要支持 Vulkan 计算的硬件与驱动，权重与浮点输入用 F32，嵌入索引用 I64。含 CPU 回退层的混合图仅可推理。</p>
+        <p data-en="Use ForwardGraph to share weights and compose subgraphs with multiple inputs and outputs. Here a sigmoid gate controls a residual update. The output gradient dy drives one SGD step.">用 ForwardGraph 组合多输入、多输出子图，共享模型权重。示例用 Sigmoid 调节残差分支的输出，再传入输出梯度 dy，执行一次 SGD 更新。</p>
+        <p data-en="Register a custom layer as a graph expression. For supported operations, automatic differentiation computes gradients, Jacobian–vector products and Hessian–vector products on both devices.">将自定义层注册为计算图表达式后，支持自动求导的算子可在两种设备上计算梯度、雅可比向量积和海森向量积。</p>
+        <p data-en="Choose Device::Cpu or Device::Gpu(&amp;gpu). F64 training on Vulkan requires shaderFloat64 and compatible operations. Graphs with CPU fallback support inference only.">绑定时选择 Device::Cpu 或 Device::Gpu(&amp;gpu)。在 Vulkan 上用 F64 训练，需要设备支持 shaderFloat64 且模型算子支持双精度。含 CPU 回退层的混合图仅可推理。</p>
         <div class="links">
-          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/crates/xiyiml-gpu/examples/custom.rs" data-en="Rust example">Rust 示例</a>
-          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/portable-training.md" data-en="Training and gradients">训练与求导</a>
-          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/graph-exchange.md" data-en="PyTorch graph exchange">PyTorch 图交换</a>
-          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/gpu-coverage.md" data-en="Supported operations">支持的算子</a>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/crates/xiyiml-gpu/examples/custom.rs" data-en="Rust example">Rust 示例</a>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/portable-training.md" data-en="Training and gradients">训练与求导</a>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/graph-exchange.md" data-en="PyTorch graph exchange">PyTorch 图交换</a>
+          <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/gpu-coverage.md" data-en="Supported operations">支持的算子</a>
         </div>
       </div>
       <div class="snippet recipe">
@@ -117,7 +131,7 @@ runner.sync_to_cpu()?;</code></pre>
       </div>
     </div></section>
     <section class="wrap section" id="start" aria-labelledby="start-heading">
-      <div class="section-head"><div><h2 id="start-heading" data-en="Run the command-line app">运行命令行应用</h2></div><a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/README.md" data-en="Read the full guide">阅读完整教程</a></div>
+      <div class="section-head"><div><h2 id="start-heading" data-en="Run the command-line app">运行命令行应用</h2></div><a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/README.md" data-en="Read the full guide">阅读完整教程</a></div>
       <p class="explainer" data-en="The CLI includes a training example. Save its weights, inspect the tensors and load them again for inference. Start in a new writable directory.">命令行应用自带训练示例。依次运行命令，保存模型权重、查看张量信息，再加载权重进行推理。请使用新的可写目录。</p>
       <div class="setup">
         <div class="choices">
@@ -135,14 +149,14 @@ runner.sync_to_cpu()?;</code></pre>
 &amp; $xiyi demo train demo.safetensors
 &amp; $xiyi inspect demo.safetensors
 &amp; $xiyi demo predict demo.safetensors</code></pre>
-          <div class="command-foot"><span><i class="tiny-line"></i><span data-en="Weights saved to">权重文件</span> <b>demo.safetensors</b> · <span data-en="Expected prediction">预期预测值</span> <b>5.0000</b></span><a id="route-file" data-en="Download MSI" class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-windows-x86_64.msi">下载 MSI</a></div>
+          <div class="command-foot"><span><i class="tiny-line"></i><span data-en="Weights saved to">权重文件</span> <b>demo.safetensors</b> · <span data-en="Expected prediction">预期预测值</span> <b>5.0000</b></span><a id="route-file" data-en="Download MSI" class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-windows-x86_64.msi">下载 MSI</a></div>
           <p id="copy-status" class="sr" role="status"></p>
         </div>
       </div>
       <div class="model-note">
         <strong data-en="Create a Rust app">创建 Rust 应用</strong>
         <span data-en="Install Rust and a system linker. From the same terminal, create a project and edit src/model.rs to change the model.">安装 Rust 工具链与系统链接器。在上面的终端中创建项目，再编辑 src/model.rs 修改模型。</span>
-        <a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/README.md" data-en="Project guide">项目指南</a>
+        <a class="textlink doc-link" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/README.md" data-en="Project guide">项目指南</a>
         <div class="recipe">
           <pre tabindex="0"><code id="project-commands">&amp; $xiyi new my-model
 cd my-model
@@ -192,9 +206,9 @@ cargo run --offline</code></pre>
     <section class="experiments section" id="experiments" aria-labelledby="exp-heading"><div class="wrap">
       <div class="section-head">
         <h2 id="exp-heading" data-en="Experiments on real datasets">真实数据示例工程</h2>
-        <a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-examples.zip" data-en="Download offline examples">下载离线示例工程</a>
+        <a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-examples.zip" data-en="Download offline examples">下载离线示例工程</a>
       </div>
-      <p class="explainer"><span data-en="XiyiML v0.1.4-alpha trained 13 models and 30 linear readouts with fixed neuron encoders on CPU. Each result below comes from reloading the saved weights and evaluating on held-out data.">以下是 XiyiML v0.1.4-alpha 的 CPU 示例实测。我们训练了 13 个模型，还为 30 种固定神经元编码器分别训练了线性读出层。所有成绩都来自重新加载权重后的留出集评估。</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/real-results.json" data-en="Run log and weight hashes">运行记录与权重摘要</a></p>
+      <p class="explainer"><span data-en="XiyiML v0.1.4-alpha trained 13 models and 30 linear readouts with fixed neuron encoders on CPU. Each result below comes from reloading the saved weights and evaluating on held-out data.">以下是 XiyiML v0.1.4-alpha 的 CPU 示例实测。我们训练了 13 个模型，还为 30 种固定神经元编码器分别训练了线性读出层。所有成绩都来自重新加载权重后的留出集评估。</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/real-results.json" data-en="Run log and weight hashes">运行记录与权重摘要</a></p>
       <article class="digit-lab" aria-labelledby="digit-title">
         <div class="digit-copy">
           <div class="tag">SEMEION · 16 × 16</div>
@@ -288,7 +302,7 @@ cargo run --offline</code></pre>
             <pre tabindex="0"><code>python tools/real_world.py --prepare-only
 python tools/real_world.py --offline --out runs/first
 python tools/real_world.py --offline --out runs/first --eval</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/real-world.md" data-en="Splits and training settings">数据划分与训练配置</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/real-world.md" data-en="Splits and training settings">数据划分与训练配置</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-denoise">
@@ -297,18 +311,18 @@ python tools/real_world.py --offline --out runs/first --eval</code></pre>
             <p data-en="Train an autoencoder using the included SEMEION digits. Save the weights and load them in a separate process.">使用随附的 SEMEION 手写数字训练自编码器，保存权重后在独立进程中加载。</p>
             <pre tabindex="0"><code>cargo run --release --locked --offline --example real_vision -- denoise train data runs/denoise.safetensors
 cargo run --release --locked --offline --example real_vision -- denoise eval data runs/denoise.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_vision.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/examples/real_vision.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-fashion">
           <summary><strong data-en="Fashion classification">服饰分类</strong><span class="dataset">Fashion-MNIST</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Extract the IDX archive to data/fashion. Train a convolutional network and a PLIF classifier, each with a separate weights file.">将 IDX 包解压至 data/fashion。分别训练卷积网络和 PLIF 分类器，为每个模型保存独立的权重文件。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip" data-en="Download full IDX archive">下载完整 IDX 包</a>
+            <p data-en="Extract the IDX archive to data/fashion. Train a convolutional network and a PLIF classifier, each with a separate weights file.">将 IDX 包解压至 data/fashion。分别训练卷积网络和 PLIF 分类器，为每个模型保存独立的权重文件。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-fashion-mnist-idx.zip" data-en="Download full IDX archive">下载完整 IDX 包</a>
             <pre tabindex="0"><code>cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors
 cargo run --release --locked --offline --example real_vision -- cnn eval data runs/cnn.safetensors
 cargo run --release --locked --offline --example real_vision -- plif train data runs/plif.safetensors
 cargo run --release --locked --offline --example real_vision -- plif eval data runs/plif.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_vision.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/examples/real_vision.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-tabular">
@@ -322,27 +336,27 @@ cargo run --release --locked --offline --example real_tabular -- seeds train dat
 cargo run --release --locked --offline --example real_tabular -- seeds eval data runs/seeds.safetensors
 cargo run --release --locked --offline --example real_tabular -- skin train data runs/skin.safetensors
 cargo run --release --locked --offline --example real_tabular -- skin eval data runs/skin.safetensors</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_tabular.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/examples/real_tabular.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-sequences">
           <summary><strong data-en="Forecasting and language">序列预测与文本建模</strong><span class="dataset">Mamba-3 · GRU · Transformer · LSTM</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Forecast monthly passenger counts, classify electricity demand, filter text messages and train a character-level language model. Keep the SMS cache private.">预测月度航空客流，识别用电曲线，过滤垃圾短信，训练字符级语言模型。请勿上传短信缓存。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/real-sequences.md" data-en="Sequence guide">序列建模指南</a>
+            <p data-en="Forecast monthly passenger counts, classify electricity demand, filter text messages and train a character-level language model. Keep the SMS cache private.">预测月度航空客流，识别用电曲线，过滤垃圾短信，训练字符级语言模型。请勿上传短信缓存。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/real-sequences.md" data-en="Sequence guide">序列建模指南</a>
             <pre tabindex="0"><code>python tools/prepare_sequences.py data/sequences
 cargo run --release --locked --offline --example real_sequences -- train data/sequences
 cargo run --release --locked --offline --example real_sequences -- eval data/sequences</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_sequences.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/examples/real_sequences.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-spikes">
           <summary><strong data-en="Spiking models">脉冲网络训练</strong><span class="dataset">SEMEION · SHD · Melbourne</span><span class="expand" aria-hidden="true"></span></summary>
           <div class="recipe">
-            <p data-en="Recognize handwritten and spoken digits, then forecast daily minimum temperatures in Melbourne.">识别手写数字和语音数字，预测墨尔本日最低气温。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/real-spikes.md" data-en="Spiking model guide">脉冲建模指南</a>
+            <p data-en="Recognize handwritten and spoken digits, then forecast daily minimum temperatures in Melbourne.">识别手写数字和语音数字，预测墨尔本日最低气温。</p><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/real-spikes.md" data-en="Spiking model guide">脉冲建模指南</a>
             <pre tabindex="0"><code>python tools/prepare_spikes.py data/spikes
 cargo run --release --locked --offline --example real_spikes -- all data/spikes runs/spikes
 cargo run --release --locked --offline --example real_spikes -- all data/spikes runs/spikes eval</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_spikes.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/examples/real_spikes.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
         <details class="experiment" id="run-cells">
@@ -352,7 +366,7 @@ cargo run --release --locked --offline --example real_spikes -- all data/spikes 
             <pre tabindex="0"><code>python tools/prepare_real.py data --only seeds
 cargo run --release --locked --offline --example real_tabular -- cells train data runs/cells
 cargo run --release --locked --offline --example real_tabular -- cells eval data runs/cells</code></pre>
-            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/examples/real_tabular/cells.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
+            <div class="recipe-foot"><a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/examples/real_tabular/cells.rs" data-en="Rust source">查看 Rust 源码</a><button hidden class="copy" type="button"><i aria-hidden="true"></i><span data-en="Copy commands">复制命令</span></button></div>
           </div>
         </details>
       </div>
@@ -368,27 +382,27 @@ cargo run --release --locked --offline --example real_tabular -- cells eval data
       </figure>
     </div></section>
     <section class="downloads" id="downloads" aria-labelledby="download-heading"><div class="wrap">
-      <div class="section-head"><div><h2 id="download-heading" data-en="Download XiyiML">下载希夷</h2></div><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha" data-en="Release notes">发行说明</a></div>
-      <p class="explainer"><span data-en="The GitHub .crate and crates.io provide the same CPU library. For Vulkan, download the full source ZIP from GitHub and fetch the GPU dependencies once with Cargo.">GitHub 的 .crate 与 crates.io 提供同一份 CPU 库。使用 Vulkan 时，请从 GitHub 下载完整源码 ZIP，首次构建前通过 Cargo 获取 GPU 依赖。</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/docs/gpu.md" data-en="GPU setup">GPU 配置指南</a></p>
+      <div class="section-head"><div><h2 id="download-heading" data-en="Download XiyiML">下载希夷</h2></div><a class="textlink" href="https://github.com/w1767178707/XiyiML/releases/tag/v0.1.6-alpha" data-en="Release notes">发行说明</a></div>
+      <p class="explainer"><span data-en="The GitHub .crate and crates.io provide the same CPU library. For Vulkan, download the full source ZIP from GitHub and fetch the GPU dependencies once with Cargo.">GitHub 的 .crate 与 crates.io 提供同一份 CPU 库。使用 Vulkan 时，请从 GitHub 下载完整源码 ZIP，首次构建前通过 Cargo 获取 GPU 依赖。</span> <a class="textlink" href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/docs/gpu.md" data-en="GPU setup">GPU 配置指南</a></p>
       <div class="file-grid">
         <article><h3>Windows <small>x86_64</small></h3><p data-en="Per-user installer or standalone executable.">当前用户安装，也可直接运行单文件。</p><div class="file-links">
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-windows-x86_64.msi" data-en="MSI installer">MSI 安装包</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-windows-x86_64-portable.zip" data-en="Portable ZIP">便携 ZIP</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-windows-x86_64.exe">EXE</a></div></article>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-windows-x86_64.msi" data-en="MSI installer">MSI 安装包</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-windows-x86_64-portable.zip" data-en="Portable ZIP">便携 ZIP</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-windows-x86_64.exe">EXE</a></div></article>
         <article><h3>Linux <small>x86_64</small></h3><p data-en="DEB for Ubuntu and Debian, or a static binary.">Ubuntu、Debian 可用 DEB，亦提供静态程序。</p><div class="file-links">
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml_0.1.5.alpha-1_amd64.deb" data-en="DEB installer">DEB 安装包</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-linux-x86_64.tar.gz">tar.gz</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-linux-x86_64" data-en="Static binary">静态程序</a></div></article>
-        <article><h3 data-en="Rust source and library">Rust 源码与库</h3><p><span data-en="Add the CPU library to a Rust project">在 Rust 项目中添加 CPU 库</span><br><code>cargo add xiyiml@=0.1.5-alpha</code></p><div class="file-links">
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-examples.zip" data-en="Offline examples">离线示例工程</a>
-          <a href="https://crates.io/crates/xiyiml/0.1.5-alpha">crates.io</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-source.zip" data-en="Full source ZIP with GPU">完整源码 ZIP（含 GPU）</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha.crate">CPU .crate</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/LICENSE" data-en="License notices">许可声明</a>
-          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/SHA256SUMS">SHA256SUMS</a></div></article>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml_0.1.6.alpha-1_amd64.deb" data-en="DEB installer">DEB 安装包</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-linux-x86_64.tar.gz">tar.gz</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-linux-x86_64" data-en="Static binary">静态程序</a></div></article>
+        <article><h3 data-en="Rust source and library">Rust 源码与库</h3><p><span data-en="Add the CPU library to a Rust project">在 Rust 项目中添加 CPU 库</span><br><code>cargo add xiyiml@=0.1.6-alpha</code></p><div class="file-links">
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-examples.zip" data-en="Offline examples">离线示例工程</a>
+          <a href="https://crates.io/crates/xiyiml/0.1.6-alpha">crates.io</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-source.zip" data-en="Full source ZIP with GPU">完整源码 ZIP（含 GPU）</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha.crate">CPU .crate</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/LICENSE" data-en="License notices">许可声明</a>
+          <a href="https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/SHA256SUMS">SHA256SUMS</a></div></article>
       </div>
     </div></section>
   </main>
-  <footer class="wrap footer"><a class="brand" href="#main"><img src="./mark.png" alt="" width="25" height="25">XiyiML</a><div><a href="https://github.com/w1767178707/XiyiML/issues" data-en="Report an issue">问题反馈</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/LICENSE">Apache 2.0</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.5-alpha/datasets/NOTICE.md" data-en="Dataset licenses">数据许可</a></div></footer>
+  <footer class="wrap footer"><a class="brand" href="#main"><img src="./mark.png" alt="" width="25" height="25">XiyiML</a><div><a href="https://github.com/w1767178707/XiyiML/issues" data-en="Report an issue">问题反馈</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/LICENSE">Apache 2.0</a><a href="https://github.com/w1767178707/XiyiML/blob/v0.1.6-alpha/datasets/NOTICE.md" data-en="Dataset licenses">数据许可</a></div></footer>
 </body>
 </html>

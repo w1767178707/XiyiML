@@ -39,9 +39,9 @@ fn inverse_exprel<S: Scalar>(x: S) -> S {
 }
 
 #[derive(Clone, Copy)]
-struct Rates<S> {
-    open: S,
-    close: S,
+pub(super) struct Rates<S> {
+    pub open: S,
+    pub close: S,
 }
 
 impl<S: Scalar> Rates<S> {
@@ -49,12 +49,12 @@ impl<S: Scalar> Rates<S> {
         self.open / (self.open + self.close)
     }
 
-    fn change(self, gate: S) -> S {
+    pub(super) fn change(self, gate: S) -> S {
         self.open * (S::constant(1.) - gate) - self.close * gate
     }
 }
 
-fn hh_rates<S: Scalar>(v: S) -> [Rates<S>; 3] {
+pub(super) fn hh_rates<S: Scalar>(v: S) -> [Rates<S>; 3] {
     [
         Rates {
             open: inverse_exprel(-(v + 40.) / 10.),
@@ -107,6 +107,32 @@ impl Default for HhConfig {
     }
 }
 
+impl HhConfig {
+    pub(super) fn conductances(&self) -> [f64; 3] {
+        [self.g_na, self.g_k, self.g_leak]
+    }
+
+    pub(super) fn currents<S: Scalar>(&self, [v, m, h, n]: [S; 4], g: [S; 3]) -> [S; 3] {
+        [
+            m.powi(3) * h * g[0] * (v - self.e_na),
+            n.powi(4) * g[1] * (v - self.e_k),
+            (v - self.e_leak) * g[2],
+        ]
+    }
+
+    pub(super) fn flow<S: Scalar>(&self, x: [S; 4], current: S, g: [S; 3]) -> [S; 4] {
+        let [v, m, h, n] = x;
+        let [sodium, inactivation, potassium] = hh_rates(v);
+        let [i_na, i_k, i_leak] = self.currents(x, g);
+        [
+            (current - i_na - i_k - i_leak) / self.capacitance,
+            sodium.change(m) * self.rate_scale,
+            inactivation.change(h) * self.rate_scale,
+            potassium.change(n) * self.rate_scale,
+        ]
+    }
+}
+
 impl Model<4> for HhConfig {
     fn validate(&self) -> Result<()> {
         validate(
@@ -132,17 +158,8 @@ impl Model<4> for HhConfig {
         [self.v_init, m, h, n]
     }
 
-    fn derivatives<S: Scalar>(&self, [v, m, h, n]: [S; 4], drive: [S; 3]) -> [S; 4] {
-        let [sodium, inactivation, potassium] = hh_rates(v);
-        let i_na = m.powi(3) * h * self.g_na * (v - self.e_na);
-        let i_k = n.powi(4) * self.g_k * (v - self.e_k);
-        let i_leak = (v - self.e_leak) * self.g_leak;
-        [
-            (drive[0] - i_na - i_k - i_leak) / self.capacitance,
-            sodium.change(m) * self.rate_scale,
-            inactivation.change(h) * self.rate_scale,
-            potassium.change(n) * self.rate_scale,
-        ]
+    fn derivatives<S: Scalar>(&self, state: [S; 4], drive: [S; 3]) -> [S; 4] {
+        self.flow(state, drive[0], self.conductances().map(S::constant))
     }
 
     fn names(&self) -> [&'static str; 4] {

@@ -199,7 +199,7 @@ impl GpuTensor {
         Ok(Op::heavy(self).vjp(dy)?.0)
     }
 
-    /// Integrate [B,T,G,F] velocities with [B,T,H] steps and optional [B,H,F] prior.
+    /// Integrate `[B,T,G,F]` velocities with `[B,T,H]` steps and optional `[B,H,F]` prior.
     /// Each group is shared by H/G consecutive heads.
     pub fn mamba3_angles(&self, dt: &Self, prior: Option<&Self>) -> Result<Self> {
         Op::angles(self, dt, prior)?.forward()
@@ -229,7 +229,7 @@ impl GpuTensor {
         Op::coefficients(self, dt, trap)?.vjp(dy)
     }
 
-    /// Rotate [B,T,H,R,N] using [B,T,H,F] angles. MIMO pairs opposite halves.
+    /// Rotate `[B,T,H,R,N]` using `[B,T,H,F]` angles. MIMO pairs opposite halves.
     pub fn mamba3_rotary(&self, angles: &Self, mimo: bool) -> Result<Self> {
         Op::rotary(self, angles, mimo)?.forward()
     }

@@ -5,14 +5,23 @@ use xiyiml::DType;
 
 impl GpuTensor {
     pub(super) fn loss_seed(&self, target: &mut cache::Labels) -> Result<(Self, Self)> {
-        let [batch, features] = self.matrix()?;
         let gpu = &self.gpu;
         let classes = target.classes;
-        let labels = target.bind(gpu, batch, features)?;
-        let (loss, grad, objective) = self.prepare_objective(labels, classes)?;
+        // Only the reduction kernel needs a matrix. Preserve all output axes
+        // for target validation, cached batches and the layer's pullback.
+        let [batch, features] = if classes {
+            self.matrix()?
+        } else {
+            let batch = self.shape().first().copied().unwrap_or(1);
+            [batch, self.numel() / batch]
+        };
+        let labels = target.bind(gpu, batch, features, self.shape())?;
+        let (loss, grad, objective) = self
+            .reshape(&[batch, features])?
+            .prepare_objective(labels, classes)?;
         gpu.record(|enc| {
             enc.compute(&objective);
-            Ok((loss, grad))
+            Ok((loss, grad.reshape(self.shape())?))
         })
     }
 
@@ -110,8 +119,11 @@ impl Kernel<'_> {
     }
     pub(super) fn parameters(&self) -> Vec<&GpuTensor> {
         match self {
+            Self::Parameter { value: w, .. } => vec![w],
             Self::Registered(op) => op.params.iter().collect(),
             Self::PRelu(weight) => vec![weight],
+            Self::Dynamics(layer, ..) => layer.gains.iter().collect(),
+            Self::Cable(layer, ..) => layer.parameters(),
             Self::Embedding(table) => vec![&table.weight],
             Self::Linear(w, b, _) | Self::Bilinear(w, b) => std::iter::once(w).chain(b).collect(),
             Self::Conv(c, _) => std::iter::once(&c.layer.weight)
@@ -148,6 +160,12 @@ impl Kernel<'_> {
         }
         let gpu = &x.gpu;
         let dx = match self {
+            Self::Parameter { value: w, .. } => {
+                if train(0) {
+                    step.apply(0, w, &grad)?;
+                }
+                return Ok(None);
+            }
             Self::Registered(op) => {
                 let (dx, grads) = op.backward(x, y, &grad)?;
                 for (i, (p, g)) in op.params.iter().zip(grads).enumerate() {
@@ -358,14 +376,23 @@ impl Kernel<'_> {
                 }
                 vjp.grad_input.spike_layout(*mode, false)?
             }
+            Self::Cable(layer, mode, rate) => {
+                let (dx, gradients) = layer.backward(y, &grad, *mode, *rate)?;
+                for (i, (weight, g)) in layer.parameters().into_iter().zip(&gradients).enumerate() {
+                    if train(i) {
+                        step.apply(i, weight, g)?;
+                    }
+                }
+                dx.spike_layout(*mode, false)?
+            }
             Self::Dynamics(n, mode, rate) => {
-                let seq = x.spike_layout(*mode, true)?;
-                let vjp = if *rate {
-                    n.spike_rate_vjp(&seq, None, &grad, None)?
-                } else {
-                    n.spikes_vjp(&seq, None, &grad.spike_layout(*mode, true)?, None)?
-                };
-                vjp.grad_input.spike_layout(*mode, false)?
+                let (dx, dg) = n.backward(y, &grad, *mode, *rate)?;
+                if train(0)
+                    && let (Some(weight), Some(g)) = (&n.gains, dg)
+                {
+                    step.apply(0, weight, &g)?;
+                }
+                dx
             }
             Self::Spikes(n, mode, rate) => {
                 let sgd = match step.opt {
@@ -396,6 +423,10 @@ pub(super) fn capture_layers(ops: &mut [Kernel<'_>]) {
             layer.capture();
         } else if let Kernel::RRelu(layer) = kernel {
             layer.capture = true;
+        } else if let Kernel::Dynamics(layer, ..) = kernel {
+            layer.capture();
+        } else if let Kernel::Cable(layer, ..) = kernel {
+            layer.capture();
         }
     }
 }

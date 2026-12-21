@@ -58,20 +58,25 @@ impl<const N: usize> Jacobians<N> {
     }
 }
 
-fn array<T, const N: usize>(items: impl Iterator<Item = Result<T>>) -> Result<[T; N]> {
+pub(super) fn array<T, const N: usize>(items: impl Iterator<Item = Result<T>>) -> Result<[T; N]> {
     items
         .collect::<Result<Vec<_>>>()?
         .try_into()
         .map_err(|_| Error::InvalidShape("incorrect neuron state count".into()))
 }
 
+pub(super) struct Prepared<const N: usize> {
+    pub shape: Vec<usize>,
+    pub parents: Vec<Tensor>,
+    pub state: Vec<[f64; N]>,
+}
+
 impl<M: Model<N>, const N: usize> StatefulNeuron<M, N> {
-    pub(super) fn scan(
+    pub(super) fn prepare(
         &self,
         input: &Tensor,
         initial: Option<&[Tensor; N]>,
-        trace: bool,
-    ) -> Result<(Tensor, [Tensor; N])> {
+    ) -> Result<Prepared<N>> {
         let mut shape = input.shape();
         let dtype = input.dtype();
         if !dtype.is_floating() {
@@ -137,6 +142,37 @@ impl<M: Model<N>, const N: usize> StatefulNeuron<M, N> {
             model.validate_state(lane)?;
             state.push(lane);
         }
+        Ok(Prepared {
+            shape,
+            parents,
+            state,
+        })
+    }
+
+    pub(super) fn scan(
+        &self,
+        input: &Tensor,
+        initial: Option<&[Tensor; N]>,
+        trace: bool,
+    ) -> Result<(Tensor, [Tensor; N])> {
+        if let Some(hh) =
+            (self as &dyn std::any::Any).downcast_ref::<StatefulNeuron<crate::snn::HhConfig, 4>>()
+        {
+            let initial = initial.map(|s| s.as_slice().try_into().expect("four HH states"));
+            let (spikes, states) = hh.hh_scan(input, initial, None, trace)?;
+            return Ok((spikes, array(states.into_iter().map(Ok))?));
+        }
+        let Prepared {
+            shape,
+            parents,
+            mut state,
+        } = self.prepare(input, initial)?;
+        let model = self.model();
+        let dtype = input.dtype();
+        let frame = &shape[1..];
+        let count = input.numel() / M::CHANNELS;
+        let width = state.len();
+        let state_types: [DType; N] = std::array::from_fn(|j| parents[1 + j].dtype());
         let record = is_grad_enabled() && parents.iter().any(Tensor::requires_grad);
         let cols = N + M::CHANNELS;
         let mut partials = Vec::new();
@@ -163,7 +199,7 @@ impl<M: Model<N>, const N: usize> StatefulNeuron<M, N> {
             model.validate_drive(drive)?;
             let lane = &mut state[i % width];
             let (spike, next) = if record {
-                let x = std::array::from_fn(|j| Dual::variable(lane[j], j));
+                let x: [Dual; N] = std::array::from_fn(|j| Dual::variable(lane[j], j));
                 let u = std::array::from_fn(|j| Dual::variable(drive[j], N + j));
                 let (s, y) = self.step.advance(x, u)?;
                 for v in y.iter().chain([&s]) {

@@ -1,10 +1,10 @@
-# XiyiML (希夷) v0.1.5-alpha
+# XiyiML (希夷) v0.1.6-alpha
 
-[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.5-alpha) · [API](https://docs.rs/xiyiml/0.1.5-alpha/xiyiml/)
+[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.6-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.6-alpha) · [API](https://docs.rs/xiyiml/0.1.6-alpha/xiyiml/)
 
 XiyiML is a Rust framework for research with artificial neural networks (ANNs) and spiking neural networks (SNNs). Both use the same tensors, automatic differentiation, training interfaces and SafeTensors weight files. The default CPU library has no third-party crate dependencies and forbids `unsafe` code.
 
-**v0.1.5-alpha** lets you differentiate models with multiple inputs and outputs, exchange common feedforward inference graphs and weights with PyTorch, and resume online spiking training between frames. The CPU library is available on crates.io. For Vulkan support, the CLI or the full examples, choose a download from [GitHub Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.5-alpha).
+**v0.1.6-alpha** supports training multicompartment Hodgkin–Huxley (HH) neurons on CPU and Vulkan GPU. Custom models can reuse subgraphs with multiple inputs and outputs and differentiate with respect to inputs and parameters together. The CPU library on crates.io includes HH. For the Vulkan extension, download the full source from [GitHub Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.6-alpha).
 
 | Goal | Where to start |
 | --- | --- |
@@ -12,12 +12,13 @@ XiyiML is a Rust framework for research with artificial neural networks (ANNs) a
 | Inspect weights or create a project | Use the Windows or Linux command-line tool (CLI) |
 | Define a network in Rust | [CPU operators](docs/ann-operators.md) · [Spiking networks](docs/snn.md) · [Datasets](docs/datasets.md) |
 | Train a custom model on CPU and GPU | [Multiple inputs, outputs and gradients](docs/portable-training.md) · [Spiking models](docs/snn-gpu-graphs.md) · [Device limits](docs/gpu-coverage.md) |
+| Fit a multicompartment HH model | [Morphology and synapses](docs/snn.md#hh-cable) · [Fit voltage traces on CPU or GPU](docs/gpu.md#hh-cable-training) |
 | Transfer a model or resume training | [PyTorch graph exchange](docs/graph-exchange.md) · [GPU checkpoints](docs/gpu-resume.md) |
 | Detect objects in your own photo | [YOLO26-XiyiML](https://github.com/w1767178707/YOLO26-XiyiML) · [Instructions and sample predictions](#application-example) |
 
 ## 1. Train your first model
 
-Download the [example project](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-examples.zip) for this tutorial, or the [full source](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha-source.zip) for all examples, the CLI and the optional GPU module. Verify the archive with `SHA256SUMS` from the same release, then open a terminal in the extracted folder containing `Cargo.toml`.
+Download the [example project](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-examples.zip) for this tutorial, or the [full source](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-source.zip) for all examples, the CLI and the optional GPU module. Verify the archive with `SHA256SUMS` from the same release, then open a terminal in the extracted folder containing `Cargo.toml`.
 
 Install [rustup](https://rustup.rs/) and a system linker. On Windows, install the [MSVC build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the Windows SDK. On Ubuntu, install `gcc` and `libc6-dev`. The initial toolchain installation needs an internet connection.
 
@@ -66,7 +67,7 @@ A prebuilt executable is sufficient for the built-in demo and weight inspection.
 | Distribution | Instructions |
 | --- | --- |
 | Windows x86-64 | Run the MSI installer or extract the portable ZIP. The default installation path is `%LOCALAPPDATA%\Programs\XiyiML\xiyiml.exe` |
-| Debian / Ubuntu x86-64 | Run `sudo apt install ./xiyiml_0.1.5.alpha-1_amd64.deb` from the download directory |
+| Debian / Ubuntu x86-64 | Run `sudo apt install ./xiyiml_0.1.6.alpha-1_amd64.deb` from the download directory |
 | Portable Linux x86-64 | Extract `-linux-x86_64.tar.gz` and run `./xiyiml --version` from the extracted directory |
 | Full source | Run the command below from the source root to build the CLI and check its version |
 
@@ -117,13 +118,13 @@ You can also edit a single Rust file. These commands create the model source, co
 
 ## 4. Use XiyiML in an existing Rust application
 
-Run `cargo add xiyiml@=0.1.5-alpha` in your Rust project to use the CPU library from crates.io. The [`.crate` on GitHub](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-0.1.5-alpha.crate) contains the same standalone CPU package for offline use.
+Run `cargo add xiyiml@=0.1.6-alpha` in your Rust project to use the CPU library from crates.io. The [`.crate` on GitHub](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha.crate) contains the same standalone CPU package for offline use.
 
 For a local dependency, extract the full source archive or the standalone `.crate` next to your application directory. Merge the dependency below into your application’s `Cargo.toml` and adjust the path as needed.
 
 ```toml
 [dependencies]
-xiyiml = { path = "../xiyiml-0.1.5-alpha", version = "=0.1.5-alpha" }
+xiyiml = { path = "../xiyiml-0.1.6-alpha", version = "=0.1.6-alpha" }
 ```
 
 Copy `demo.safetensors` from section 2 into the application root and create `examples/predict.rs`. Parameter names, shapes and data types must match the saved weights.
@@ -159,6 +160,12 @@ cargo run --release --locked --offline --example spiking_classifier -- predict s
 
 Reset neuron state between independent sequences. You can carry membrane voltage between consecutive chunks of a single sequence. See [state and training](docs/snn.md), [event framing](docs/snn-events.md) and [ANN-to-SNN conversion](docs/snn-conversion.md).
 
+### Model dendrites and synapses with HH
+
+Use `HhMorphology` to connect somas and dendrites, then add synapses to `HhCable`. Each compartment has its own membrane and ion channel parameters. You can fit these parameters to voltage traces, carry state between time windows and train continuous geometry parameters. For higher derivatives on the CPU, enable `with_higher_order(true)`.
+
+To grow or prune branches between training stages, use `HhModelEdit` to resize adjacent linear layers and migrate optimizer history for retained compartments. Gradients stop at the edit. See [building a circuit](docs/snn.md#hh-cable), [editing multiple layers](docs/snn.md#编辑多层模型) and [staged GPU training](docs/gpu.md#多层-hh-和相邻投影).
+
 ### Exchange inference graphs with PyTorch
 
 Use `ForwardGraph::save_exchange` to store the graph and weights in a single SafeTensors file. Reload it with `nn::GraphArchive::load`. This example exports a convolutional classifier and runs it with a different batch size.
@@ -182,15 +189,25 @@ cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.t
 
 The `placement` example uses `model.on(device)?` with the same F32 parameters and inputs in both runs. The first run selects CPU. The `--gpu` flag selects Vulkan for the second run.
 
-**Custom models** can define branches, gates and residual connections with `ForwardGraph` in `Module::forward_graph`. This example trains a classifier on the GPU, saves its weights, then reloads them on the CPU and checks the predicted classes. Choose an unused output filename.
+The [fit_cable example](crates/xiyiml-gpu/examples/fit_cable.rs) fits synthetic voltage traces for two neurons connected by a synapse. Run it with `cpu` first, then replace `cpu` with `gpu` to use Vulkan. Add `--implicit` for the fully implicit solver or `--geometry` to train morphology parameters.
+
+```sh
+cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- cpu
+```
+
+**Custom models** can define branches, gates and residual connections with `ForwardGraph` in `Module::forward_graph`. Use `device.bind_module(&model)?` if the model borrows layers. This example trains a classifier on the GPU, saves its weights, then reloads them on the CPU and checks the predicted classes. Choose an unused output filename.
 
 ```sh
 cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example custom -- custom.safetensors
 ```
 
-For **multiple inputs and custom losses**, define a graph with `ForwardGraph::build_multi`. The CPU library offers `autograd::module_vjp` directly. With the extension, call `device.bind_graph(&graph)?`, then use `forward_multi` for all outputs or `vjp` for first-order input and parameter gradients. Use `step_objective` for one scalar objective or `step_gradients` to supply a gradient for each output. See the [training example](docs/portable-training.md).
+For **multiple inputs and custom losses**, build a graph with `ForwardGraph::build_multi` and reuse subgraphs with `call_graph` or `call_module`. Bind it with `device.bind_graph(&graph)?`. Use `forward_multi` for all outputs, `vjp` for input and parameter gradients, `step_objective` for a scalar objective or `step_gradients` to supply a gradient for each output.
 
-GPU training uses F32 weights and floating-point inputs. Embedding indices can use I64. Call `supports_training()` on the compiled device model. Unregistered layers cause an error during graph construction. If you explicitly select `hybrid`, graphs containing CPU layers support inference only. Call `sync_to_cpu()?` before reusing the original CPU model after training. [GPU guide](docs/gpu.md) · [Operator and training requirements](docs/gpu-coverage.md)
+For **custom layers and higher derivatives**, use `GpuRegistry::register_graph` to express a layer in terms of supported operations. The graph supplies Jacobian-vector products (JVPs) and Hessian-vector products (HVPs) automatically. Raw `GpuOperator` callbacks still need explicit higher-order rules. The CPU library provides `autograd::module_vjp`, `module_jvp` and `module_hessian_vector_product` directly. See the [custom scaling layer and joint derivatives](docs/portable-training.md#自定义模型和二阶导数).
+
+**Precision and device support** `device.bind(&model)?` selects precision from the weights. F32 models can use I64 embedding indices. F64 graphs require `shaderFloat64`, F64 inputs and F64 weights. Check [operator coverage](docs/gpu-coverage.md) before binding. Use `gpu.bind_sequence_f64` to train on time-major sequences of different lengths in one Adam session.
+
+On an F32 `Accelerated` model, call `supports_training()` to check training support. Unsupported layers cause a binding error. If you explicitly select `hybrid`, graphs containing CPU layers support inference only. Call `sync_to_cpu()?` before reusing the original CPU model after training. See the [GPU guide](docs/gpu.md).
 
 - [Spiking graphs](docs/snn-gpu-graphs.md) support trainable spiking cross-attention. Online training through time (OTTT) can update per frame or sum frame gradients with `step_accumulated` for one SGD update. [Checkpoints](docs/gpu-resume.md) preserve voltages, traces and locked dropout masks.
 - [Distributed training](docs/distributed-training.md) supports microbatches and optimizer sharding. Communication runs through the host, and each GPU holds a full model replica. Autoregressive inference can use a fixed-capacity [KV cache](docs/gpu-decode.md).
@@ -211,7 +228,7 @@ Use an empty output directory for each training run. The scripts write `runs/fir
 
 ### Run individual examples
 
-Use `--prepare-only` above to prepare the data. You can skip that step for `denoise` in section 1 and `semeion` below, which use bundled data. For full Fashion-MNIST, you can also [download the IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip) and extract it to `data/fashion`.
+Use `--prepare-only` above to prepare the data. You can skip that step for `denoise` in section 1 and `semeion` below, which use bundled data. For full Fashion-MNIST, you can also [download the IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-fashion-mnist-idx.zip) and extract it to `data/fashion`.
 
 ```sh
 cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors

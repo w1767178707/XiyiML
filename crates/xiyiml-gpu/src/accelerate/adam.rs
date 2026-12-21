@@ -3,6 +3,10 @@ use mlp::{AdamState, Update};
 use std::path::Path;
 use xiyiml::optim::AdamConfig;
 
+mod cable;
+pub use cable::HhAdamSnapshot;
+pub(crate) use cable::{HhPlan, copy_hh_moments};
+
 /// Adam, AdamW or AMSGrad for a device-only model. Moments and parameters
 /// stay on the GPU. Dropping the optimizer retains the updated parameters.
 #[derive(Debug)]
@@ -149,11 +153,7 @@ impl<'model> AcceleratedAdam<'_, 'model> {
     /// Return the pre-update mean loss without waiting for the device.
     pub fn step(&mut self, input: &GpuTensor, target: Target<'_>) -> Result<GpuTensor> {
         self.validate()?;
-        let loss = self
-            .model
-            .step_with(input, target, Update::Adam(&self.state))?;
-        self.state.steps += 1;
-        Ok(loss)
+        self.state.step_model(self.model, input, target)
     }
 
     /// Differentiate a scalar graph output without supplying an explicit seed.
@@ -178,12 +178,7 @@ impl<'model> AcceleratedAdam<'_, 'model> {
     /// One Adam-family step from user-supplied output gradients.
     pub fn step_gradients(&mut self, inputs: &[&GpuTensor], seeds: &[&GpuTensor]) -> Result<()> {
         self.validate()?;
-        self.model
-            .differentiate(inputs, Some(Update::Adam(&self.state)), |_| {
-                Ok(((), seeds.iter().copied().cloned().collect()))
-            })?;
-        self.state.steps += 1;
-        Ok(())
+        self.state.step_model_gradients(self.model, inputs, seeds)
     }
 
     /// Repeat Adam updates on a fixed batch and keep all losses on device.
@@ -194,11 +189,7 @@ impl<'model> AcceleratedAdam<'_, 'model> {
         count: usize,
     ) -> Result<GpuTensor> {
         self.validate()?;
-        let losses = self
-            .model
-            .repeat_updates(input, target, Update::Adam(&self.state), count)?;
-        self.state.steps += count as u64;
-        Ok(losses)
+        self.state.repeat_model(self.model, input, target, count)
     }
 
     pub fn train_batch(&mut self, input: &Tensor, labels: &[usize]) -> Result<f64> {
@@ -223,5 +214,43 @@ impl<'model> AcceleratedAdam<'_, 'model> {
             return Err(invalid("nonfinite epoch loss after GPU training"));
         }
         Ok(means)
+    }
+}
+
+impl AdamState {
+    pub(crate) fn step_model(
+        &mut self,
+        model: &mut Accelerated<'_>,
+        input: &GpuTensor,
+        target: Target<'_>,
+    ) -> Result<GpuTensor> {
+        let loss = model.step_with(input, target, Update::Adam(self))?;
+        self.steps += 1;
+        Ok(loss)
+    }
+
+    pub(crate) fn repeat_model(
+        &mut self,
+        model: &mut Accelerated<'_>,
+        input: &GpuTensor,
+        target: Target<'_>,
+        count: usize,
+    ) -> Result<GpuTensor> {
+        let losses = model.repeat_updates(input, target, Update::Adam(self), count)?;
+        self.steps += count as u64;
+        Ok(losses)
+    }
+
+    pub(crate) fn step_model_gradients(
+        &mut self,
+        model: &mut Accelerated<'_>,
+        inputs: &[&GpuTensor],
+        seeds: &[&GpuTensor],
+    ) -> Result<()> {
+        model.differentiate(inputs, Some(Update::Adam(self)), |_| {
+            Ok(((), seeds.iter().copied().cloned().collect()))
+        })?;
+        self.steps += 1;
+        Ok(())
     }
 }

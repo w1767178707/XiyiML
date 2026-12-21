@@ -1,8 +1,8 @@
 # GPU 支持矩阵 · GPU coverage
 
-v0.1.5-alpha 源码中的可选 Vulkan 模块使用非空、稠密 F32 张量。事件和压缩脉冲有专用上传接口。下表区分设备运算、图训练和局部学习。接入方法见[双语指南](gpu.md)。
+v0.1.6-alpha 源码中的可选 Vulkan 模块使用非空、稠密 F32 张量。事件和压缩脉冲有专用上传接口。下表区分设备运算、图训练和局部学习。接入方法见[双语指南](gpu.md)。
 
-The optional Vulkan module in the v0.1.5-alpha source uses nonempty dense FP32 tensors with dedicated upload APIs for events and packed spikes. The tables distinguish device operations, graph training and local learning. See the [integration guide](gpu.md).
+The optional Vulkan module in the v0.1.6-alpha source uses nonempty dense FP32 tensors with dedicated upload APIs for events and packed spikes. The tables distinguish device operations, graph training and local learning. See the [integration guide](gpu.md).
 
 训练接口详见[十项训练能力与使用示例](framework-readiness.md)和[脉冲模型整图覆盖](snn-gpu-graphs.md)。
 
@@ -72,7 +72,14 @@ The optional Vulkan module in the v0.1.5-alpha source uses nonempty dense FP32 t
 | [标定与编码 / Calibration and coding](../crates/xiyiml-gpu/tests/coding.rs) | `ChannelVoltageScaler`, `AffineKBit`, `GaussianTuning` | 通道缩放、1–24 位仿射量化和直通梯度。高斯调谐输入为 [B,C,S]，输出为 [B,C×S×U]，未发放为正无穷。 / Channel scaling, 1–24 bit affine quantization with straight-through gradients. Gaussian tuning maps [B,C,S] to [B,C×S×U] with positive infinity for silence. |
 | [DSR](../crates/xiyiml-gpu/tests/coding.rs) | `DsrNeuron`, `SpikingLayer<DsrNeuron>` | IF/LIF，阈值可训练。直接使用时按时间优先，封装层支持三种时间布局的序列和发放率，排除 Single 模式。 / IF and LIF with trainable thresholds. Direct calls use time-major inputs. The wrapper supports sequence and rate outputs in three layouts, excluding Single mode. |
 | [少脉冲解码 / Few-spike decoding](../crates/xiyiml-gpu/tests/coding.rs) | `GpuFewSpike`, `FewSpikeNode`, `HgNode`, `OutlierAwareThresholdNode` | 图训练遵循单步语义。独立接口支持单步及 [K, …] 时间优先多步和对应 VJP。表固定，输入与时间累加须为有限 F32。 / Graphs train with single-step decoding. Use `multi_step` and `multi_step_vjp` for time-major [K, …] inputs. Tables are fixed. Inputs and frame sums must be finite F32. |
-| `GpuStatefulNeuron` | AdEx, Izhikevich, IFB, Conductance, PIF, Hodgkin–Huxley, Wang–Buzsáki, Hindmarsh–Rose, Morris–Lecar | `SpikingLayer` 可向输入反传。Euler、Midpoint、RK4 的模型系数固定。初态与轨迹梯度用显式 VJP。 / Input gradients through `SpikingLayer`. Euler, midpoint and RK4 use fixed model coefficients. Use explicit VJPs for initial states and trajectories. |
+| `GpuStatefulNeuron` | AdEx, Izhikevich, IFB, Conductance, PIF, Hodgkin–Huxley, Wang–Buzsáki, Hindmarsh–Rose, Morris–Lecar | `SpikingLayer` 支持输入梯度，[TrainableHh](gpu.md#hh-training) 另支持三路共享电导、膜电压和脉冲读出。初态与轨迹梯度用显式 VJP。 / Input gradients through `SpikingLayer`. HH can also learn three shared conductance gains from voltages or spikes. Explicit VJPs cover initial states and trajectories. |
+| [`GpuHhCable`](gpu.md#hh-cable-training) | 单区室群体、多区室树突与有向化学突触 / Populations, dendrites and graded synapses | 可训练膜参数、形态、轴向电导与突触时间常数。支持全隐式迭代、分支并行、F64 Adam、脉冲和电压的 Jacobian 与 Hessian 向量积。 / Implicit solves, parallel trees, F64 Adam and JVPs and HVPs for voltage and spike readouts. |
+| [`HhTopology`](snn.md#训练树突连接概率) | F32 候选树混合 / Mixture of candidate trees | 共享权重和连接概率联合求导，支持序列与时间平均读出。 / Joint first derivatives of shared weights and topology logits for sequence and rate readouts. |
+| [`HhGatedTree`](snn.md#学习已有树上的连接强度) | F32 轴向连接门控 / Edge gates | 一棵树中的连接概率、通道和可选几何参数联合训练。 / Joint gradients for edge probabilities, channels and optional geometry on a single tree. |
+| [`GraphDirection`](gpu.md#组合图的二阶方向导数) | F32 组合图 / Composed graphs | 卷积、池化、随机层、归一化、缩放点积注意力、固定拓扑 HH、图表达式和提供高阶规则的回调。 / Joint HVPs cover supported graph expressions and callbacks with derivative rules. |
+| [`ModelDirection`](portable-training.md#自定义模型和二阶导数) | CPU、F32、F64 / Portable derivatives | 支持的图节点可做 JVP、固定种子 HVP 和 MSE HVP。自定义层可用 `GpuRegistry::register_graph`。 / Define custom operators with supported primitives and use JVPs and HVPs on all three backends. |
+| [`GpuHhTrainer`](gpu.md#编辑后延续-adam) | 动态编辑 / Editable HH | 单个 HH 层可在训练步间编辑区室和突触并保留 Adam 历史。 / Edit a single HH layer between steps while retaining Adam state. |
+| [`Device::bind_graph_f64`](gpu.md#双精度训练和二阶求导) | 双精度计算图 / Double-precision graphs | 固定树 HH、卷积、随机层、共享参数、多端口、二维 logits 分类、静态展开与 `bind_sequence_f64` 变长循环。 / Fixed-tree HH, convolutions, stochastic layers, shared weights, multiple ports, 2D logits, static and runtime-length scans. |
 | `GpuSrm` | 脉冲响应模型 / Spike response model | 支持输入、复位和阈值三个核的梯度。分段状态经显式接口传递。 / Gradients for input, reset and threshold kernels. Pass chunk states through the explicit API. |
 | [权重标准化和时间注意力 / Weight standardization and temporal attention](../crates/xiyiml-gpu/tests/snn_layers.rs) | `snn::layer::{WsLinear, WsConv2d, TemporalWiseAttention}` | 图训练可更新标准化权重与可选增益，每个输出的输入元素数须大于 1。时间注意力支持 `[B,T,F]` 和 `[B,T,C,H,W]`。 / Graph training supports weights and optional gain with fan-in above one. Temporal attention accepts the two batch-first layouts shown here. |
 | [时序归一化 / Temporal normalization](../crates/xiyiml-gpu/tests/temporal_norm.rs) | `BatchNormThroughTime`, `TemporalEffectiveBatchNorm` | BNTT 支持 `TimeMajor`、`TimeLast` 和 `BatchFirst`，可只用前若干步。TEBN 需要固定步数的 `[B,T,C,...]`。 / BNTT accepts the three layouts and sequence prefixes. TEBN requires a fixed number of time steps in batch-first layout. Both support graph training. |
@@ -94,7 +101,7 @@ The optional Vulkan module in the v0.1.5-alpha source uses nonempty dense FP32 t
 
 ## 仍需 CPU 的示例 · Examples requiring CPU support
 
-- 无法表达为已支持张量运算的耦合方程、任意 Rust 动态控制流、F64 张量及 GPU 未注册的层可留在 CPU。 / Keep coupled equations outside the supported tensor operations, arbitrary Rust control flow, F64 tensors and unregistered layers on CPU.
+- 无法表达为已支持张量运算的耦合方程、任意 Rust 动态控制流、双精度图未覆盖的 F64 运算及 GPU 未注册的层可留在 CPU。 / Keep coupled equations outside the supported tensor operations, arbitrary Rust control flow, unsupported double-precision operations and unregistered layers on CPU.
 - GPU 图仅对已注册节点执行反向传播。跨设备复制会切断 CPU 自动求导图。 / GPU graphs differentiate registered nodes. Transfers detach CPU autograd history.
 
 [图与批量矩阵测试 / Graph and batch tests](../crates/xiyiml-gpu/tests/batched.rs) · [池化 / Pooling](../crates/xiyiml-gpu/tests/pooling.rs) · [时序层 / Temporal layers](../crates/xiyiml-gpu/tests/temporal.rs) · [注意力示例 / Attention example](../crates/xiyiml-gpu/examples/graph_attention.rs)

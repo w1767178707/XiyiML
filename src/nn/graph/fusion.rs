@@ -45,7 +45,10 @@ impl ForwardGraph<'_> {
         crate::loss::mse(x, y).ok().map(|v| Ok((v, 4)))
     }
 
-    pub(super) fn consumers(&self) -> Vec<usize> {
+    /// Count references to each value, including graph outputs and checked
+    /// state slots. Input counts come first, followed by operations in order.
+    /// An input with count zero can be omitted when lowering a subgraph.
+    pub fn consumers(&self) -> Vec<usize> {
         let mut uses = vec![0; self.ops.len() + self.inputs];
         // An exported value escapes a fused region, even if it also has
         // exactly one consumer inside that region.

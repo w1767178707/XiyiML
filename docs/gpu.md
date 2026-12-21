@@ -6,9 +6,9 @@
 
 ## 从源码运行 · Run from source
 
-v0.1.5-alpha 完整源码中的 `crates/xiyiml-gpu` 是一个可选扩展，使用 Rust、wgpu 和 WGSL 计算着色器。需要带 Vulkan 计算支持的硬件和驱动。CPU 工程仍可独立编译。首次构建扩展时 Cargo 会下载依赖，无需 CUDA Toolkit 或 Python。当前 crates.io 的 CPU 包不含此扩展。
+v0.1.6-alpha 完整源码中的 `crates/xiyiml-gpu` 是一个可选扩展，使用 Rust、wgpu 和 WGSL 计算着色器。需要带 Vulkan 计算支持的硬件和驱动。CPU 工程仍可独立编译。首次构建扩展时 Cargo 会下载依赖，无需 CUDA Toolkit 或 Python。当前 crates.io 的 CPU 包不含此扩展。
 
-The v0.1.5-alpha source archive contains a separate `crates/xiyiml-gpu` extension using Rust, wgpu and WGSL compute shaders. It needs a hardware Vulkan device and driver. Cargo downloads dependencies on the first GPU build. CPU builds stay independent. The CPU crate on crates.io omits this extension. Neither CUDA Toolkit nor Python is required.
+The v0.1.6-alpha source archive contains a separate `crates/xiyiml-gpu` extension using Rust, wgpu and WGSL compute shaders. It needs a hardware Vulkan device and driver. Cargo downloads dependencies on the first GPU build. CPU builds stay independent. The CPU crate on crates.io omits this extension. Neither CUDA Toolkit nor Python is required.
 
 在仓库根目录执行以下命令。第二条命令训练随包的 SEMEION 数据，保存权重后用 CPU 重载并核对预测。输出路径必须尚不存在。
 
@@ -574,11 +574,274 @@ cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --exam
 
 Use `GpuStatefulNeuron::from_cpu(&gpu, &cell)?` to retain the solver, substeps and surrogate gradient. State layout is `[states, ...]` and trajectories are `[states, time, ...]`. Use `spikes_vjp`, `spike_rate_vjp` and `trajectory_vjp` for explicit sequence, rate and trajectory gradients. GPU FP32 rounding can affect long sequences, near-threshold spikes and PIF refractory timing. Invalid device states and negative conductances produce NaNs. The refractory PIF differs from learned-gain IF. Use [ScalarFlow](#scalarflow) for custom elementwise dynamics. General autograd and user-defined coupled equations still require the CPU path.
 
+## HH training
+
+在完整源码根目录运行下面的示例。它用同一份合成电压记录拟合一组共享的钠、钾和漏电导。需要已安装 Rust 工具链和 GPU 工作区依赖。选择 `gpu` 时需要支持 Vulkan 计算的驱动。
+
+```sh
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_hh -- gpu
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_hh -- cpu
+```
+
+模型用 `SpikingLayer::sequence(TrainableHh::new(cell, HhReadout::Voltage, DType::F32)?)` 构造。也可选择 `HhReadout::Spikes`，或用 `SpikingLayer::rate` 做时间平均。默认层输入为 `[batch, time, ...]`。SGD、Adam、参数同步和训练检查点沿用普通加速模型接口。示例用 `step_many` 在设备上反复更新同一批数据，最后用 `sync_to_cpu` 取回训练参数。重建模型并加载权重时应沿用相同的基础电导、积分配置及读出模式。
+
+### 自定义损失和显式状态
+
+直接使用 `GpuStatefulNeuron` 时，输入电流为时间优先的 `[time, ...]`，状态沿首轴堆叠为 `[4, ...]`，顺序是 `v, m, h, n`。下面的输入、目标和三个对数增益均为同一设备上的 F32 张量。初始化时把 `log_gains` 设成三个零。目标和读出形状应相同。
+
+```rust
+use xiyiml::{Result, snn::HhReadout};
+use xiyiml_gpu::{GpuHhGradients, GpuStatefulNeuron, GpuTensor};
+
+fn voltage_grad(
+    cell: &GpuStatefulNeuron, current: &GpuTensor, target: &GpuTensor,
+    log_gains: &GpuTensor,
+) -> Result<GpuHhGradients> {
+    let pass = cell.hh_training(current, None, log_gains, HhReadout::Voltage)?;
+    let error = pass.output().sub(target)?;
+    let seed = error.scale(2.0 / error.numel() as f32)?;
+    pass.backward(&seed, None)
+}
+```
+
+`hh_training` 的 `state()` 是末态。若需要约束门控变量的完整轨迹，使用 `hh_trace_training`，此时 `state()` 为 `[4, time, ...]`。`backward` 的第二个参数可以传入与该状态同形状的梯度。返回 `grad_input`、`grad_initial` 和按 Na、K、leak 排列的 `grad_log_gains`。将后段的 `grad_initial` 作为前段的末态梯度，再把各段的 `grad_log_gains` 相加，即可跨段反传。分段前后保持增益一致，完成所有片段的反传后再更新参数。
+
+### 时间步、显存与复现
+
+GPU 以每条独立轨迹为并行单位，时间维顺序积分。Euler、Midpoint、RK4 都对实际积分阶段求导。电压读出使用每帧最后一个子步的电压，脉冲读出使用帧内向上越阈次数。CPU 内部用 F64 计算并按帧保存，GPU 全程使用 F32。长轨迹和临界发放时刻对舍入敏感。请检查时间步收敛性、输入与增益范围，必要时增加子步。GPU 上无效数值通过 NaN 传播。
+
+设 `S = time × substeps`，`W` 为每帧相互独立的轨迹数。HH 反向历史默认占用 `16 × S × W` 字节。显式调用 `GpuStatefulNeuron::from_cpu(&gpu, &cell)?.with_hh_checkpointing()?` 后，每八个子步存一次状态，反向时重算中间步骤，历史占用为 `16 × ceil(S / 8) × W` 字节。跨段梯度保持连续。完整历史超过单个存储绑定上限时也会自动启用此模式。用 `pass.history_bytes()` 查看实际历史缓冲大小，输入、输出、显式轨迹和临时空间另计。若压缩后仍超过设备上限，应分段计算。
+
+使用以下命令复测固定电导下的脉冲前向与输入梯度。参数依次为帧数、并行轨迹数、采样次数、求解器和每帧子步数。基准预热后计时，包含 GPU 同步，不含主机传输与优化器更新。小批次建议同时测量 CPU。
+
+```sh
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example hh_bench -- 128 1024 9 rk4 1
+cargo test --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --test hh_gradients -- --include-ignored --test-threads=1
+```
+
+The example fits a single-compartment HH model with three shared trainable log gains. The [Jaxley training tutorial](https://jaxley.readthedocs.io/en/latest/tutorials/07_gradient_descent.html) illustrates voltage fitting and gradient checkpointing. XiyiML uses native Rust and WGSL, with its own integration rules and units. XiyiML uses mS/cm² for conductance densities, while [Jaxley's HH implementation](https://jaxley.readthedocs.io/en/stable/_modules/jaxley/channels/hh.html) uses S/cm². Multiply conductance densities in S/cm² by 1,000 before passing them to `HhConfig`. Matching units alone does not guarantee identical trajectories.
+
+## HH cable training
+
+完整源码中的 `crates/xiyiml-gpu/examples/fit_cable.rs` 用同一份合成电压训练一个带分叉树突的细胞和一个突触后细胞。数据和目标形状均为 `[128, 64, 5]`。在源码根目录执行，使用 GPU 时需要 Vulkan 计算驱动。
+
+```sh
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- cpu
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- gpu
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- gpu --f64 --implicit --geometry
+```
+
+示例的 `--f64` 同时设置权重、电流、目标、求解和更新的精度，CPU 与 GPU 都可使用。`--gpu-f64` 只提高 GPU 求解和归约的计算精度，权重、输入和输出保持 F32。两个选项互斥。`--implicit` 选择全隐式求解，`--geometry` 让形态参数参与训练。
+
+在 CPU 上完成[形态、膜参数和突触设置](snn.md#hh-cable)，用 `SpikingLayer::sequence(cell)` 包装模型，再通过 [Device::bind](portable-training.md) 选择设备。`prepare_mse` 可直接接收逐帧目标。在同一批次上调用 `train_prepared` 复用输入和训练缓存。若要读取训练后的主机参数，先调用 `runner.sync_to_cpu()?`。续训时使用相同的区室与突触顺序、形态、基础参数、读出和积分配置，再加载检查点。训练检查点与每段序列的膜状态分别管理。
+
+### 自定义损失与分段反传
+
+在线推理可用 `GpuHhCable::single_step_with_state` 逐帧传递状态，输入为 `[..., N]`。自动加速的 `SpikingLayer<HhCable>` 接受批次优先、时间优先或时间末轴的序列。单帧训练时保留长度为 1 的时间轴。
+
+直接调用 `GpuHhCable` 时，电流和输出按时间优先排列，形状为 `[T, ..., N]`，状态为 `[..., 4*N+S]`。所有张量须在同一设备上。默认接口使用 F32，完整双精度接口见下文。以下函数把下一段的初态梯度传回前一段。多个窗口的参数梯度需按损失的权重累加后统一更新。
+
+```rust
+use xiyiml::Result;
+use xiyiml_gpu::{GpuCableGradients, GpuHhCable, GpuTensor};
+
+fn two_windows(
+    cell: &GpuHhCable, x0: &GpuTensor, x1: &GpuTensor,
+    dy0: &GpuTensor, dy1: &GpuTensor,
+) -> Result<(GpuCableGradients, GpuCableGradients)> {
+    let first = cell.training(x0, None)?;
+    let second = cell.training(x1, Some(first.state()))?;
+    let g1 = second.backward(dy1, None)?;
+    let g0 = first.backward(dy0, Some(&g1.grad_initial))?;
+    Ok((g0, g1))
+}
+```
+
+用 `GpuHhCable::from_cpu(&gpu, &cell)?` 上传配置和权重。`training` 返回的 `output()` 可用于计算自定义损失。上例的 `dy0` 和 `dy1` 是损失对各窗口输出的梯度。反向结果包含 `grad_input`、`grad_initial`、`grad_channels`，以及按配置启用的 `grad_synapse_log_gains` 和 `grad_geometry_log_gains`。
+
+### 全隐式求解、形态学习与精度
+
+可以按需组合训练示例的选项。下例同时学习形态与突触时间常数，在同一个子步终点联立求解电压、门控和突触。最后一行还启用设备端双精度计算。
+
+```sh
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- cpu --geometry --implicit
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- gpu --geometry --implicit
+cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- gpu --geometry --implicit --gpu-f64
+```
+
+- `with_trainable_geometry()?` 让模型在每次前向时重新计算当前的膜面积、轴向电导和突触松弛系数。物理参数与其他权重一起更新、同步和保存。见 [CPU 端的单位与布局](snn.md#hh-cable)。
+- `with_solver(HhSolver::Implicit, 2)?` 配合 `with_iterations(32, 1e-5)?` 设置每帧子步数、每子步的迭代上限及容差。设备内核在不收敛时把对应轨迹或伴随标为 NaN。调试时可显式调用 `pass.check_convergence()?` 和 `gradients.check_convergence()?`，每次同步读回一个标量。常规异步执行不会逐步回读。若发生非有限值，请先核对输入和参数，再增加子步数或迭代上限。
+- 若 `gpu.supports_cable_f64()` 为真，可在绑定前调用 `cell.with_gpu_f64(true)`。该混合模式使用 F64 计算拓扑系数、电压、门控、历史、反向伴随和跨样本参数梯度归约。输入、输出、权重和窗口边界为 F32，参数梯度在归约结束后转回 F32。设备缺少双精度能力时，显式请求会返回错误。
+- 对长序列初态反演，可在固定输入、初态和外部梯度下用 CPU F64 复核。F32 下，逐帧、分窗与整段计算可能有舍入差异，阈值附近的发放时间也可能不同。跨窗口保留双精度时请使用下面的专用接口。
+
+### 双精度训练和二阶求导
+
+从 `DType::F64` 模型调用 `GpuHhCable64::from_cpu_f64`，用 `gpu.upload_cable_f64` 上传电流、初态和目标。数据保存在专用的 `GpuCableTensor64` 中，包含跨窗口状态、外部梯度和归约后的权重梯度。将 `pass.state()` 原样传入下一窗口即可。普通 `GpuTensor` 继续使用 F32。两种接口的 `backward` 均可传入外部梯度和可选的终态梯度。
+
+```rust
+fn train_double(gpu: &xiyiml_gpu::Gpu, cell: &mut xiyiml_gpu::GpuHhCable64,
+                x: &xiyiml::Tensor, target: &xiyiml::Tensor) -> xiyiml::Result<f64> {
+    let x = gpu.upload_cable_f64(x)?;
+    let target = gpu.upload_cable_f64(target)?;
+    let pass = cell.training(&x, None)?;
+    pass.check_convergence()?;
+    let (loss, gradients) = pass.mse_backward(&target)?;
+    gradients.check_convergence()?;
+    cell.sgd_step(&gradients, 1e-4)?;
+    loss.to_cpu()?.item()
+}
+```
+
+`sgd_step` 在 GPU 上产生新权重，旧的前向记录仍可用于反向和二阶计算。显式检查会同步设备，若已确认模型收敛，可按需安排检查频率。完整双精度路径支持 MSE、SGD、Adam、AdamW 和 AMSGrad。直接使用设备张量时，用 `let mut opt = cell.adam(config)?;` 创建优化器，在上述梯度检查后调用 `opt.step(cell, &gradients)?;`。同一训练过程要复用优化器以保留矩估计。
+
+直接调用 `opt.step_checked(cell, &gradients)?` 或 `cell.sgd_step_checked(&gradients, lr)?` 会同步一个状态字，并检查梯度、新权重和优化器状态。检查失败时保留旧权重、矩估计和步数。例如，有限的大梯度在 Adam 内部平方时也可能溢出。自动绑定的双精度层默认进行此检查，MSE 与检查结果一起读回。
+
+当权重为 F64 时，`Device::Gpu(&gpu).bind(&model)?` 和 `bind_graph(&graph)?` 自动选择双精度模型。用 `runner.is_gpu_f64()` 确认。单个 `SpikingLayer<HhCable>` 也可用 `runner.hh_f64()` 访问专用接口。下面在 HH 时间平均读出后训练线性分类头，输入形状为 `[B,T,3]`。
+
+```rust
+use xiyiml::{DType, Result, Tensor, nn::{Linear, Module, Sequential},
+    random::Rng, snn::{HhCable, HhConfig, SpikingLayer}};
+use xiyiml_gpu::{Device, Gpu};
+
+fn fit_double(gpu: &Gpu, input: &Tensor, labels: &[usize]) -> Result<Vec<f64>> {
+    let cell = HhCable::population(3, HhConfig::default(), DType::F64)?;
+    let head = Linear::new(3, 2, true, &mut Rng::new(42))?;
+    head.to_dtype(DType::F64)?;
+    let model = Sequential::new().add(SpikingLayer::rate(cell)).add(head);
+    let mut runner = Device::Gpu(gpu).bind(&model)?;
+    let batch = runner.prepare_classes(input, labels)?;
+    let losses = runner.adam(Default::default())?.train_prepared(&batch, 10)?;
+    runner.sync_to_cpu()?;
+    Ok(losses)
+}
+```
+
+- F64 组合模型支持固定拓扑 HH、Linear、LinearRelu、ReLU、Sigmoid、Tanh、SiLU、Flatten、仿射变换、平方、指数、平方根、广播四则、向量点积、批量矩阵乘、转置、变形、切片、拼接、求和、均值、MSE 和梯度截断。共享参数的梯度按使用次数累加。无参数的层和图可分别用 `bind_f64`、`bind_graph_f64` 显式选择精度。
+- 卷积包括 1D 到 3D 的普通、分组和转置卷积。`ConfiguredConv` 可用非对称零填充、反射、复制和循环填充。随机层支持 Dropout、ChannelDropout、AlphaDropout、FeatureAlphaDropout、多步 SNN Dropout 和 RReLU。反传复用前向抽样。训练步因非有限更新被拒绝时保留上一步的随机流。训练结束时调用 `sync_to_cpu()` 同步参数和随机状态。
+- 输入、权重、回归目标和外部梯度均须为 F64。支持 `step_objective`、`step_gradients`、`prepare_mse` 和 Adam 系列优化器。交叉熵接受单输入、单输出模型产生的二维 logits，形状为 `[batch, classes]`。预备训练每步一次同步，同时读回损失和更新检查标志。大尺寸 VJP 结果按设备缓冲区上限分组读回。
+- 设备须支持 `shaderFloat64`。混合 F32/F64 权重、未支持的节点会返回错误。候选树与门控树使用 F32 GPU 路径。F64 组合图可使用 `vjp`、`jvp`、`hessian_vector_product` 和 `mse_hessian_vector_product`。还支持形状断言、按参考张量恢复形状、展平维度区间、恢复帧、拆分和合并注意力头、轴重排和广播扩展。通用广播与重排内核最多处理八个轴。矩阵乘对最后两维进行运算，前导批次轴支持广播，向量输入自动升维和还原。比如 `[B,H,T,D]` 与 `[H,D,K]` 相乘得到 `[B,H,T,K]`。权重梯度会沿广播的批次轴求和。参见[实机组合测试](../crates/xiyiml-gpu/tests/graph64.rs)。
+
+#### 带显式状态的 F64 循环
+
+将单步图的输入按各路当前帧、各路旧状态排序，输出按读出、新状态排序。下面的共享线性层将 `[batch, 6]` 映射为 `[batch, 3]`。输入序列和读出种子为 `[time, batch, 3]`，初始状态和终态种子为 `[batch, 3]`。
+
+```rust
+fn recurrent_step(gpu: &Gpu, x: &Tensor, h0: &Tensor,
+                  dy: &Tensor, dh: &Tensor) -> Result<()> {
+    use xiyiml::nn::{ForwardGraph, Linear, Module};
+    let layer = Linear::new(6, 3, true, &mut Rng::new(21))?;
+    layer.to_dtype(DType::F64)?;
+    let cell = ForwardGraph::build_multi(2, |g, v| {
+        let pair = g.concat(v[0], v[1], 1)?;
+        let pre = g.apply(pair, &layer)?;
+        let h = g.tanh(pre)?;
+        Ok(vec![h, h])
+    })?;
+    let mut runner = gpu.bind_sequence_f64(&cell, 1, Some(8))?;
+    runner.adam(Default::default())?.step_gradients(&[x, h0], &[dy, dh])?;
+    runner.sync_to_cpu()
+}
+```
+
+`Some(8)` 每 8 帧截断一次状态梯度，换成 `None` 即可贯穿整段反传。只需梯度时使用 `runner.vjp(&[x, h0], &[dy, dh])`。每次调用从输入流的第一维读取时间长度，所有流必须等长且非空，状态形状须保持一致。同一个绑定和 Adam 会话可连续处理不同长度。循环按时间步在主机展开调度，张量计算和状态传递均在设备端执行，内存需求随时间长度增长。带本地算子定义的单步图使用 `gpu.bind_sequence_f64_with(&cell, 1, Some(8), &registry)?`。固定长度也可以继续使用 `cell.unrolled(steps, 1, Some(8))?`。批次内长度不同的序列可用 `g.where_positive(mask, next, previous)?` 选择状态，例如用 `[batch, 1]` 掩码广播到特征轴。掩码本身不参与求导。循环体由已支持的图节点组成。数据依赖的 Rust 循环和分支仍留在主机端。
+
+#### HH 的高阶导数
+
+GPU 的电压与脉冲读出都支持三种积分器下的 Jacobian 向量积和 Hessian 向量积。调用 `pass.jvp(&v)?` 可直接求输出沿给定方向的变化。下面计算 MSE 对所有可微变量的二阶方向导数向量，方向仅在电流坐标上非零。
+
+```rust
+fn input_curvature(pass: &xiyiml_gpu::GpuCablePass, direction: &GpuTensor,
+                   target: &GpuTensor) -> Result<GpuCableGradients> {
+    let v = xiyiml_gpu::GpuCableDirection {
+        input: Some(direction),
+        ..Default::default()
+    };
+    pass.mse_hessian_vector_product(&v, target)
+}
+```
+
+- `GpuCableDirection` 也可指定 `initial`、`channels`、`synapse_log_gains` 和 `geometry_log_gains`，各张量与原变量同形，省略的分量视为零。双精度时方向和返回值同样使用 `GpuCableTensor64`。
+- `hessian_vector_product(&v, dy, ds)` 对固定线性目标 `sum(y*dy) + sum(state*ds)` 求导，`ds` 可省略为 `None`。MSE 需使用 `mse_hessian_vector_product` 才包含损失自身的曲率。
+- GPU 使用[超双数前向自动微分](https://isa-afp.org/entries/Hyperdual.html)，同时计算原值、方向导数、坐标偏导和混合导数。按坐标分块求解，复用前向端点，不构造完整 Hessian。计算量随可微坐标数增加，建议用于短窗口、小模型及数值校验。全隐式的二阶迭代也需要检查收敛。脉冲读出在每个子步的两个越阈端点使用 ATan 替代函数的一阶和二阶导数。硬发放计数的有限差分无法检验这种替代梯度。
+
+### 组合图的二阶方向导数
+
+`Accelerated` 支持对声明的输入和参数联合计算 Hessian 向量积。以下示例计算单输出 MSE 沿输入方向的二阶作用，返回对输入的结果和与参数之间的混合导数。
+
+```rust
+use xiyiml_gpu::{Accelerated, GpuTensor, GraphDirection, GraphGradients};
+
+fn curvature(model: &Accelerated<'_>, x: &GpuTensor, dx: &GpuTensor,
+             target: &GpuTensor) -> xiyiml::Result<GraphGradients> {
+    let direction = GraphDirection { inputs: &[Some(dx)], parameters: &[] };
+    model.mse_hessian_vector_product(&[x], &direction, target)
+}
+```
+
+- `GraphDirection` 使用声明的输入顺序和 `model.parameter_ids()` 的参数顺序。空切片将整组方向置零，非空切片须提供全部槽位，`None` 表示该分量为零。冻结参数只接受 `None`。方向向量必须同设备、同形状。
+- 多输出模型使用 `model.hessian_vector_product(&inputs, &direction, &seeds)?`，每个输出传入一个固定种子。返回的 `outputs` 为前向值，`inputs` 与 `parameters` 为二阶乘积。共享层与重复输出按使用次数累加。展开的循环图保留 `detach` 的截断边界。
+- F32 图支持线性层、逐点激活与融合表达式、广播四则、矩阵乘、Softmax、LogSoftmax、Softmin、LayerNorm、RMSNorm、GLU、PReLU、常用布局操作、MSE 和固定拓扑 HH。还支持 1D～3D 普通、分组、转置卷积，以及普通与自适应最大和均值池化、分数最大池化、填充、插值与部分重排。
+- Dropout 系列与 RReLU 在同一次 HVP 中复用一次前向抽样。求导时固定掩码、随机斜率和池化选择，求分段导数。成功调用会消耗一次前向的随机数，校验失败不会推进随机流。两次独立调用可能使用不同的掩码。
+- 归一化还支持 BatchNorm1d/2d/3d、GroupNorm 和 InstanceNorm。BatchNorm 训练时对本批次统计量求导，评估时使用冻结的运行统计量。缩放点积注意力支持分组查询、打包头、因果偏移以及布尔或加性常量掩码。注意力二阶求导会保留概率矩阵及其方向导数，长序列需为两张完整注意力矩阵和中间量预留显存。
+- 对能用已有算子表达的自定义层，用 `GpuRegistry::register_graph` 声明一次计算。支持的节点会自动传播方向导数和二阶乘积。[可移植用例](portable-training.md#自定义模型和二阶导数)展示了 CPU、F32 和 F64 的共用接口。F32 设备张量还可用 `model.forward_jvp(&inputs, &direction)?` 在同次抽样中取得前向输出和方向导数。
+- 自定义 `GpuOperator` 可在已有 `forward` 与 `backward` 基础上实现 [`jvp` 和 `hessian_vector_product`](../crates/xiyiml-gpu/src/accelerate/registry.rs)。前者返回输出方向导数。后者固定上游梯度，按输入和参数顺序返回局部 Hessian 向量积，包含交叉项。框架会另行调用 `backward` 处理上游梯度自身的变化，插件无需重复计算。未实现这些方法的算子仍可做一阶训练，请求二阶导数时会报错。
+- Lp 池化、拓扑搜索等节点仍未覆盖。参见[组合图测试](../crates/xiyiml-gpu/tests/graph_higher.rs)及[卷积与随机层测试](../crates/xiyiml-gpu/tests/graph_higher/spatial.rs)。
+
+### 编辑后延续 Adam
+
+单个 `SpikingLayer<HhCable>` 可在训练步骤之间调整区室与突触。用 `gpu.editable_hh` 创建持续会话，支持 F32、F32 存储配合 F64 积分和完整 F64。下面的示例在编号为 0 的区室上加一条树突。
+
+```rust
+fn continue_training(
+    gpu: &Gpu, layer: &mut SpikingLayer<HhCable>, x: &Tensor, target: &Tensor,
+) -> Result<f64> {
+    let mut trainer = gpu.editable_hh(layer, Default::default())?;
+    trainer.train_mse_batch(x, target)?;
+    let (_, x, target) = trainer.edit_batch(x, target, |tree| {
+        tree.dendrite(0, 25., 1.4, 100.)?;
+        Ok(())
+    })?;
+    let loss = trainer.train_mse_batch(&x, &target)?;
+    trainer.sync_to_cpu()?;
+    Ok(loss)
+}
+```
+
+- `edit_batch` 按该层的序列或时间平均布局迁移输入和目标，新区室默认填零。拟合实测电压时请补上新目标，或通过 `step_gradients` 屏蔽没有观测的区室。处理时间优先的显式状态窗口时可用 `edit_window`。只编辑结构时用 `edit_topology` 获取映射。
+- 会话在 GPU 上迁移保留坐标的权重与 Adam、AdamW 或 AMSGrad 的历史。新坐标的矩初值为零，全局偏差校正步数延续。形状变化时会话负责更新所需的布局与缓冲区。退出前调用 `sync_to_cpu()`，直接丢弃会话不会自动把设备上的权重写回主机。
+- 需要在两次绑定之间自行编辑时，仍可选择 `snapshot_hh_adam` 与 `resume_hh_adam`。快照只适用于本进程内同一 GPU 上的一次匹配编辑。保存权重不会把此快照写入磁盘。CPU 训练参见[编辑区室与迁移历史](snn.md#调整区室数量)。
+
+#### 多层 HH 和相邻投影
+
+用 `gpu.editable_hh_model(&mut model, config)?` 打开分阶段训练会话。自定义层可通过 `gpu.editable_hh_model_with(&mut model, config, &registry)?` 传入定义。下面的 `Circuit::grow` 对两棵树分别增删区室，并调整三个相邻线性层。参见[完整模型与 CPU 对照](../crates/xiyiml-gpu/tests/cable_model_edit.rs)。
+
+```rust
+let mut training = gpu.editable_hh_model_with(&mut model, config, &registry)?;
+training.train(|adam| {
+    for _ in 0..3 {
+        adam.train_mse_batch(&x, &target)?;
+    }
+    Ok(())
+})?;
+training.edit(&[&x], Circuit::grow)?;
+let loss = training.train(|adam| adam.train_mse_batch(&x, &target))?;
+```
+
+每个训练闭包只绑定一次，退出时同步权重与随机状态。Adam、AdamW、AMSGrad 的矩留在原设备。编辑时传入符合候选模型形状的示例输入。框架检查候选前向形状并迁移优化器历史，成功后替换模型。该检查无法验证数据相关的数值收敛。编辑构造函数应保持旧张量只读。手动分阶段时可使用 `snapshot_hh_adam` 和 `resume_hh_model`。编辑前后不连接自动求导图。
+
+### 树形并行与工作区
+
+独立细胞按批次和神经元并行。耦合网络支持 F32、混合精度和完整 F64 的分支并行求解。5～32 个区室采用 32 线程工作组，较大树采用 128 线程工作组。超出共享内存容量时，行数据存放到设备存储缓冲区。三种积分器都支持可训练形态、反馈突触和自连接。
+
+区室数至少为 64 且调度层数不超过区室数的八分之一时，分支并行批量上限为 512，其余适用树为 256。小于 5 个区室、超出批量上限或调度数据超过绑定限制时使用按样本并行的路径。实际选择可调用 `cell.uses_parallel_tree(batch)` 查询。
+
+记批量为 B、时间步为 T、子步数为 K。训练历史需要 `B × (T × K + 1) × (4N + S)` 个计算标量。按样本求解的耦合模型和使用外部行缓冲区的并行模型每样本另需 `2N` 个标量。独立群体的工作区随区室数量线性增长，全隐式标量求解使用寄存器。耦合网络的全隐式训练还需要每样本 `5N + S` 个标量的迭代空间，分支并行时为 `6N + S`，与迭代次数无关。每个 F32 标量为 4 字节，F64 为 8 字节。用 `workspace_bytes()` 查看历史和求解暂存区的实际字节数，另计拓扑、输入、输出、梯度、转换临时缓冲及优化器状态。全隐式一阶反传检查有向反馈分量的秩时，每样本最多额外使用 4,096 个计算标量，详见[奇异性预检](snn.md#检查隐式方程的奇异性)。推理使用 `multi_step_with_state`，不分配整段历史。长序列分窗训练时，释放旧窗口的记录才能降低历史占用。
+
 ## 真实数据对照 · Real-data comparison
 
-将[完整 Fashion-MNIST IDX](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip) 解压到 `data/fashion`。每条命令分别用 CPU、逐批上传的 GPU 和数据常驻显存的 GPU 训练 784 → 512 → 10 网络。三者使用相同的初值和打乱顺序，训练 60,000 张图像，批量为 512，训练 3 轮，再评估全部 10,000 张测试图像。默认 SGD 学习率为 0.1，AdamW 使用学习率 0.001 和权重衰减 0.01。
+将[完整 Fashion-MNIST IDX](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-fashion-mnist-idx.zip) 解压到 `data/fashion`。每条命令分别用 CPU、逐批上传的 GPU 和数据常驻显存的 GPU 训练 784 → 512 → 10 网络。三者使用相同的初值和打乱顺序，训练 60,000 张图像，批量为 512，训练 3 轮，再评估全部 10,000 张测试图像。默认 SGD 学习率为 0.1，AdamW 使用学习率 0.001 和权重衰减 0.01。
 
-Extract the [full Fashion-MNIST IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.5-alpha/xiyiml-fashion-mnist-idx.zip) into `data/fashion`. Each command compares CPU, per-batch GPU uploads and a GPU-resident dataset. All three train a 784 → 512 → 10 network with identical initialization and shuffling over 60,000 training images for three epochs at batch size 512. Evaluation uses all 10,000 test images. The default is SGD at 0.1. AdamW uses a learning rate of 0.001 and weight decay of 0.01.
+Extract the [full Fashion-MNIST IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-fashion-mnist-idx.zip) into `data/fashion`. Each command compares CPU, per-batch GPU uploads and a GPU-resident dataset. All three train a 784 → 512 → 10 network with identical initialization and shuffling over 60,000 training images for three epochs at batch size 512. Evaluation uses all 10,000 test images. The default is SGD at 0.1. AdamW uses a learning rate of 0.001 and weight decay of 0.01.
 
 ```sh
 cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fashion -- data/fashion

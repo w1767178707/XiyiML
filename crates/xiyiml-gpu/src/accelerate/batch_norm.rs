@@ -83,7 +83,7 @@ impl BatchNorm {
         }))
     }
 
-    fn config(&self, x: &GpuTensor, dx: bool) -> Result<[u32; 8]> {
+    pub(super) fn config(&self, x: &GpuTensor, dx: bool) -> Result<[u32; 8]> {
         let shape = x.shape();
         if !(shape.len() == self.dimensions + 2 || (self.dimensions == 1 && shape.len() == 2))
             || shape[1] != self.channels
@@ -110,7 +110,7 @@ impl BatchNorm {
         ])
     }
 
-    fn history(&self, gpu: &Gpu, i: usize) -> Result<GpuTensor> {
+    pub(super) fn history(&self, gpu: &Gpu, i: usize) -> Result<GpuTensor> {
         self.running
             .get(i)
             .map_or_else(|| gpu.allocate(&[1]), |(_, d)| Ok(d.clone()))

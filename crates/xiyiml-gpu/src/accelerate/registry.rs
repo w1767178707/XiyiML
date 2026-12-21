@@ -13,7 +13,43 @@ pub trait GpuOperator: fmt::Debug + Send + Sync + 'static {
         gradient: &GpuTensor,
         parameters: &[GpuTensor],
     ) -> Result<(GpuTensor, Vec<GpuTensor>)>;
+
+    /// Optional forward directional derivative for graph Hessian products.
+    /// Return J(input, parameters) * (input_direction, parameter_directions).
+    /// Use the supplied primal output and the same randomness as forward.
+    fn jvp(
+        &self,
+        _input: &GpuTensor,
+        _output: &GpuTensor,
+        _parameters: &[GpuTensor],
+        _input_direction: &GpuTensor,
+        _parameter_directions: &[GpuTensor],
+    ) -> Result<GpuTensor> {
+        Err(invalid("custom GPU operator does not implement jvp"))
+    }
+
+    /// Optional directional derivative of backward with `gradient` held fixed.
+    /// Include input/parameter cross terms. The graph adds the contribution
+    /// of the varying upstream gradient separately by calling backward.
+    /// Return one input product and one product per parameter, in order.
+    fn hessian_vector_product(
+        &self,
+        _input: &GpuTensor,
+        _output: &GpuTensor,
+        _gradient: &GpuTensor,
+        _parameters: &[GpuTensor],
+        _input_direction: &GpuTensor,
+        _parameter_directions: &[GpuTensor],
+    ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
+        Err(invalid(
+            "custom GPU operator does not implement hessian_vector_product",
+        ))
+    }
 }
+
+// The returned graph can borrow the module, never the registry.
+type Decomposition =
+    Arc<dyn for<'a> Fn(&'a dyn Any, usize) -> Result<nn::ForwardGraph<'a>> + Send + Sync>;
 
 type Factory = Arc<dyn Fn(&dyn Any) -> Result<Arc<dyn GpuOperator>> + Send + Sync>;
 
@@ -22,12 +58,14 @@ type Factory = Arc<dyn Fn(&dyn Any) -> Result<Arc<dyn GpuOperator>> + Send + Syn
 #[derive(Default, Clone)]
 pub struct GpuRegistry {
     factories: HashMap<TypeId, Factory>,
+    graphs: HashMap<TypeId, Decomposition>,
 }
 
 impl fmt::Debug for GpuRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GpuRegistry")
             .field("operators", &self.factories.len())
+            .field("graphs", &self.graphs.len())
             .finish()
     }
 }
@@ -40,7 +78,7 @@ impl GpuRegistry {
         make: impl Fn(&M) -> Result<O> + Send + Sync + 'static,
     ) -> Result<()> {
         let id = TypeId::of::<M>();
-        if self.factories.contains_key(&id) {
+        if self.factories.contains_key(&id) || self.graphs.contains_key(&id) {
             return Err(invalid("GPU operator already registered"));
         }
         self.factories.insert(
@@ -53,6 +91,71 @@ impl GpuRegistry {
             }),
         );
         Ok(())
+    }
+
+    /// Define a custom leaf using a graph of supported operations. The device
+    /// planner inlines this expression once at bind time. It uses the same
+    /// automatic VJP, JVP and Hessian rules as a handwritten ForwardGraph.
+    ///
+    /// The closure receives the borrowed module, graph builder, input and
+    /// parameter handles in Module::parameters order. It may also apply child
+    /// modules borrowed from the same model. Use a parameter either by handle
+    /// or through its owning child layer. Derivative coverage follows the
+    /// operations used in the expression. Raw GPU callbacks still need rules.
+    ///
+    /// ```
+    /// use xiyiml::{Result, Tensor, nn::Module};
+    /// use xiyiml_gpu::GpuRegistry;
+    ///
+    /// #[derive(Debug)]
+    /// struct Gain(Tensor);
+    /// impl Module for Gain {
+    ///     fn parameters(&self) -> Vec<Tensor> { vec![self.0.clone()] }
+    ///     fn forward(&self, x: &Tensor) -> Result<Tensor> { x.mul(&self.0) }
+    /// }
+    /// let mut registry = GpuRegistry::default();
+    /// registry.register_graph::<Gain>(|_, g, x, p| g.mul(x, p[0]))?;
+    /// # Ok::<_, xiyiml::Error>(())
+    /// ```
+    pub fn register_graph<M: Module + 'static>(
+        &mut self,
+        define: impl for<'a> Fn(
+            &'a M,
+            &mut nn::ForwardGraph<'a>,
+            nn::GraphValue,
+            &[nn::GraphValue],
+        ) -> Result<nn::GraphValue>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<()> {
+        let id = TypeId::of::<M>();
+        if self.factories.contains_key(&id) || self.graphs.contains_key(&id) {
+            return Err(invalid("GPU operator already registered"));
+        }
+        self.graphs.insert(
+            id,
+            Arc::new(move |any, n| {
+                let layer = any
+                    .downcast_ref::<M>()
+                    .ok_or_else(|| invalid("GPU graph type mismatch"))?;
+                nn::ForwardGraph::build_multi(n + 1, |g, inputs| {
+                    Ok(vec![define(layer, g, inputs[0], &inputs[1..])?])
+                })
+            }),
+        );
+        Ok(())
+    }
+
+    pub(crate) fn graph<'a>(
+        &self,
+        leaf: &Leaf<'a>,
+    ) -> Result<Option<(nn::ForwardGraph<'a>, Vec<Tensor>)>> {
+        let Some(define) = self.graphs.get(&leaf.any.type_id()) else {
+            return Ok(None);
+        };
+        let parameters = leaf.module.parameters();
+        Ok(Some((define(leaf.any, parameters.len())?, parameters)))
     }
 
     pub(super) fn lower(&self, gpu: &Gpu, leaf: &Leaf<'_>) -> Result<Option<Registered>> {
@@ -107,7 +210,45 @@ impl Registered {
         y: &GpuTensor,
         dy: &GpuTensor,
     ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
-        let (mut dx, mut grads) = self.op.backward(x, y, dy, &self.params)?;
+        self.checked_gradients(x, self.op.backward(x, y, dy, &self.params)?)
+    }
+
+    pub(super) fn jvp(
+        &self,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        dx: &GpuTensor,
+        dw: &[GpuTensor],
+    ) -> Result<GpuTensor> {
+        let mut dy = self.op.jvp(x, y, &self.params, dx, dw)?;
+        x.gpu.check(&dy)?;
+        if dy.shape() != y.shape() || dy.tokens.is_some() {
+            return Err(invalid("custom operator returned an incompatible JVP"));
+        }
+        self.snapshot_alias(&mut dy)?;
+        Ok(dy)
+    }
+
+    pub(super) fn hvp(
+        &self,
+        x: &GpuTensor,
+        y: &GpuTensor,
+        g: &GpuTensor,
+        dx: &GpuTensor,
+        dw: &[GpuTensor],
+    ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
+        self.checked_gradients(
+            x,
+            self.op
+                .hessian_vector_product(x, y, g, &self.params, dx, dw)?,
+        )
+    }
+
+    fn checked_gradients(
+        &self,
+        x: &GpuTensor,
+        (mut dx, mut grads): (GpuTensor, Vec<GpuTensor>),
+    ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
         if grads.len() != self.params.len() {
             return Err(invalid("custom operator gradient count mismatch"));
         }

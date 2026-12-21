@@ -1,5 +1,6 @@
 pub(super) mod exchange;
 mod fusion;
+mod inline;
 mod pointwise;
 mod sequence;
 use super::Module;

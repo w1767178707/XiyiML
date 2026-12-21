@@ -62,7 +62,7 @@ impl Gpu {
         batch.reshape(&batch.shape()[1..])
     }
 
-    /// Stack streams of the same resolution and frame count as [B,T,2,H,W].
+    /// Stack streams of the same resolution and frame count as `[B,T,2,H,W]`.
     pub fn upload_event_batch(&self, streams: &[&EventStream], mode: Binning) -> Result<GpuTensor> {
         let first = streams
             .first()

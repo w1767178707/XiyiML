@@ -84,7 +84,7 @@ impl Step {
         }
     }
 
-    fn scalar(&self, layers: &[Kernel<'_>]) -> Option<(u32, f32, f32)> {
+    pub(super) fn scalar(&self, layers: &[Kernel<'_>]) -> Option<(u32, f32, f32)> {
         let f = match self.op {
             Op::Layer(index) => {
                 if let Kernel::Act(act) = layers[index] {
@@ -283,7 +283,8 @@ impl Routing {
             } else if let Op::Function(F::Mean(axis, false)) = next.op
                 && let Kernel::Spikes(_, mode, rate)
                 | Kernel::Srm(_, mode, rate)
-                | Kernel::Dynamics(_, mode, rate) = &mut layers[layer]
+                | Kernel::Dynamics(_, mode, rate)
+                | Kernel::Cable(_, mode, rate) = &mut layers[layer]
                 && !*rate
                 && matches!(
                     (*mode, axis),

@@ -29,13 +29,19 @@ impl<'a> Labels<'a> {
             storage: None,
         }
     }
-    pub fn bind(&mut self, gpu: &Gpu, batch: usize, width: usize) -> Result<&Buffer> {
+    pub fn bind(
+        &mut self,
+        gpu: &Gpu,
+        batch: usize,
+        width: usize,
+        output: &[usize],
+    ) -> Result<&Buffer> {
         let tensor = if let Some(target) = self.target {
-            let (buffer, classes) = target.prepare(gpu, batch, width)?;
+            let (buffer, classes) = target.prepare_for(gpu, batch, width, output)?;
             let shape = if classes {
                 vec![batch]
             } else {
-                vec![batch, width]
+                output.to_vec()
             };
             GpuTensor {
                 gpu: gpu.clone(),
@@ -46,7 +52,7 @@ impl<'a> Labels<'a> {
         } else if self.classes {
             gpu.allocate(&[batch])?
         } else {
-            gpu.allocate(&[batch, width])?
+            gpu.allocate(output)?
         };
         Ok(&self.storage.insert((tensor, batch, width)).0.buffer)
     }
@@ -101,7 +107,7 @@ impl Cache {
                     && match (&p.labels, target) {
                         (None, None) => true,
                         (Some((t, rows, cols)), Some(y)) if !matches!(y, Target::Classes(_)) => {
-                            y.prepare(&input.gpu, *rows, *cols)?.0 == t.buffer
+                            y.prepare_for(&input.gpu, *rows, *cols, t.shape())?.0 == t.buffer
                         }
                         _ => false,
                     })
@@ -175,7 +181,7 @@ impl Execution {
             .labels
             .as_ref()
             .ok_or_else(|| invalid("training objective missing"))?;
-        let (src, _) = target.prepare(&input.gpu, *rows, *cols)?;
+        let (src, _) = target.prepare_for(&input.gpu, *rows, *cols, dst.shape())?;
         self.output.collect_losses(
             opt,
             count,
@@ -197,7 +203,7 @@ impl Execution {
         let gpu = &input.gpu;
         let labels = match (&self.labels, target) {
             (Some((dst, rows, cols)), Some((target, opt))) => {
-                let (src, classes) = target.prepare(gpu, *rows, *cols)?;
+                let (src, classes) = target.prepare_for(gpu, *rows, *cols, dst.shape())?;
                 if classes != self.key.as_ref().is_some_and(|k| k.classes) {
                     return Err(invalid("GPU objective changed"));
                 }

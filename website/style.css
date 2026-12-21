@@ -75,18 +75,23 @@ h3{font-size:1.32rem;letter-spacing:-.025em;line-height:1.4;font-weight:650}
 .gallery canvas{display:block;width:100%;height:clamp(120px,11vw,166px)}
 .gallery article>div{display:flex;align-items:flex-start;flex-direction:column;flex:1;padding:21px 23px 24px}
 .gallery p{color:var(--muted);margin:8px 0 16px;line-height:1.75}
-.gallery a{margin-top:auto}
+.gallery a,.gallery .links{margin-top:auto}
+.gallery .links{gap:8px 18px}
+@media(min-width:821px){
+  .gallery #hh-cable{grid-column:1/-1;display:grid;grid-template-columns:32% minmax(0,1fr)}
+  #hh-cable canvas{height:0;min-height:100%}
+}
 .custom,.experiments{background:var(--paper);border-block:1px solid var(--line)}
 .split,.digit-lab{display:grid;align-items:center;grid-template-columns:minmax(0,.94fr) minmax(0,1.06fr);gap:clamp(28px,6vw,90px)}
 .eyebrow,.tag{font:600 .86rem var(--mono);letter-spacing:.07em}
 .eyebrow{color:var(--accent);margin-bottom:12px}
 .custom-copy p:not(.eyebrow){color:var(--muted);margin-top:16px;line-height:1.8;overflow-wrap:anywhere}
-.links{gap:22px;margin-top:21px}
+.links{gap:10px 20px;margin-top:21px}
 pre{padding:16px 18px;background:var(--paper);border-radius:6px;border-left:3px solid #8aa5de;overflow:auto;max-width:100%;tab-size:2}
 code{font:.87rem/1.75 var(--mono);color:#203553}
 .snippet{background:#0c1933;color:#dbe8ff;border-radius:12px;box-shadow:0 10px 30px -15px #1324496e;overflow:hidden}
 .snippet .terminal-top{padding:10px 22px;background:#142646;color:#c3d5ef;font: .85rem var(--mono)}
-.snippet pre{background:none;border:0;border-radius:0;padding:22px 24px}
+.snippet pre{background:none;border:0;border-radius:0;padding:22px 24px;white-space:pre-wrap;overflow-wrap:anywhere}
 .snippet pre:focus-visible{outline-offset:-4px}
 .snippet code{color:#f2f6ff;line-height:1.95}
 .snippet em{font-style:normal;color:#ddaefa}
@@ -260,7 +265,7 @@ code{font:.87rem/1.75 var(--mono);color:#203553}
   .vision-preview{grid-area:auto;width:min(100%,400px);margin-inline:auto}
   .gallery{grid-template-columns:1fr}
   .gallery article{display:grid;grid-template-columns:34% minmax(0,1fr)}
-  .gallery canvas{height:100%;min-height:135px}
+  .gallery canvas{height:0;min-height:100%}
   .gallery p{margin:6px 0 10px}
   .choices{border-right:0;border-bottom:1px solid var(--line);padding:12px 16px}
   .route-list{display:flex;gap:4px}

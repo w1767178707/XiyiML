@@ -1,5 +1,5 @@
 //! Time-major evaluation with explicit recurrent state.
-use super::{ForwardGraph, GraphOp, GraphValue};
+use super::{ForwardGraph, GraphValue};
 use crate::{Error, Result, Tensor};
 
 #[derive(Clone, Debug)]
@@ -157,26 +157,14 @@ impl<'a> ForwardGraph<'a> {
                     });
                 }
                 for (i, (a, b, op)) in self.ops.iter().enumerate() {
-                    let mut op = op.clone();
-                    match &mut op {
-                        GraphOp::Attention { value, .. }
-                        | GraphOp::MaskedAttention { value, .. }
-                        | GraphOp::WherePositive { otherwise: value }
-                        | GraphOp::Mamba3Angles { prior: Some(value) }
-                        | GraphOp::Mamba3Coefficients { trap: value } => {
-                            *value = slots[*value].index
-                        }
-                        GraphOp::Layer(..) => {
-                            let name = self
-                                .names
-                                .get(&(i + 1))
-                                .cloned()
-                                .unwrap_or_else(|| (i + 1).to_string());
-                            graph.names.insert(graph.ops.len() + 1, name);
-                        }
-                        GraphOp::Mamba3Angles { prior: None }
-                        | GraphOp::Function(_)
-                        | GraphOp::Detach => {}
+                    let op = op.remapped(&slots);
+                    if matches!(op, super::GraphOp::Layer(..)) {
+                        let name = self
+                            .names
+                            .get(&(i + 1))
+                            .cloned()
+                            .unwrap_or_else(|| (i + 1).to_string());
+                        graph.names.insert(graph.ops.len() + 1, name);
                     }
                     slots.push(graph.push(slots[*a], b.map(|j| slots[j]), op)?);
                 }

@@ -108,10 +108,45 @@
       v = 0;
     }
   }
+  // Five compartments and one graded synapse, as in fit_cable.rs.
+  function cable(ctx) {
+    ctx.font = `13px ${mono}`;
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "#a94a2d";
+    ctx.lineWidth = 1.8;
+    for (const [y, input] of [[28, "I1"], [106, "I2"]]) {
+      label(ctx, input, 14, y + 4, "#803916");
+      line(ctx, 38, y, 58, y);
+      line(ctx, 53, y - 4, 58, y);
+      line(ctx, 53, y + 4, 58, y);
+    }
+    ctx.lineWidth = 7;
+    line(ctx, 74, 28, 144, 67);
+    line(ctx, 74, 106, 144, 67);
+    line(ctx, 144, 67, 206, 67);
+    ctx.lineWidth = 2;
+    for (const [x, y, radius] of [[74, 28, 8], [74, 106, 8], [144, 67, 10], [206, 67, 21], [322, 67, 19]]) {
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff";
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x, y, radius * 0.4, 0, Math.PI * 2);
+      ctx.fillStyle = "#db7140";
+      ctx.fill();
+    }
+    line(ctx, 227, 67, 291, 67);
+    line(ctx, 284, 61, 291, 67);
+    line(ctx, 284, 73, 291, 67);
+    label(ctx, "+", 260, 57, "#803916", "center");
+  }
+
   const diagrams = {
     model: { draw: model, colors: ["#eaf1ff", "#cfe7fc", "#ddf9fa"], grid: "#3576ae21" },
     sequence: { draw: sequence, colors: ["#eae5ff", "#f3edfc", "#e3def7"], grid: "#8272ad29" },
     spikes: { draw: spikes, colors: ["#def4e9", "#d0f1e6", "#e3f8f3"], grid: "#36856c23" },
+    cable: { draw: cable, colors: ["#ffefdb", "#ffebdf", "#ffe3d5"], grid: "#ae603523" },
   };
 
   function draw(canvas) {

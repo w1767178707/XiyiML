@@ -1,16 +1,18 @@
 use super::*;
 mod adam;
 mod amp;
-pub use adam::AcceleratedAdam;
+pub use adam::{AcceleratedAdam, HhAdamSnapshot};
+pub(crate) use adam::{HhPlan, copy_hh_moments};
 mod batch_norm;
 mod bilinear;
-mod configured_conv;
+pub(crate) mod configured_conv;
 pub use bilinear::BilinearGrad;
 mod cache;
 mod temporal_norm;
 pub use cache::BoundInference;
 mod channel_norm;
-mod dropout;
+pub(crate) mod dropout;
+mod dynamics_layer;
 mod ema;
 pub use ema::GpuEma;
 pub(crate) mod resume;
@@ -19,7 +21,8 @@ mod graph;
 pub use graph::GpuOttt;
 mod nonlinear;
 mod rrelu;
-pub use graph::{FusionReport, GraphGradients};
+pub use graph::{FusionReport, GraphDirection, GraphGradients};
+pub(crate) use graph::{LayerId, layer_id, program_for};
 mod coding;
 mod fptt;
 mod rearrange;
@@ -72,6 +75,8 @@ enum Plan<'a> {
 
 #[derive(Debug, Clone)]
 enum Kernel<'a> {
+    // A direct parameter handle in a decomposed custom layer. No input edge.
+    Parameter { value: GpuTensor, snapshot: bool },
     Embedding(Box<GpuEmbedding>),
     Linear(GpuTensor, Option<GpuTensor>, bool),
     Bilinear(GpuTensor, Option<GpuTensor>),
@@ -103,35 +108,57 @@ enum Kernel<'a> {
     TimeGate(Box<snn_layers::TimeGate>),
     Recurrent(Box<recurrent::Layer>),
     Mamba3(Box<mamba::Layer>),
-    Dynamics(Box<GpuStatefulNeuron>, StepMode, bool),
+    Dynamics(Box<dynamics_layer::Layer>, StepMode, bool),
+    Cable(Box<dynamics_layer::Cable>, StepMode, bool),
     Registered(Box<registry::Registered>),
     Cpu(&'a dyn Module),
     Identity,
 }
 
-struct Leaf<'a> {
+pub(crate) struct Leaf<'a> {
     name: String,
-    module: &'a dyn Module,
-    any: &'a dyn Any,
+    pub(crate) module: &'a dyn Module,
+    pub(crate) any: &'a dyn Any,
 }
 
-fn leaves<'a>(module: &'a dyn Module, any: &'a dyn Any, path: &str, out: &mut Vec<Leaf<'a>>) {
-    if let Some(seq) = any.downcast_ref::<nn::Sequential>() {
-        for (i, (key, child)) in seq.iter_named().enumerate() {
-            let path = if path.is_empty() {
-                key.to_owned()
-            } else {
-                format!("{path}.{key}")
-            };
-            leaves(child, seq.get_any(i).unwrap(), &path, out);
-        }
-    } else {
-        let name = if path.is_empty() { "<root>" } else { path };
+pub(crate) fn leaves<'a>(
+    module: &'a dyn Module,
+    any: &'a dyn Any,
+    path: &str,
+    out: &mut Vec<Leaf<'a>>,
+) {
+    if !any.is::<nn::Sequential>() {
         out.push(Leaf {
-            name: name.to_owned(),
+            name: if path.is_empty() { "<root>" } else { path }.to_owned(),
             module,
             any,
         });
+        return;
+    }
+    let mut pending = vec![Leaf {
+        name: path.to_owned(),
+        module,
+        any,
+    }];
+    while let Some(leaf) = pending.pop() {
+        if let Some(seq) = leaf.any.downcast_ref::<nn::Sequential>() {
+            let begin = pending.len();
+            for (i, (key, child)) in seq.iter_named().enumerate() {
+                let name = if leaf.name.is_empty() {
+                    key.to_owned()
+                } else {
+                    format!("{}.{key}", leaf.name)
+                };
+                pending.push(Leaf {
+                    name,
+                    module: child,
+                    any: seq.get_any(i).unwrap(),
+                });
+            }
+            pending[begin..].reverse();
+        } else {
+            out.push(leaf);
+        }
     }
 }
 
@@ -404,7 +431,9 @@ impl Gpu {
                 beta: l.beta as f32,
                 threshold: l.threshold as f32,
             })
-        } else if let Some((cell, mode, rate)) = GpuStatefulNeuron::layer(self, any)? {
+        } else if let Some((cell, mode, rate)) = dynamics_layer::Cable::import(self, any)? {
+            Kernel::Cable(Box::new(cell), mode, rate)
+        } else if let Some((cell, mode, rate)) = dynamics_layer::Layer::import(self, any)? {
             Kernel::Dynamics(Box::new(cell), mode, rate)
         } else if let Some(layer) = any.downcast_ref::<nn::Mamba3>() {
             Kernel::Mamba3(Box::new(mamba::Layer::new(GpuMamba3::from_cpu(
@@ -508,6 +537,18 @@ impl Kernel<'_> {
     fn run(&self, x: &GpuTensor) -> Result<GpuTensor> {
         let gpu = &x.gpu;
         match self {
+            Self::Parameter { value, snapshot } => {
+                if !snapshot {
+                    return Ok(value.clone());
+                }
+                // Outputs can be aliases of parameter handles. Keep a snapshot
+                // valid if the user holds it across an optimizer update.
+                let snapshot = gpu.allocate(value.shape())?;
+                gpu.record(|enc| {
+                    snapshot.copy_from(enc, &value.buffer);
+                    Ok(snapshot)
+                })
+            }
             Self::Registered(op) => op.forward(x),
             Self::Embedding(table) => table.forward(x),
             Self::Dropout(d) => d.run(x, false),
@@ -552,20 +593,8 @@ impl Kernel<'_> {
             }
             Self::Flatten(d) => x.flatten(*d),
             Self::Rearrange(op) => op.forward(x),
-            Self::Dynamics(cell, mode, rate) => {
-                let seq = x.spike_layout(*mode, true)?;
-                if cell.channels() == 3 && seq.shape().len() < 3 {
-                    return Err(invalid(
-                        "conductance input needs time, batch and channel axes",
-                    ));
-                }
-                if *rate {
-                    return Ok(cell.spike_rate(&seq, None)?.0);
-                }
-                cell.multi_step_with_state(&seq, None)?
-                    .0
-                    .spike_layout(*mode, false)
-            }
+            Self::Dynamics(cell, mode, rate) => cell.forward(x, *mode, *rate),
+            Self::Cable(cell, mode, rate) => cell.forward(x, *mode, *rate),
             Self::Temporal(layer) => layer.forward(x),
             Self::Standardized(layer) => layer.forward(x),
             Self::Coding(layer) => layer.forward(x),

@@ -93,6 +93,12 @@ pub mod rnn;
 pub mod spike_ops;
 pub mod stats;
 pub use dynamics::{Model, Scalar, Solver, StatefulNeuron};
+mod cable;
+pub use cable::{
+    HhCable, HhCableEditor, HhCableMap, HhCompartment, HhGatedTree, HhMembrane, HhModelEdit,
+    HhMorphology, HhParameterTransfer, HhRefinement, HhRefinementReport, HhSolver, HhSynapse,
+    HhTopology,
+};
 pub use hybrid::{AdExConfig, ConductanceConfig, IfbConfig, IzhikevichConfig};
 pub use ionic::{
     HhConfig, HindmarshRoseConfig, MorrisLecarConfig, MorrisLecarFullConfig, WangBuzsakiConfig,
@@ -105,7 +111,9 @@ pub use nonlinear::{EifConfig, QifConfig};
 #[cfg(test)]
 mod inference_tests;
 mod readout;
+mod trainable_hh;
 use charge::{Charge, Factor};
+pub use trainable_hh::{HhReadout, TrainableHh};
 mod surrogate;
 mod training;
 pub use readout::{SpikingCell, SpikingLayer};
