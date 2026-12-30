@@ -13,7 +13,7 @@ pub(super) struct Attention {
 }
 
 impl Dual {
-    fn matrix(&self, rhs: &Self, ta: bool, tb: bool) -> Result<Self> {
+    pub(super) fn matrix(&self, rhs: &Self, ta: bool, tb: bool) -> Result<Self> {
         let mm = |a: &GpuTensor, b: &GpuTensor| a.matrix_product(b, ta, tb);
         Ok(Self(
             mm(&self.0, &rhs.0)?,
@@ -29,17 +29,11 @@ impl Dual {
         }
     }
 
-    fn grouped(self, groups: usize, kv: bool) -> Result<Self> {
-        if groups == 1 {
-            Ok(self)
-        } else if kv {
-            self.map(|t| t.unsqueeze(-3))
-        } else {
-            self.map(|t| t.unflatten(-3, &[-1, groups as isize]))
-        }
+    pub(super) fn grouped(&self, groups: usize, kv: bool) -> Result<Self> {
+        self.map(|t| t.group_heads(groups, kv))
     }
 
-    fn restore_heads(self, groups: usize, packed: usize) -> Result<Self> {
+    pub(super) fn restore_heads(self, groups: usize, packed: usize) -> Result<Self> {
         let mut out = self;
         if groups > 1 {
             out = out.map(|t| t.flatten_range(-4, -3))?;
@@ -63,15 +57,14 @@ impl Attention {
         let q = q.unpack(packed)?;
         let k = k.unpack(packed)?;
         let v = v.unpack(packed)?;
-        let (p, dp, scale) =
-            q.0.gpu
-                .attention_probability_jvp([&q.0, &k.0, &v.0], [&q.1, &k.1], mask, options)?;
-        let heads = |x: &Dual| x.0.shape()[x.0.shape().len() - 3];
-        let groups = if options.enable_gqa {
-            heads(&q) / heads(&k)
-        } else {
-            1
-        };
+        let (p, dp, scale) = q.0.gpu.attention_probabilities(
+            [&q.0, &k.0, &v.0],
+            Some([&q.1, &k.1]),
+            mask,
+            options,
+            0,
+        )?;
+        let groups = q.0.head_groups(&k.0, options.enable_gqa);
         let p = Dual(p, dp).grouped(groups, false)?;
         let q = q.grouped(groups, false)?;
         let k = k.grouped(groups, true)?;

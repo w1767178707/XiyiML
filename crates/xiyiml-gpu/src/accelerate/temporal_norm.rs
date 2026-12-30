@@ -7,24 +7,25 @@ use xiyiml::snn::normalization::{BatchNormThroughTime, TemporalEffectiveBatchNor
 
 #[derive(Debug, Clone)]
 pub(super) struct TemporalNorm {
-    frames: Vec<BatchNorm>,
-    layout: Option<StepMode>,
+    pub(super) frames: Vec<BatchNorm>,
+    layout: StepMode,
+    through_time: bool,
     pub(super) params: Vec<GpuTensor>,
     pub(super) running: Vec<(Tensor, GpuTensor)>,
 }
 
 impl TemporalNorm {
     pub(super) fn lower(gpu: &Gpu, any: &dyn Any) -> Result<Option<Self>> {
-        let (source, n, channels, cfg, layout): (&dyn Module, _, _, _, _) =
+        let (source, n, channels, cfg, through_time): (&dyn Module, _, _, _, _) =
             if let Some(l) = any.downcast_ref::<TemporalEffectiveBatchNorm>() {
                 let (ch, cfg) = l.config();
-                (l, 1, ch, cfg, None)
+                (l, 1, ch, cfg, false)
             } else if let Some(l) = any.downcast_ref::<BatchNormThroughTime>() {
                 let (steps, ch, cfg) = l.config();
                 if l.step_mode() == Some(StepMode::Single) {
                     return Err(invalid("BNTT needs an explicit sequence on the GPU"));
                 }
-                (l, steps, ch, cfg, l.step_mode())
+                (l, steps, ch, cfg, true)
             } else {
                 return Ok(None);
             };
@@ -50,13 +51,13 @@ impl TemporalNorm {
             .into_iter()
             .collect::<std::collections::BTreeMap<_, _>>();
         let mut frames = Vec::with_capacity(n);
-        let zero = (layout.is_some() && cfg.affine)
+        let zero = (through_time && cfg.affine)
             .then(|| gpu.allocate(&[channels]))
             .transpose()?;
         for i in 0..n {
             let mut stats = Vec::new();
             if cfg.track_running_stats {
-                let prefix = if layout.is_some() {
+                let prefix = if through_time {
                     format!("bn_list.{i}.")
                 } else {
                     String::new()
@@ -90,6 +91,8 @@ impl TemporalNorm {
                 vec![]
             };
             frames.push(BatchNorm {
+                framewise: false,
+                local_training: true,
                 dimensions: 1,
                 channels,
                 eps,
@@ -101,24 +104,36 @@ impl TemporalNorm {
         }
         Ok(Some(Self {
             frames,
-            layout,
+            layout: source.step_mode().unwrap_or(StepMode::BatchFirst),
+            through_time,
             params,
             running,
         }))
     }
 
+    // Shared statistics do not depend on the order of the two leading axes.
+    // Move only time-last input. This keeps batch-first and time-first contiguous.
+    fn shared_layout(&self, x: &GpuTensor, to_major: bool) -> Result<GpuTensor> {
+        if self.layout == StepMode::TimeLast {
+            x.spike_layout(self.layout, to_major)
+        } else {
+            Ok(x.clone())
+        }
+    }
+
     fn shared(&self, x: &GpuTensor) -> Result<(GpuTensor, GpuTensor)> {
         let s = x.shape();
         let gain = self.params.last().unwrap();
-        if !(3..=6).contains(&s.len()) || gain.shape() != [s[1]] || s[2] != self.frames[0].channels
+        let time = usize::from(self.layout == StepMode::BatchFirst);
+        if !(3..=6).contains(&s.len())
+            || gain.shape() != [s[time]]
+            || s[2] != self.frames[0].channels
         {
-            return Err(invalid(
-                "expected [batch,time,channels,...] matching temporal normalization",
-            ));
+            return Err(invalid("temporal gain, channel or sequence shape mismatch"));
         }
         let flat = x.reshape(&[s[0] * s[1], s[2], s[3..].iter().product()])?;
         let mut dims = vec![1; s.len()];
-        dims[1] = s[1];
+        dims[time] = s[time];
         Ok((flat, gain.reshape(&dims)?))
     }
 
@@ -149,13 +164,16 @@ impl TemporalNorm {
     }
 
     pub(super) fn forward(&self, x: &GpuTensor) -> Result<GpuTensor> {
-        let Some(mode) = self.layout else {
-            let (flat, gain) = self.shared(x)?;
-            return self.frames[0]
+        let mode = self.layout;
+        if !self.through_time {
+            let x = self.shared_layout(x, true)?;
+            let (flat, gain) = self.shared(&x)?;
+            let y = self.frames[0]
                 .forward(&flat)?
                 .reshape(x.shape())?
-                .mul(&gain);
-        };
+                .mul(&gain)?;
+            return self.shared_layout(&y, false);
+        }
         let x = self.sequence(x, mode)?;
         let out = x.gpu.allocate(x.shape())?;
         for (i, frame) in self.frames.iter().take(x.shape()[0]).enumerate() {
@@ -173,8 +191,11 @@ impl TemporalNorm {
         step: &mut LayerStep<'_>,
         need_input: bool,
     ) -> Result<Option<GpuTensor>> {
-        let Some(mode) = self.layout else {
-            let (flat, gain) = self.shared(x)?;
+        let mode = self.layout;
+        if !self.through_time {
+            let x = self.shared_layout(x, true)?;
+            let dy = self.shared_layout(dy, true)?;
+            let (flat, gain) = self.shared(&x)?;
             let frame = &self.frames[0];
             let grad = dy.mul(&gain)?.reshape(flat.shape())?;
             let last = params.len() - 1;
@@ -186,15 +207,15 @@ impl TemporalNorm {
                 }
                 let raw = replay.forward(&flat)?.reshape(x.shape())?;
                 let dscale = raw
-                    .mul(dy)?
+                    .mul(&dy)?
                     .reshape(&[x.shape()[0], x.shape()[1], x.shape()[2..].iter().product()])?
                     .sum_dim(2, false)?
-                    .sum_dim(0, false)?;
+                    .sum_dim(isize::from(mode != StepMode::BatchFirst), false)?;
                 step.apply(last, &self.params[last], &dscale)?;
             }
             return frame
                 .reverse(&flat, &grad, &params[..last], step, need_input)?
-                .map(|v| v.reshape(x.shape()))
+                .map(|v| self.shared_layout(&v.reshape(x.shape())?, false))
                 .transpose();
         };
         let x = self.sequence(x, mode)?;

@@ -29,14 +29,15 @@ fn compare<M: Module + 'static>(gpu: &Gpu, layer: M, shape: &[usize]) -> Result<
     layer.to_dtype(DType::F32)?;
     let x = tensor(shape, 5)?;
     x.set_requires_grad(true)?;
+    let op = GpuRecurrent::from_cpu(gpu, &layer)?;
     let y = layer.forward(&x)?;
     let seed = tensor(&y.shape(), 13)?;
     y.backward_with_grad(&seed.data())?;
-    let op = GpuRecurrent::from_cpu(gpu, &layer)?;
+    let next = layer.forward(&x)?;
     let (gx, dy) = (gpu.upload(&x)?, gpu.upload(&seed)?);
     let start = gpu.transfer_stats();
-    let out = op.forward(&gx)?;
     let grad = op.vjp(&gx, &dy)?;
+    let out = op.forward(&gx)?;
     assert_eq!(
         gpu.transfer_stats().since(start),
         TransferStats {
@@ -45,7 +46,10 @@ fn compare<M: Module + 'static>(gpu: &Gpu, layer: M, shape: &[usize]) -> Result<
         }
     );
     assert_eq!(out.shape(), y.shape());
-    close(&out.to_cpu()?, &y.data());
+    close(&out.to_cpu()?, &next.data());
+    let expected = layer.rng_states();
+    op.sync_rng(&layer)?;
+    assert_eq!(layer.rng_states(), expected);
     close(&grad.output.to_cpu()?, &y.data());
     close(&grad.grad_input.to_cpu()?, &x.grad().unwrap());
     assert_eq!(grad.grad_parameters.len(), layer.parameters().len());
@@ -54,6 +58,24 @@ fn compare<M: Module + 'static>(gpu: &Gpu, layer: M, shape: &[usize]) -> Result<
         close(&a.to_cpu()?, &b.grad().unwrap());
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn stacked_interlayer_dropout_replays_each_mask_for_bptt() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let mut rng = Rng::new(72);
+    let mut cfg = RecurrentConfig::new(4, 5);
+    cfg.num_layers = 3;
+    cfg.dropout = 0.35;
+    cfg.bidirectional = true;
+    compare(&gpu, Rnn::new(cfg.clone(), &mut rng)?, &[3, 5, 4])?;
+    cfg.batch_first = false;
+    compare(&gpu, Gru::new(cfg.clone(), &mut rng)?, &[5, 3, 4])?;
+    cfg.proj_size = 3;
+    compare(&gpu, Lstm::new(cfg.clone(), &mut rng)?, &[5, 3, 4])?;
+    cfg.dropout = 1.;
+    compare(&gpu, Lstm::new(cfg, &mut rng)?, &[5, 4])
 }
 
 #[test]
@@ -230,8 +252,8 @@ fn validate_recurrent_modes() -> Result<()> {
     config.num_layers = 2;
     let mut net = Gru::new(config, &mut Rng::new(77))?;
     net.to_dtype(DType::F32)?;
-    assert!(gpu.accelerate(&net).is_err());
-    assert_eq!(gpu.hybrid(&net)?.cpu_layers().len(), 1);
+    assert!(gpu.accelerate(&net)?.supports_training());
+    assert!(gpu.hybrid(&net)?.cpu_layers().is_empty());
     net.eval();
     let op = GpuRecurrent::from_cpu(&gpu, &net)?;
     let x = gpu.upload(&tensor(&[2, 3, 3], 1)?)?;

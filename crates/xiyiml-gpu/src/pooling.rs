@@ -4,6 +4,9 @@ use xiyiml::nn;
 mod fractional;
 use fractional::Fractional;
 pub use fractional::GpuFractionalPool;
+pub(super) use fractional::{
+    HostStream, Samples as FractionalSamples, Spec as FractionalSpec, pool_indices, upload_samples,
+};
 
 const MAXIMUM: u32 = 1;
 const INCLUDE_PAD: u32 = 2;
@@ -43,6 +46,12 @@ impl<'a> PoolOp<'a> {
         Ok(())
     }
 
+    pub(super) fn fractional_stream(&self) -> Option<&Buffer> {
+        self.fractional.as_deref().map(Fractional::stream)
+    }
+    pub(super) fn packed_fractional(&self) -> Option<(FractionalSpec, Buffer, HostStream)> {
+        self.fractional.as_ref().map(|v| v.packed())
+    }
     pub(super) fn is_fractional(&self) -> bool {
         self.fractional.is_some()
     }
@@ -73,7 +82,34 @@ impl<'a> PoolOp<'a> {
             AdaptiveMaxPool3d
         );
         register!(lp, LpPoolNd, LpPool1d, LpPool2d, LpPool3d);
+        macro_rules! axes {
+            ($($rank:literal),*) => {$(
+                if let Some(layer) = any.downcast_ref::<nn::AdaptivePoolAxes<$rank>>() {
+                    let size = layer.output_size().map(|n| n.unwrap_or(0));
+                    return Self::adaptive_size(&size, layer.is_max()).map(Some);
+                }
+            )*};
+        }
+        axes!(1, 2, 3);
         Ok(None)
+    }
+
+    // Deterministic pools retain only their checked geometry. Fractional
+    // pooling also borrows a host RNG and cannot be detached this way.
+    pub(super) fn geometry(&self) -> Result<PoolOp<'static>> {
+        if self.is_fractional() {
+            return Err(invalid("compact fractional pooling requires an RNG stream"));
+        }
+        Ok(PoolOp {
+            fractional: None,
+            rank: self.rank,
+            ceil: self.ceil,
+            words: self.words,
+        })
+    }
+
+    pub(super) fn needs_cache(&self) -> bool {
+        self.words[3] & (MAXIMUM | LP) != 0
     }
 
     pub(super) fn standard(layer: &nn::PoolNd) -> Result<Self> {
@@ -90,12 +126,16 @@ impl<'a> PoolOp<'a> {
         )
     }
 
+    pub(super) fn lp_geometry(layer: &nn::LpPoolNd) -> Result<Self> {
+        Self::window(layer.config(), LP)
+    }
+
     fn lp(layer: &nn::LpPoolNd) -> Result<Self> {
         let p = layer.p() as f32;
         if !p.is_normal() || !p.recip().is_normal() {
             return Err(invalid("Lp pooling exponent outside GPU F32 range"));
         }
-        let mut op = Self::window(layer.config(), LP)?;
+        let mut op = Self::lp_geometry(layer)?;
         op.words[11] = p.to_bits();
         Ok(op)
     }
@@ -133,19 +173,35 @@ impl<'a> PoolOp<'a> {
     }
 
     pub(super) fn adaptive(layer: &nn::AdaptivePoolNd) -> Result<Self> {
+        Self::adaptive_size(layer.output_size(), layer.is_max())
+    }
+
+    pub(super) fn adaptive_size(size: &[usize], maximum: bool) -> Result<Self> {
         let mut words = [0; 24];
-        words[3] = ADAPTIVE | u32::from(layer.is_max());
-        words[4..7].copy_from_slice(&dimensions(layer.output_size(), 1)?);
+        words[3] = ADAPTIVE | u32::from(maximum);
+        words[4..7].copy_from_slice(&dimensions(size, 1)?);
         words[20..23].fill(1);
         Ok(Self {
             fractional: None,
-            rank: layer.output_size().len(),
+            rank: size.len(),
             ceil: false,
             words,
         })
     }
 
-    fn layout(&self, shape: &[usize]) -> Result<([u32; 24], Vec<usize>, bool)> {
+    pub(super) fn index_layout(&self, shape: &[usize]) -> Result<([u32; 24], Vec<usize>, bool)> {
+        let (mut p, output, partition) = self.layout(shape)?;
+        p[3] |= SAVE;
+        let disjoint = partition
+            || (p[3] & ADAPTIVE == 0 && (0..3).all(|i| (p[8 + i] - 1) * p[20 + i] < p[12 + i]));
+        Ok((p, output, disjoint))
+    }
+
+    pub(super) fn layout(&self, shape: &[usize]) -> Result<([u32; 24], Vec<usize>, bool)> {
+        if let Some(layer) = self.fractional.as_deref() {
+            let (p, shape) = layer.layout(shape)?;
+            return Ok((p, shape, false));
+        }
         if shape.len() != self.rank + 1 && shape.len() != self.rank + 2 {
             return Err(Error::InvalidShape("pooling spatial rank mismatch".into()));
         }
@@ -157,6 +213,9 @@ impl<'a> PoolOp<'a> {
         for i in 0..3 {
             let n = p[i];
             if p[3] & ADAPTIVE != 0 {
+                if p[4 + i] == 0 {
+                    p[4 + i] = n;
+                }
                 if n.checked_mul(p[4 + i]).is_none() {
                     return Err(invalid("adaptive pooling grid exceeds GPU range"));
                 }
@@ -206,14 +265,70 @@ impl<'a> PoolOp<'a> {
             return layer.jvp(dx);
         }
         if self.words[3] & LP != 0 {
-            return Err(invalid("Lp pooling has no graph HVP rule"));
+            let (params, shape, _) = self.layout(x.shape())?;
+            let out = x.gpu.allocate(&shape)?;
+            x.gpu.record(|enc| {
+                x.gpu.dispatch(
+                    enc,
+                    &x.gpu.0.pooling[7],
+                    &params,
+                    &[&out.buffer, &x.buffer, &dx.buffer],
+                    grid_128(out.numel()),
+                )
+            })?;
+            return Ok(out);
         }
         if self.words[3] & MAXIMUM == 0 {
             return self.run(&x.gpu, dx, None);
         }
         let (params, shape, _) = self.layout(x.shape())?;
-        let uniform = x.gpu.init(&params, Usage::UNIFORM);
+        let uniform = x.gpu.uniform(&params);
         max_jvp(&uniform, &x.buffer, dx, &x.gpu.0.dummy, &shape)
+    }
+
+    /// Most pools have a piecewise constant Jacobian. Only Lp contributes
+    /// a smooth curvature term to the directional derivative of the adjoint.
+    pub(super) fn reverse_tangent(
+        &self,
+        x: &GpuTensor,
+        dx: &GpuTensor,
+        tangent: &GpuTensor,
+        grad: &GpuTensor,
+        dgrad: &GpuTensor,
+    ) -> Result<GpuTensor> {
+        if self.words[3] & LP == 0 {
+            return self.run(&x.gpu, x, Some(dgrad));
+        }
+        let (mut params, shape, _) = self.layout(x.shape())?;
+        params[3] |= SAVE;
+        let gpu = &x.gpu;
+        let sums = gpu.allocate(&shape)?;
+        let out = gpu.allocate(x.shape())?;
+        gpu.record(|enc| {
+            gpu.dispatch(
+                enc,
+                &gpu.0.pooling[0],
+                &params,
+                &[&sums.buffer, &x.buffer],
+                grid_128(sums.numel()),
+            )?;
+            gpu.dispatch(
+                enc,
+                &gpu.0.pooling[8],
+                &params,
+                &[
+                    &out.buffer,
+                    &x.buffer,
+                    &grad.buffer,
+                    &sums.buffer,
+                    &dx.buffer,
+                    &tangent.buffer,
+                    &dgrad.buffer,
+                ],
+                grid_128(out.numel()),
+            )
+        })?;
+        Ok(out)
     }
 
     pub(super) fn run(
@@ -223,6 +338,9 @@ impl<'a> PoolOp<'a> {
         dy: Option<&GpuTensor>,
     ) -> Result<GpuTensor> {
         gpu.check(x)?;
+        if x.tokens.is_some() || dy.is_some_and(|grad| grad.tokens.is_some()) {
+            return Err(invalid("pooling requires F32 values and gradients"));
+        }
         if let Some(layer) = &self.fractional {
             return layer.run(x, dy);
         }
@@ -243,12 +361,12 @@ impl<'a> PoolOp<'a> {
                     "pool gradient must match output".into(),
                 ));
             }
-            if words[3] & (MAXIMUM | LP) != 0 {
+            if self.needs_cache() {
                 words[3] |= SAVE;
             }
         }
         let out = gpu.allocate(if dy.is_some() { x.shape() } else { &shape })?;
-        let uniform = gpu.init(&words, Usage::UNIFORM);
+        let uniform = gpu.uniform(&words);
         let dispatch = |which: usize, bufs: &[&Buffer], grid: &GpuTensor| {
             let groups = (grid.numel() as u32).div_ceil(128);
             gpu.bind(

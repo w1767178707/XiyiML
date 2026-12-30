@@ -6,6 +6,10 @@ use xiyiml::snn::models::DgsControl;
 struct SearchWeights;
 
 impl GpuOperator for SearchWeights {
+    fn mode_independent(&self) -> bool {
+        true
+    }
+
     fn forward(&self, _: &GpuTensor, params: &[GpuTensor]) -> Result<GpuTensor> {
         params[0].softmax(0)
     }

@@ -150,3 +150,119 @@ fn minibatch_trainer_updates_plif_and_readout_using_temporal_loss() -> Result<()
     assert_ne!(weight.data(), before.1);
     Ok(())
 }
+
+#[test]
+fn soft_targets_share_time_and_backpropagate_to_the_teacher() -> Result<()> {
+    use xiyiml::loss::cross_entropy_soft_targets;
+    // Non-symmetric logits and different probabilities at each site distinguish
+    // broadcasting across time from broadcasting across batch or spatial axes.
+    for dtype in [DType::F32, DType::F64] {
+        let x = Tensor::new_with_dtype(
+            (0..24).map(|k| (k * 7 % 13) as f64 / 3.).collect(),
+            [3, 2, 2, 2],
+            dtype,
+        )?;
+        let p = Tensor::new_with_dtype(
+            vec![0.2, 0.6, 0.8, 0.4, 0.7, 0.1, 0.3, 0.9],
+            [2, 2, 2],
+            dtype,
+        )?;
+        x.set_requires_grad(true)?;
+        p.set_requires_grad(true)?;
+        let mut losses = vec![];
+        for i in 0..3 {
+            let frame = x.narrow(0, i, 1)?.squeeze(Some(0))?;
+            losses.push(cross_entropy_soft_targets(&frame, &p, &Default::default())?);
+        }
+        let reference = Tensor::stack(&losses, 0)?.mean()?;
+        reference.backward()?;
+        let dx = x.grad().unwrap();
+        let dp = p.grad().unwrap();
+        for (loss, input) in [
+            (TemporalCrossEntropy::TimeFirst, x.clone()),
+            (TemporalCrossEntropy::BatchFirst, x.transpose(0, 1)?),
+        ] {
+            x.zero_grad();
+            p.zero_grad();
+            let y = loss.forward(&input, &p)?;
+            assert!((y.item()? - reference.item()?).abs() < 1e-6);
+            y.backward()?;
+            for (a, b) in x
+                .grad()
+                .unwrap()
+                .iter()
+                .zip(&dx)
+                .chain(p.grad().unwrap().iter().zip(&dp))
+            {
+                assert!((a - b).abs() < 1e-6);
+            }
+            assert!(loss.forward(&input, &x).is_err());
+            assert!(loss.forward(&input, &Tensor::zeros(&[2, 1, 2])?).is_err());
+        }
+    }
+    let x = Tensor::full(&[3, 2, 2], 0., DType::F16)?;
+    let p = Tensor::full(&[2, 2], 0.5, DType::F32)?;
+    let y = TemporalCrossEntropy::TimeFirst.forward(&x, &p)?;
+    assert_eq!(y.dtype(), DType::F32);
+    assert!((y.item()? - std::f64::consts::LN_2).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn redundant_codes_preserve_all_label_axes() -> Result<()> {
+    use xiyiml::snn::functional::{redundant_one_hot, redundant_one_hot_with_dtype};
+    let labels = Tensor::from_i64(vec![0, 1], [1, 2])?;
+    let y = redundant_one_hot_with_dtype(&labels, 2, 2, DType::F32)?;
+    assert_eq!(y.shape(), [1, 2, 4]);
+    assert_eq!(y.dtype(), DType::F32);
+    assert_eq!(y.data(), [1., 1., 0., 0., 0., 0., 1., 1.]);
+    assert_eq!(redundant_one_hot(&labels, 2, 2)?.dtype(), DType::F64);
+    assert!(redundant_one_hot_with_dtype(&labels, 2, 2, DType::Bool).is_err());
+    Ok(())
+}
+
+#[test]
+fn shared_soft_targets_match_expanded_loss_and_cross_derivatives() -> Result<()> {
+    for dtype in [DType::F32, DType::F64] {
+        let x = Tensor::new_with_dtype(
+            (0..30).map(|i| (i * 19 % 31) as f64 / 8. - 2.).collect(),
+            [5, 2, 3],
+            dtype,
+        )?;
+        // Include a row with non-unit mass. Differentiating with respect to
+        // the targets must also retain the x-dependent log-normalizer.
+        let p = Tensor::new_with_dtype(vec![0.2, 0.3, 0.5, 0.25, 0., 0.5], [2, 3], dtype)?;
+        x.set_requires_grad(true)?;
+        p.set_requires_grad(true)?;
+        let derivatives = |loss: Tensor| -> Result<Vec<Tensor>> {
+            let mut g = loss.gradients(&[x.clone(), p.clone()], None, true)?;
+            let objective = g[0]
+                .mul(&x.detach())?
+                .sum()?
+                .add(&g[1].mul(&p.detach())?.sum()?)?;
+            g.extend(objective.gradients(&[x.clone(), p.clone()], None, false)?);
+            g.push(loss);
+            Ok(g)
+        };
+        let dense = xiyiml::loss::cross_entropy_soft_targets(
+            &x.reshape(&[10, 3])?,
+            &p.unsqueeze(0)?.expand(&[5, 2, 3])?.reshape(&[10, 3])?,
+            &Default::default(),
+        )?;
+        let expected = derivatives(dense)?;
+        for (layout, logits) in [
+            (TemporalCrossEntropy::TimeFirst, x.clone()),
+            (TemporalCrossEntropy::BatchFirst, x.transpose(0, 1)?),
+        ] {
+            let actual = derivatives(layout.forward(&logits, &p)?)?;
+            let tol = if dtype == DType::F32 { 1e-6 } else { 1e-12 };
+            for (a, e) in actual.iter().zip(&expected) {
+                assert_eq!(a.shape(), e.shape());
+                for (v, w) in a.data().iter().zip(e.data()) {
+                    assert!((v - w).abs() < tol, "{v} vs {w}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

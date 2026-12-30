@@ -391,6 +391,12 @@ impl CpuProcessGroup {
         self.numeric(&format!("broadcast/{tag}"), values, Operation::Broadcast)
     }
 
+    /// Broadcast opaque rank-zero data such as a serialized checkpoint.
+    /// Other ranks pass an empty vector. The transport's payload limit applies.
+    pub fn broadcast_bytes(&self, tag: &str, values: Vec<u8>) -> Result<Vec<u8>> {
+        self.broadcast(&format!("broadcast-bytes/{tag}"), values)
+    }
+
     /// Concatenate equal-length contributions in rank order on all ranks.
     pub fn all_gather(&self, tag: &str, values: &[f64]) -> Result<Vec<f64>> {
         self.numeric(&format!("gather/{tag}"), values, Operation::Gather)

@@ -11,7 +11,6 @@ enum Equation {
     Integrate,
     ScaledInput,
     DecayInput,
-    Retain,
     Leak,
     Quadratic {
         tau: f64,
@@ -50,7 +49,6 @@ impl Rule {
             }
             Charge::ScaledInput(f) => (Equation::ScaledInput, f),
             Charge::DecayInput(f) => (Equation::DecayInput, f),
-            Charge::Retain(f) => (Equation::Retain, f),
             Charge::Leak(f) => (Equation::Leak, f),
             Charge::Nonlinear(_) => {
                 let equation = match kernel {
@@ -107,7 +105,6 @@ impl Rule {
             Equation::Integrate => Charge::Integrate,
             Equation::ScaledInput => Charge::ScaledInput(factor()),
             Equation::DecayInput => Charge::DecayInput(factor()),
-            Equation::Retain => Charge::Retain(factor()),
             Equation::Leak => Charge::Leak(factor()),
             Equation::Quadratic {
                 tau,
@@ -200,7 +197,7 @@ impl<R: Lane + Sync> Trace<R> {
             Surrogate::Sigmoid { alpha } => {
                 self.propagate(g, output, move |x| Surrogate::Sigmoid { alpha }.slope(x))
             }
-            other => self.propagate(g, output, move |x| other.slope(x)),
+            other => self.propagate(g, output, move |x| other.slope_for(x, self.dtype)),
         }
     }
     fn propagate(
@@ -289,7 +286,6 @@ impl<R: Lane + Sync> Trace<R> {
                             let scaled = dh * self.gain;
                             (if factor_grad { dh } else { scaled }, dh - scaled)
                         }
-                        Equation::Retain => (dh, dh * self.gain),
                         Equation::Leak => (dh, dh - dh * self.gain),
                         Equation::Quadratic {
                             tau,
@@ -573,7 +569,6 @@ pub(super) fn scan_layout(
                     let drive = match rule.equation {
                         Equation::ScaledInput => x,
                         Equation::DecayInput => x - relative,
-                        Equation::Retain => v,
                         Equation::Leak => -relative,
                         Equation::Integrate
                         | Equation::Quadratic { .. }

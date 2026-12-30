@@ -169,6 +169,20 @@ impl GpuCablePass<GpuCableTensor64> {
 }
 
 impl V {
+    pub(crate) fn sgd(&mut self, grad: &Self, lr: f64) -> Result<()> {
+        let (mut next, _) = update64(
+            self.gpu(),
+            &[self],
+            &[Some(grad)],
+            lr,
+            None,
+            UpdateCheck::Async,
+            std::iter::empty(),
+        )?;
+        *self = next.pop().unwrap();
+        Ok(())
+    }
+
     pub(super) fn mse_seed(&self, target: &Self) -> Result<(Self, Self)> {
         let gpu = self.gpu();
         target.check(gpu)?;

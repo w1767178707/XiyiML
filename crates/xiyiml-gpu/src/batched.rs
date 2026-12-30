@@ -141,6 +141,25 @@ impl GpuTensor {
             })?;
             return Ok(result);
         }
+        if let Some(rounding) = g.rounded_operands() {
+            return self
+                .round_precision(rounding)?
+                .batched_product(&rhs.round_precision(rounding)?, ta, tb, [m, n, k])?
+                .round_precision(rounding);
+        }
+        self.batched_product(rhs, ta, tb, [m, n, k])
+    }
+
+    fn batched_product(
+        &self,
+        rhs: &Self,
+        ta: bool,
+        tb: bool,
+        [m, n, k]: [usize; 3],
+    ) -> Result<Self> {
+        let g = &self.gpu;
+        let a = &self.shape[..self.shape.len() - 2];
+        let b = &rhs.shape[..rhs.shape.len() - 2];
         let rank = a.len().max(b.len());
         if rank > 8 {
             return Err(Error::InvalidShape(

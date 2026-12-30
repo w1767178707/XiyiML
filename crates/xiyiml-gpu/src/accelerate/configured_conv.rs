@@ -68,6 +68,16 @@ impl Convolution {
         x.pad(pad, mode)
     }
     pub(super) fn forward(&self, x: &GpuTensor, relu: bool) -> Result<GpuTensor> {
+        if let Some(rounding) = x.gpu.rounded_operands() {
+            let mut rounded = self.clone();
+            rounded.layer.weight = self.layer.weight.round_precision(rounding)?;
+            let bias = rounded.layer.take_bias();
+            let raw = rounded.run_forward(&x.round_precision(rounding)?, false)?;
+            return raw.round_with_bias(rounding, bias.as_ref(), self.layer.spatial_rank(), relu);
+        }
+        self.run_forward(x, relu)
+    }
+    fn run_forward(&self, x: &GpuTensor, relu: bool) -> Result<GpuTensor> {
         let padded;
         let x = if let Some((pad, mode)) = &self.padding {
             padded = self.padded(x, pad, *mode)?;
@@ -82,6 +92,37 @@ impl Convolution {
         }
     }
     pub(super) fn backward_selected(
+        &self,
+        x: &GpuTensor,
+        dy: &GpuTensor,
+        need_input: bool,
+        need_weight: bool,
+        need_bias: bool,
+    ) -> Result<(Option<GpuTensor>, Option<GpuTensor>, Option<GpuTensor>)> {
+        if let Some(rounding) = x.gpu.rounded_operands() {
+            let mut rounded = self.clone();
+            if need_input {
+                rounded.layer.weight = self.layer.weight.round_precision(rounding)?;
+            }
+            let input = if need_weight {
+                x.round_precision(rounding)?
+            } else {
+                x.clone()
+            };
+            let (dx, dw, db) = rounded.run_backward(
+                &input,
+                &dy.round_precision(rounding)?,
+                need_input,
+                need_weight,
+                need_bias,
+            )?;
+            let cast = |v: Option<GpuTensor>| v.map(|t| t.round_precision(rounding)).transpose();
+            return Ok((cast(dx)?, cast(dw)?, cast(db)?));
+        }
+        self.run_backward(x, dy, need_input, need_weight, need_bias)
+    }
+
+    fn run_backward(
         &self,
         x: &GpuTensor,
         dy: &GpuTensor,

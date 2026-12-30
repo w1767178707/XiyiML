@@ -380,3 +380,110 @@ fn ordered_bn_and_snas_update_running_state_once_per_frame() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn dynamic_time_preserves_optimizer_weights_and_running_stats() -> Result<()> {
+    use xiyiml::{optim::RmspropConfig, snn::layer::SequenceSteps};
+    let gpu = Gpu::new()?;
+    let steps = SequenceSteps::default();
+    let bn = FrameBatchNorm2d::dynamic(nn::BatchNorm2d::new(2, 1e-5, 0.1)?, &steps);
+    bn.to_dtype(DType::F32)?;
+    let mut net = gpu.dynamic_sequence(&bn, &steps)?;
+    let mut opt = net.model().optimizer(RmspropConfig::default())?;
+    assert!(net.for_steps(0).is_err());
+    let mut count = 0;
+    for t in [1, 3, 3, 2] {
+        let input = values(&[2, t, 2, 2, 3], 3)?;
+        let x = gpu.upload(&input)?;
+        let seed = gpu.upload(&values(&input.shape(), 11)?)?;
+        let start = gpu.transfer_stats();
+        let model = net.with_optimizer(t, &mut opt)?;
+        assert_eq!(gpu.transfer_stats().since(start).downloaded_bytes, 0);
+        model.optimize_with_loss(&mut opt, &[&x], |y| {
+            Ok((y[0].mul(&seed)?.sum()?, vec![seed]))
+        })?;
+        count += t;
+    }
+    assert_eq!(opt.steps(), 4);
+    assert_eq!(bn.module.num_batches_tracked.data_i64()?, vec![0]);
+    net.model().sync_to_cpu()?;
+    assert_eq!(
+        bn.module.num_batches_tracked.data_i64()?,
+        vec![count as i64]
+    );
+    assert!(
+        bn.parameters()
+            .iter()
+            .any(|p| p.data().iter().any(|v| *v != 0. && *v != 1.))
+    );
+    let cell = SnasCellConfig::new(
+        [[0, 2, 1, 0], [3, 0, 4, 2], [1, 0, 0, 1], [0, 1, 2, 0]],
+        true,
+    );
+    let block = cell.build_dynamic(2, &steps, &mut Rng::new(61))?;
+    block.to_dtype(DType::F32)?;
+    let mut graph = gpu.dynamic_sequence(&block, &steps)?;
+    graph.set_cache_capacity(1);
+    for t in [3, 2, 3] {
+        let x = values(&[2, t, 2, 3, 5], 9)?;
+        let start = gpu.transfer_stats();
+        let model = graph.for_input(&gpu.upload(&x)?)?;
+        if t == 2 {
+            // The initial specialization was T=2, retained across the switch to T=3.
+            assert_eq!(
+                gpu.transfer_stats().since(start).uploaded_bytes,
+                x.numel() as u64 * 4
+            );
+        }
+        check_update(&gpu, &block, model, x, |x| Ok(vec![block.forward(x)?]))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn independent_streams_keep_shared_graph_sites_separate_and_reset() -> Result<()> {
+    use xiyiml::snn::{Neuron, SpikingLayer};
+    let gpu = Gpu::new()?;
+    let shared = SpikingLayer::sequence(Neuron::parametric_lif(
+        2.,
+        false,
+        Default::default(),
+        DType::F32,
+    )?);
+    let mut graph = nn::ForwardGraph::new();
+    let first = graph.apply(graph.input(), &shared)?;
+    let amplified = graph.affine(first, 0.75, 0.15)?;
+    graph.apply(amplified, &shared)?;
+    let net = gpu.accelerate_graph(&graph)?;
+    let mut stream = net.spike_stream()?;
+    let mut other = net.spike_stream()?;
+    let x = Tensor::from_f32_values(
+        (0..2 * 7 * 3)
+            .map(|i| [0.75, 0.95, 1.25, 0.875, 0.5][i % 5])
+            .collect(),
+        vec![2, 7, 3],
+    )?;
+    let cpu = graph.forward(&x)?;
+    let first = gpu.upload(&x.narrow(1, 0, 3)?)?;
+    let second = gpu.upload(&x.narrow(1, 3, 4)?)?;
+    let invalid = gpu.upload(&x.narrow(0, 0, 1)?)?;
+    let start = gpu.transfer_stats();
+    let head = stream.forward(&first)?;
+    assert_eq!(stream.voltages().len(), 2);
+    assert!(stream.forward(&invalid).is_err());
+    let tail = stream.forward(&second)?;
+    let stats = gpu.transfer_stats().since(start);
+    assert_eq!(
+        (stats.downloaded_bytes, stats.waits, stats.submissions),
+        (0, 0, 2)
+    );
+    close("first", &head.to_cpu()?, &cpu.narrow(1, 0, 3)?);
+    close("resumed", &tail.to_cpu()?, &cpu.narrow(1, 3, 4)?);
+    close("other", &other.forward(&first)?.to_cpu()?, &head.to_cpu()?);
+    stream.reset();
+    assert!(stream.voltages().is_empty());
+    close("reset", &stream.forward(&first)?.to_cpu()?, &head.to_cpu()?);
+    Ok(())
+}

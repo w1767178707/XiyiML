@@ -1,5 +1,5 @@
 use super::*;
-use xiyiml::snn::plasticity::LearningRule;
+use xiyiml::snn::plasticity::{LearningRule, StdpModulation};
 mod conv;
 
 /// Each modulation pair [slope, offset] represents slope * weight + offset.
@@ -39,6 +39,7 @@ pub struct GpuStdp {
     config: GpuStdpConfig,
     conv: Option<conv::Conv>,
     state: Option<GpuStdpState>,
+    modulation: Option<StdpModulation<GpuTensor>>,
 }
 
 fn frame(x: &GpuTensor) -> Result<GpuTensor> {
@@ -69,8 +70,20 @@ impl GpuStdp {
             config,
             conv,
             state: None,
+            modulation: None,
         })
     }
+    /// Override the affine factors with a pair of device operations on the
+    /// current weight. Return finite F32 depression and potentiation tensors,
+    /// each broadcastable to the weight. No values are copied to the host.
+    pub fn with_modulation(
+        mut self,
+        f: impl Fn(&GpuTensor) -> Result<(GpuTensor, GpuTensor)> + Send + Sync + 'static,
+    ) -> Self {
+        self.modulation = Some(StdpModulation::new(f));
+        self
+    }
+
     pub fn weight(&self) -> &GpuTensor {
         &self.weight
     }
@@ -183,6 +196,24 @@ impl GpuStdp {
         let pairs = gpu.allocate(if rule != 0 { &full[..] } else { &[] })?;
         let history = gpu.allocate(if rule == 2 { &full[..] } else { &[] })?;
         let dummy = &gpu.0.dummy;
+        // Reuse the weight binding for the two contiguous modulation planes.
+        // This keeps convolution and reward learning within eight storage buffers.
+        let packed;
+        let factors = if let Some(modulation) = &self.modulation {
+            args[7] |= 2;
+            packed = gpu.segment(|| {
+                let (a, b) = modulation.evaluate(&self.weight)?;
+                gpu.check(&a)?;
+                gpu.check(&b)?;
+                if a.tokens.is_some() || b.tokens.is_some() {
+                    return Err(invalid("expected F32 modulation tensors"));
+                }
+                a.broadcast_to(w)?.concat(&b.broadcast_to(w)?, 0)
+            })?;
+            &packed
+        } else {
+            &self.weight
+        };
         let uniform = gpu.init(&args, Usage::UNIFORM);
         let pad = padded
             .as_ref()
@@ -219,7 +250,7 @@ impl GpuStdp {
             &[
                 &input.buffer,
                 &post.buffer,
-                &self.weight.buffer,
+                &factors.buffer,
                 reward.map_or(dummy, |r| &r.buffer),
                 &traces.buffer,
                 &pairs.buffer,

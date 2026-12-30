@@ -158,6 +158,21 @@ fn local_split_manifests_frame_caches_and_padded_batches() -> Result<()> {
     let test = EventDataset::bullying10k(&root, EventSplit::Test)?;
     assert_eq!(test.samples().len(), 2);
     assert_eq!(test.samples()[0].label, 9);
+    let ready = temp.join("bullying_raw");
+    fs::create_dir_all(ready.join("train/3"))?;
+    fs::create_dir_all(ready.join("test/9"))?;
+    fs::write(ready.join("train/3/a.npy"), bytes("bullying"))?;
+    for i in 0..2 {
+        fs::write(ready.join(format!("test/9/{i}.npy")), bytes("bullying"))?;
+    }
+    let train = EventDataset::from_split(&ready, EventFormat::Bullying10k, EventSplit::Train)?;
+    assert_eq!(train.get(0)?.1, 3);
+    let test = EventDataset::bullying10k(&ready, EventSplit::Test)?;
+    assert_eq!(test.len(), 2);
+    assert_eq!(test.get(1)?.1, 9);
+    fs::create_dir_all(ready.join("test/10"))?;
+    assert!(EventDataset::bullying10k(&ready, EventSplit::Test).is_err());
+    assert!(EventDataset::bullying10k(&ready, EventSplit::Validation).is_err());
     let data = temp.join("shd.h5");
     fs::write(&data, bytes("shd"))?;
     let d = AuditoryDataset::open(&data, AuditoryFormat::SpikingHeidelbergDigits)?;

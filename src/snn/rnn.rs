@@ -319,6 +319,9 @@ impl SpikingCell for SpikingRnn {
     fn stream_step(&self, x: &Tensor) -> Result<Tensor> {
         self.single_step(x)
     }
+    fn stream_sequence(&self, x: &Tensor) -> Result<Tensor> {
+        self.multi_step(x)
+    }
     fn supports_single_step(&self) -> bool {
         !self.config.bidirectional
     }

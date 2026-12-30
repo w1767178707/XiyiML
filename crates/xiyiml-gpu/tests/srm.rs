@@ -201,3 +201,33 @@ fn srm_classifier_sgd() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn single_step_snapshot_preserves_batch_and_kernel_gradients() -> Result<()> {
+    use xiyiml::nn::{Module, StepMode};
+    let gpu = Gpu::new()?;
+    for rate in [false, true] {
+        let cell = Neuron::srm(config(), DType::F32)?;
+        let mut layer = if rate {
+            SpikingLayer::rate(cell)
+        } else {
+            SpikingLayer::sequence(cell)
+        };
+        layer.set_step_mode(StepMode::Single);
+        let x = values(&[2, 3], 1)?;
+        let seed = values(&[2, 3], 5)?;
+        x.set_requires_grad(true)?;
+        let y = layer.forward(&x)?;
+        y.backward_with_grad(&seed.data())?;
+        let model = layer.accelerate(&gpu)?;
+        let g = model.vjp(&[&gpu.upload(&x)?], &[&gpu.upload(&seed)?])?;
+        assert_eq!(g.outputs[0].shape(), [2, 3]);
+        close(&g.outputs[0].to_cpu()?, &y.data());
+        close(&g.inputs[0].as_ref().unwrap().to_cpu()?, &x.grad().unwrap());
+        for (w, dw) in layer.parameters().iter().zip(&g.parameters) {
+            close(&dw.as_ref().unwrap().to_cpu()?, &w.grad().unwrap());
+        }
+    }
+    Ok(())
+}

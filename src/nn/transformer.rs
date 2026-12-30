@@ -11,10 +11,12 @@ use crate::{
 mod cache;
 mod dense_attention;
 mod encoder_decoder;
+mod extra_tokens;
 mod scores;
 mod streaming;
 pub use cache::{KvCache, KvCacheState, TransformerCache};
 pub use encoder_decoder::Transformer;
+pub use extra_tokens::AttentionExtras;
 
 fn mask_values(mask: &Tensor, keep_true: bool, dtype: DType) -> Result<Tensor> {
     if mask.dtype() == DType::Bool {
@@ -42,6 +44,15 @@ fn mask_values(mask: &Tensor, keep_true: bool, dtype: DType) -> Result<Tensor> {
 }
 
 fn attention_probabilities_with_options(
+    query: &Tensor,
+    key: &Tensor,
+    mask: Option<&Tensor>,
+    options: AttentionOptions,
+) -> Result<Tensor> {
+    safe_attention_softmax(&attention_scores_with_options(query, key, mask, options)?)
+}
+
+pub(super) fn attention_scores_with_options(
     query: &Tensor,
     key: &Tensor,
     mask: Option<&Tensor>,
@@ -88,13 +99,13 @@ fn attention_probabilities_with_options(
     } else {
         scores::scale_scores(&dots, scale, causal_offset)?
     };
-    safe_attention_softmax(&scores)
+    Ok(scores)
 }
 
 /// Attention's all-masked rows use the constant-zero extension of softmax.
 /// Recompute from the parent in the graph VJP so derivatives of every order
 /// retain the scores graph without an output-to-itself reference cycle.
-fn safe_attention_softmax(scores: &Tensor) -> Result<Tensor> {
+pub(super) fn safe_attention_softmax(scores: &Tensor) -> Result<Tensor> {
     let shape = scores.shape();
     let k = shape[shape.len() - 1];
     if k == 0 {
@@ -283,6 +294,8 @@ pub struct MultiheadAttention {
     pub k_proj: Linear,
     pub v_proj: Linear,
     pub out_proj: Linear,
+    bias_kv: Option<[Tensor; 2]>,
+    add_zero_attn: bool,
     dropout: Dropout,
     embed_dim: usize,
     heads: usize,
@@ -310,6 +323,14 @@ impl MultiheadAttention {
         )
     }
     pub fn with_config(config: MultiheadAttentionConfig, rng: &mut Rng) -> Result<Self> {
+        Self::with_extras(config, AttentionExtras::default(), rng)
+    }
+    /// Append optional learned and zero attention tokens after the K/V projections.
+    pub fn with_extras(
+        config: MultiheadAttentionConfig,
+        extras: AttentionExtras,
+        rng: &mut Rng,
+    ) -> Result<Self> {
         let MultiheadAttentionConfig {
             embed_dim,
             heads,
@@ -337,6 +358,8 @@ impl MultiheadAttention {
             v_proj: Linear::new(vdim, kv_heads * (embed_dim / heads), bias, rng)?,
             out_proj: Linear::new(embed_dim, embed_dim, bias, rng)?,
             dropout: Dropout::new(dropout, rng.next_u64())?,
+            bias_kv: extras.init_bias(kv_heads * (embed_dim / heads), rng)?,
+            add_zero_attn: extras.add_zero_attn,
             embed_dim,
             heads,
             kv_heads,
@@ -553,6 +576,16 @@ impl MultiheadAttention {
         dropout: Option<&Dropout>,
     ) -> Result<(Tensor, Option<Tensor>)> {
         options.enable_gqa = self.kv_heads != self.heads;
+        // Append once per call, keeping cached K/V limited to real sequence positions.
+        let extended;
+        let (k, v, mask) = if self.has_extra_tokens() {
+            extended = self.append_tokens(q, k, v, mask, options)?;
+            options.causal = false;
+            options.causal_offset = 0;
+            (&extended.0, &extended.1, extended.2.as_ref())
+        } else {
+            (k, v, mask)
+        };
         let (attended, weights) = if weights == AttentionWeights::None {
             (
                 attention_with_options(q, k, v, mask, options, dropout)?,
@@ -707,10 +740,17 @@ impl MultiheadAttention {
     }
 }
 impl Module for MultiheadAttention {
-    fn forward_graph(&self) -> Result<Option<super::ForwardGraph<'_>>> {
-        if self.dropout.is_active() {
-            return Ok(None);
+    fn forward_multi(&self, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
+        match inputs {
+            [x] => Ok(vec![self.forward(x)?]),
+            [q, k, v] => Ok(vec![self.forward_qkv(q, k, v, None, None, false)?]),
+            _ => Err(Error::InvalidArgument(
+                "attention expects one input or a query, key and value".into(),
+            )),
         }
+    }
+
+    fn forward_graph(&self) -> Result<Option<super::ForwardGraph<'_>>> {
         let mut g = super::ForwardGraph::new();
         let x = g.input();
         g.multihead_attention(x, x, x, self, false)?;
@@ -743,14 +783,19 @@ impl Module for MultiheadAttention {
             .collect()
     }
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.children()
+        let mut parameters: Vec<_> = self
+            .children()
             .into_iter()
             .flat_map(|(p, m)| {
                 m.named_parameters()
                     .into_iter()
                     .map(move |(n, t)| (format!("{p}.{n}"), t))
             })
-            .collect()
+            .collect();
+        if let Some([k, v]) = &self.bias_kv {
+            parameters.extend([("bias_k".into(), k.clone()), ("bias_v".into(), v.clone())]);
+        }
+        parameters
     }
     fn rng_states(&self) -> Vec<(String, RngState)> {
         self.dropout
@@ -803,6 +848,17 @@ pub enum TransformerActivation {
     #[default]
     Relu,
     Gelu,
+    /// Eager activation implemented using differentiable tensor operations.
+    Custom(fn(&Tensor) -> Result<Tensor>),
+}
+impl TransformerActivation {
+    fn apply(self, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Relu => x.relu(),
+            Self::Gelu => x.gelu(),
+            Self::Custom(f) => f(x),
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct TransformerConfig {
@@ -826,6 +882,40 @@ impl TransformerConfig {
             activation: TransformerActivation::Relu,
         }
     }
+
+    /// Set the bias policy on attention, feed-forward layers and all layer norms.
+    pub fn with_bias(self, bias: bool) -> TransformerOptions {
+        TransformerOptions { config: self, bias }
+    }
+}
+
+/// Construction options shared by individual layers, stacks and the full model.
+/// Existing TransformerConfig values retain their original bias-enabled behavior.
+#[derive(Clone, Debug)]
+pub struct TransformerOptions {
+    pub config: TransformerConfig,
+    pub bias: bool,
+}
+impl From<TransformerConfig> for TransformerOptions {
+    fn from(config: TransformerConfig) -> Self {
+        config.with_bias(true)
+    }
+}
+impl TransformerOptions {
+    fn attention(&self, rng: &mut Rng) -> Result<MultiheadAttention> {
+        let c = &self.config;
+        MultiheadAttention::with_config(
+            MultiheadAttentionConfig {
+                bias: self.bias,
+                dropout: c.dropout,
+                ..MultiheadAttentionConfig::new(c.embed_dim, c.heads)
+            },
+            rng,
+        )
+    }
+    fn norm(&self) -> Result<LayerNorm> {
+        Ok(LayerNorm::new(self.config.embed_dim, self.config.layer_norm_eps)?.with_bias(self.bias))
+    }
 }
 #[derive(Debug)]
 pub struct TransformerEncoderLayer {
@@ -841,31 +931,33 @@ pub struct TransformerEncoderLayer {
     training: bool,
 }
 impl TransformerEncoderLayer {
+    fn supports_graph(&self) -> bool {
+        !matches!(self.config.activation, TransformerActivation::Custom(_))
+    }
+
     pub fn config(&self) -> &TransformerConfig {
         &self.config
     }
 
-    pub fn new(config: TransformerConfig, rng: &mut Rng) -> Result<Self> {
-        let c = &config;
+    pub fn new(config: impl Into<TransformerOptions>, rng: &mut Rng) -> Result<Self> {
+        let options = config.into();
+        let c = &options.config;
         Ok(Self {
-            self_attn: MultiheadAttention::new(c.embed_dim, c.heads, c.dropout, rng)?,
-            linear1: Linear::new(c.embed_dim, c.feedforward_dim, true, rng)?,
-            linear2: Linear::new(c.feedforward_dim, c.embed_dim, true, rng)?,
-            norm1: LayerNorm::new(c.embed_dim, c.layer_norm_eps)?,
-            norm2: LayerNorm::new(c.embed_dim, c.layer_norm_eps)?,
+            self_attn: options.attention(rng)?,
+            linear1: Linear::new(c.embed_dim, c.feedforward_dim, options.bias, rng)?,
+            linear2: Linear::new(c.feedforward_dim, c.embed_dim, options.bias, rng)?,
+            norm1: options.norm()?,
+            norm2: options.norm()?,
             dropout: Dropout::new(c.dropout, rng.next_u64())?,
             dropout1: Dropout::new(c.dropout, rng.next_u64())?,
             dropout2: Dropout::new(c.dropout, rng.next_u64())?,
-            config,
+            config: options.config,
             training: true,
         })
     }
     fn feedforward(&self, x: &Tensor) -> Result<Tensor> {
         let x = self.linear1.forward(x)?;
-        let x = match self.config.activation {
-            TransformerActivation::Relu => x.relu()?,
-            TransformerActivation::Gelu => x.gelu()?,
-        };
+        let x = self.config.activation.apply(&x)?;
         self.dropout2
             .forward(&self.linear2.forward(&self.dropout.forward(&x)?)?)
     }
@@ -1017,7 +1109,7 @@ macro_rules! transformer_layer_state {
 
 impl Module for TransformerEncoderLayer {
     fn forward_graph(&self) -> Result<Option<super::ForwardGraph<'_>>> {
-        if self.training && self.config.dropout > 0. {
+        if !self.supports_graph() {
             return Ok(None);
         }
         let mut g = super::ForwardGraph::new();
@@ -1071,27 +1163,32 @@ pub struct DecoderMasks<'a> {
     pub causal: bool,
 }
 impl TransformerDecoderLayer {
+    fn supports_graph(&self) -> bool {
+        !matches!(self.config.activation, TransformerActivation::Custom(_))
+    }
+
     pub fn config(&self) -> &TransformerConfig {
         &self.config
     }
 
-    pub fn new(config: TransformerConfig, rng: &mut Rng) -> Result<Self> {
-        let c = &config;
+    pub fn new(config: impl Into<TransformerOptions>, rng: &mut Rng) -> Result<Self> {
+        let options = config.into();
+        let c = &options.config;
         Ok(Self {
-            self_attn: MultiheadAttention::new(c.embed_dim, c.heads, c.dropout, rng)?,
-            cross_attn: MultiheadAttention::new(c.embed_dim, c.heads, c.dropout, rng)?,
-            linear1: Linear::new(c.embed_dim, c.feedforward_dim, true, rng)?,
-            linear2: Linear::new(c.feedforward_dim, c.embed_dim, true, rng)?,
-            norm1: LayerNorm::new(c.embed_dim, c.layer_norm_eps)?,
-            norm2: LayerNorm::new(c.embed_dim, c.layer_norm_eps)?,
-            norm3: LayerNorm::new(c.embed_dim, c.layer_norm_eps)?,
+            self_attn: options.attention(rng)?,
+            cross_attn: options.attention(rng)?,
+            linear1: Linear::new(c.embed_dim, c.feedforward_dim, options.bias, rng)?,
+            linear2: Linear::new(c.feedforward_dim, c.embed_dim, options.bias, rng)?,
+            norm1: options.norm()?,
+            norm2: options.norm()?,
+            norm3: options.norm()?,
             dropout: Dropout::new(c.dropout, rng.next_u64())?,
             residual: [
                 Dropout::new(c.dropout, rng.next_u64())?,
                 Dropout::new(c.dropout, rng.next_u64())?,
                 Dropout::new(c.dropout, rng.next_u64())?,
             ],
-            config,
+            config: options.config,
             training: true,
         })
     }
@@ -1153,10 +1250,7 @@ impl TransformerDecoderLayer {
                 )?,
                 _ => {
                     let y = self.linear1.forward(&n)?;
-                    let y = match self.config.activation {
-                        TransformerActivation::Relu => y.relu()?,
-                        TransformerActivation::Gelu => y.gelu()?,
-                    };
+                    let y = self.config.activation.apply(&y)?;
                     self.linear2.forward(&self.dropout.forward(&y)?)?
                 }
             };
@@ -1234,6 +1328,29 @@ impl TransformerDecoderLayer {
     }
 }
 impl Module for TransformerDecoderLayer {
+    fn forward_graph(&self) -> Result<Option<super::ForwardGraph<'_>>> {
+        if !self.supports_graph() {
+            return Ok(None);
+        }
+        super::ForwardGraph::build_multi(2, |g, ports| {
+            Ok(vec![g.decoder_layer(ports[0], ports[1], self, false)?])
+        })
+        .map(Some)
+    }
+
+    fn forward_multi(&self, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
+        let [target, memory] = inputs else {
+            return Err(Error::InvalidArgument(
+                "decoder layer expects target and memory".into(),
+            ));
+        };
+        Ok(vec![self.forward_with_memory(
+            target,
+            memory,
+            DecoderMasks::default(),
+        )?])
+    }
+
     fn forward(&self, _: &Tensor) -> Result<Tensor> {
         Err(Error::InvalidArgument(
             "decoder requires explicit memory; use forward_with_memory".into(),
@@ -1271,7 +1388,7 @@ pub struct TransformerEncoder {
 }
 impl TransformerEncoder {
     pub fn new(
-        config: TransformerConfig,
+        config: impl Into<TransformerOptions>,
         layers: usize,
         final_norm: bool,
         rng: &mut Rng,
@@ -1281,11 +1398,8 @@ impl TransformerEncoder {
                 "transformer requires at least one layer".into(),
             ));
         }
-        let norm = if final_norm {
-            Some(LayerNorm::new(config.embed_dim, config.layer_norm_eps)?)
-        } else {
-            None
-        };
+        let config = config.into();
+        let norm = final_norm.then(|| config.norm()).transpose()?;
         Ok(Self {
             layers: (0..layers)
                 .map(|_| TransformerEncoderLayer::new(config.clone(), rng))
@@ -1465,7 +1579,7 @@ pub struct TransformerDecoder {
 }
 impl TransformerDecoder {
     pub fn new(
-        config: TransformerConfig,
+        config: impl Into<TransformerOptions>,
         layers: usize,
         final_norm: bool,
         rng: &mut Rng,
@@ -1475,11 +1589,8 @@ impl TransformerDecoder {
                 "transformer requires at least one layer".into(),
             ));
         }
-        let norm = if final_norm {
-            Some(LayerNorm::new(config.embed_dim, config.layer_norm_eps)?)
-        } else {
-            None
-        };
+        let config = config.into();
+        let norm = final_norm.then(|| config.norm()).transpose()?;
         Ok(Self {
             layers: (0..layers)
                 .map(|_| TransformerDecoderLayer::new(config.clone(), rng))
@@ -1555,6 +1666,24 @@ impl TransformerDecoder {
     }
 }
 impl Module for TransformerDecoder {
+    fn forward_graph(&self) -> Result<Option<super::ForwardGraph<'_>>> {
+        if self.layers.iter().any(|layer| !layer.supports_graph()) {
+            return Ok(None);
+        }
+        super::ForwardGraph::build_multi(2, |g, ports| {
+            Ok(vec![g.decoder(ports[0], ports[1], self, false)?])
+        })
+        .map(Some)
+    }
+
+    fn forward_multi(&self, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
+        let [target, memory] = inputs else {
+            return Err(Error::InvalidArgument(
+                "decoder expects target and memory".into(),
+            ));
+        };
+        Ok(vec![self.forward_with_memory(target, memory, false)?])
+    }
     fn forward(&self, _: &Tensor) -> Result<Tensor> {
         Err(Error::InvalidArgument(
             "decoder requires explicit memory".into(),
@@ -1573,29 +1702,37 @@ impl<'a> super::ForwardGraph<'a> {
         layer: &'a MultiheadAttention,
         causal: bool,
     ) -> Result<super::GraphValue> {
-        if layer.dropout.is_active() {
-            return Err(Error::InvalidArgument(
-                "attention graphs require inactive dropout".into(),
-            ));
-        }
         let q = self.apply(query, &layer.q_proj)?;
         let k = self.apply(key, &layer.k_proj)?;
         let v = self.apply(value, &layer.v_proj)?;
         let q = self.split_heads(q, layer.heads)?;
         let k = self.split_heads(k, layer.kv_heads)?;
         let v = self.split_heads(v, layer.kv_heads)?;
-        let out = self.scaled_dot_product_attention(
-            q,
-            k,
-            v,
+        let out = self.attention_node(
+            [q, k, v],
+            None,
             super::AttentionOptions {
                 causal,
                 enable_gqa: layer.heads != layer.kv_heads,
                 ..Default::default()
             },
+            Some(&layer.dropout),
+            layer.has_extra_tokens().then_some(layer),
         )?;
         let out = self.merge_heads(out)?;
         self.apply(out, &layer.out_proj)
+    }
+
+    fn apply_dropout(
+        &mut self,
+        x: super::GraphValue,
+        layer: &'a Dropout,
+    ) -> Result<super::GraphValue> {
+        if layer.is_active() {
+            self.apply(x, layer)
+        } else {
+            Ok(x)
+        }
     }
 
     fn feed_forward(
@@ -1604,12 +1741,19 @@ impl<'a> super::ForwardGraph<'a> {
         one: &'a Linear,
         two: &'a Linear,
         act: TransformerActivation,
+        dropout: &'a Dropout,
     ) -> Result<super::GraphValue> {
         let h = self.apply(input, one)?;
         let h = match act {
             TransformerActivation::Relu => self.apply(h, &super::Relu)?,
             TransformerActivation::Gelu => self.apply(h, &super::Gelu)?,
+            TransformerActivation::Custom(_) => {
+                return Err(Error::InvalidArgument(
+                    "custom Transformer activations require eager execution".into(),
+                ));
+            }
         };
+        let h = self.apply_dropout(h, dropout)?;
         self.apply(h, two)
     }
 
@@ -1620,9 +1764,9 @@ impl<'a> super::ForwardGraph<'a> {
         causal: bool,
     ) -> Result<super::GraphValue> {
         let c = &layer.config;
-        if layer.training && c.dropout > 0. {
+        if !layer.supports_graph() {
             return Err(Error::InvalidArgument(
-                "encoder graphs require inactive dropout".into(),
+                "encoder graphs require a built-in activation".into(),
             ));
         }
         for (i, norm) in [&layer.norm1, &layer.norm2].into_iter().enumerate() {
@@ -1634,8 +1778,15 @@ impl<'a> super::ForwardGraph<'a> {
             let y = if i == 0 {
                 self.multihead_attention(h, h, h, &layer.self_attn, causal)?
             } else {
-                self.feed_forward(h, &layer.linear1, &layer.linear2, c.activation)?
+                self.feed_forward(
+                    h,
+                    &layer.linear1,
+                    &layer.linear2,
+                    c.activation,
+                    &layer.dropout,
+                )?
             };
+            let y = self.apply_dropout(y, [&layer.dropout1, &layer.dropout2][i])?;
             x = self.add(x, y)?;
             if !c.norm_first {
                 x = self.apply(x, norm)?;
@@ -1652,35 +1803,59 @@ impl<'a> super::ForwardGraph<'a> {
         decoder: &'a TransformerDecoder,
         causal: bool,
     ) -> Result<super::GraphValue> {
+        if decoder.layers.iter().any(|layer| !layer.supports_graph()) {
+            return Err(Error::InvalidArgument(
+                "decoder graphs require a built-in activation".into(),
+            ));
+        }
         for layer in &decoder.layers {
-            let c = &layer.config;
-            if layer.training && c.dropout > 0. {
-                return Err(Error::InvalidArgument(
-                    "decoder graphs require inactive dropout".into(),
-                ));
-            }
-            for (i, norm) in [&layer.norm1, &layer.norm2, &layer.norm3]
-                .into_iter()
-                .enumerate()
-            {
-                let h = if c.norm_first {
-                    self.apply(x, norm)?
-                } else {
-                    x
-                };
-                let y = match i {
-                    0 => self.multihead_attention(h, h, h, &layer.self_attn, causal)?,
-                    1 => self.multihead_attention(h, memory, memory, &layer.cross_attn, false)?,
-                    _ => self.feed_forward(h, &layer.linear1, &layer.linear2, c.activation)?,
-                };
-                x = self.add(x, y)?;
-                if !c.norm_first {
-                    x = self.apply(x, norm)?;
-                }
-            }
+            x = self.decoder_layer(x, memory, layer, causal)?;
         }
         if let Some(norm) = &decoder.norm {
             x = self.apply(x, norm)?;
+        }
+        Ok(x)
+    }
+
+    /// Append one target-memory decoder layer with optional causal self-attention.
+    pub fn decoder_layer(
+        &mut self,
+        mut x: super::GraphValue,
+        memory: super::GraphValue,
+        layer: &'a TransformerDecoderLayer,
+        causal: bool,
+    ) -> Result<super::GraphValue> {
+        if !layer.supports_graph() {
+            return Err(Error::InvalidArgument(
+                "decoder graphs require a built-in activation".into(),
+            ));
+        }
+        let c = &layer.config;
+        for (i, norm) in [&layer.norm1, &layer.norm2, &layer.norm3]
+            .into_iter()
+            .enumerate()
+        {
+            let h = if c.norm_first {
+                self.apply(x, norm)?
+            } else {
+                x
+            };
+            let y = match i {
+                0 => self.multihead_attention(h, h, h, &layer.self_attn, causal)?,
+                1 => self.multihead_attention(h, memory, memory, &layer.cross_attn, false)?,
+                _ => self.feed_forward(
+                    h,
+                    &layer.linear1,
+                    &layer.linear2,
+                    c.activation,
+                    &layer.dropout,
+                )?,
+            };
+            let y = self.apply_dropout(y, &layer.residual[i])?;
+            x = self.add(x, y)?;
+            if !c.norm_first {
+                x = self.apply(x, norm)?;
+            }
         }
         Ok(x)
     }

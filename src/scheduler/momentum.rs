@@ -2,13 +2,13 @@ use super::*;
 
 impl LrScheduler {
     pub fn one_cycle_with_momentum(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleMomentum,
         max_lr: f64,
         config: OneCycleConfig,
         base_momentum: f64,
         max_momentum: f64,
     ) -> Result<Self> {
-        let n = optimizer.parameter_groups().len();
+        let n = optimizer.schedule_rates().len();
         Self::one_cycle_groups_with_momentum(
             optimizer,
             &vec![max_lr; n],
@@ -18,7 +18,7 @@ impl LrScheduler {
         )
     }
     pub fn one_cycle_groups_with_momentum(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleMomentum,
         max_lrs: &[f64],
         config: OneCycleConfig,
         base_momentums: &[f64],
@@ -32,14 +32,14 @@ impl LrScheduler {
         )
     }
     pub fn cyclic_with_momentum(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleMomentum,
         base_lr: f64,
         max_lr: f64,
         config: CyclicConfig,
         base_momentum: f64,
         max_momentum: f64,
     ) -> Result<Self> {
-        let n = optimizer.parameter_groups().len();
+        let n = optimizer.schedule_rates().len();
         Self::cyclic_groups_with_momentum(
             optimizer,
             &vec![base_lr; n],
@@ -50,7 +50,7 @@ impl LrScheduler {
         )
     }
     pub fn cyclic_groups_with_momentum(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleMomentum,
         base_lrs: &[f64],
         max_lrs: &[f64],
         config: CyclicConfig,
@@ -66,7 +66,7 @@ impl LrScheduler {
     }
     fn with_momentum_bounds(
         mut self,
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleMomentum,
         kind: SchedulerKind,
         low: &[f64],
         high: &[f64],
@@ -82,7 +82,7 @@ impl LrScheduler {
         self.state.kind = kind;
         self.state.config.extend_from_slice(low);
         self.state.config.extend_from_slice(high);
-        validate_for_optimizer(optimizer, &self.state)?;
+        optimizer.validate_momentum_schedule(&self.state)?;
         Ok(self)
     }
 }

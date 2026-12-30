@@ -272,6 +272,11 @@ impl GpuBatches {
         mode: Prediction,
         finish: impl FnOnce(&Gpu, CommandEncoder, GpuTensor) -> Result<T>,
     ) -> Result<T> {
+        if SEGMENT.with_borrow(Option::is_some) {
+            return Err(invalid(
+                "resident epochs and evaluation require independent submission",
+            ));
+        }
         let gpu = &self.gpu;
         let score = mode == Prediction::Accuracy;
         let count = score.then(|| gpu.allocate(&[1])).transpose()?;
@@ -368,6 +373,11 @@ impl GpuBatches {
         history_len: Option<usize>,
         opt: Update<'_>,
     ) -> Result<(CommandEncoder, GpuTensor)> {
+        if SEGMENT.with_borrow(Option::is_some) {
+            return Err(invalid(
+                "resident epochs and evaluation require independent submission",
+            ));
+        }
         let epochs = history_len.unwrap_or(1);
         if epochs == 0 || !net.supports_training() {
             return Err(invalid(

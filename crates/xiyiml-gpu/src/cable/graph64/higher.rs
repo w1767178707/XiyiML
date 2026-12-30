@@ -3,12 +3,18 @@
 use super::*;
 use crate::ModelDirection;
 
-struct Tangents {
-    slots: Vec<V>,
-    weights: Vec<Option<V>>,
+pub(super) struct Tangents {
+    pub(super) slots: Vec<V>,
+    pub(super) weights: Vec<Option<V>>,
+    pub(super) blocks: HashMap<usize, Tangents>,
 }
 fn direction(like: &V, d: Option<&Tensor>) -> Result<V> {
     if let Some(t) = d {
+        if like.tokens.is_some() {
+            return Err(invalid(
+                "embedding IDs are discrete and do not accept tangents",
+            ));
+        }
         if t.shape() != like.shape() {
             return Err(invalid("F64 tangent shape mismatch"));
         }
@@ -41,6 +47,28 @@ impl Tangents {
     }
 }
 
+impl local::Trace<'_> {
+    fn directions(&self, step: &Step, k: &Kernel, d: &Tangents) -> Result<Tangents> {
+        let mut slots = step.ports().map(|i| d.slots[i].clone()).collect::<Vec<_>>();
+        for &slot in &k.slots {
+            slots.push(match &d.weights[slot] {
+                Some(t) => t.clone(),
+                None => V::allocate(&self.plan.gpu, self.tape.values[slots.len()].shape())?,
+            });
+        }
+        for t in &self.tape.values[slots.len()..self.plan.inputs] {
+            slots.push(V::allocate(&self.plan.gpu, t.shape())?);
+        }
+        let mut nested = Tangents {
+            slots,
+            weights: vec![],
+            blocks: HashMap::new(),
+        };
+        self.plan.pushforward(&self.tape, &mut nested)?;
+        Ok(nested)
+    }
+}
+
 impl Model64<'_> {
     fn tangents(&self, inputs: &[V], d: &ModelDirection<'_>) -> Result<Tangents> {
         self.check_flags()?;
@@ -63,10 +91,22 @@ impl Model64<'_> {
             }
             weights.push(entry.map(|t| direction(p, Some(t))).transpose()?);
         }
-        Ok(Tangents { slots, weights })
+        Ok(Tangents {
+            slots,
+            weights,
+            blocks: HashMap::new(),
+        })
     }
 
     fn pushforward(&self, tape: &Tape, d: &mut Tangents) -> Result<()> {
+        self.pushforward_stream(tape, d, None)
+    }
+    pub(super) fn pushforward_stream(
+        &self,
+        tape: &Tape,
+        d: &mut Tangents,
+        mut stream: Option<&mut spike::DualForward<'_>>,
+    ) -> Result<()> {
         for (j, step) in self.steps.iter().enumerate() {
             let k = &self.kernels[step.kernel];
             let x = &tape.values[step.x];
@@ -76,6 +116,21 @@ impl Model64<'_> {
             let w = |i: usize| k.slots.get(i).and_then(|&slot| d.weights[slot].as_ref());
             let out = &tape.values[self.inputs + j];
             let val = match &k.op {
+                Op::Flow(_) => {
+                    let Saved::Flow(s) = &tape.saved[j] else {
+                        unreachable!()
+                    };
+                    flow::directional(&s[0], &s[1], dx, dy())?
+                }
+                Op::Local(_) => {
+                    let Saved::Local(trace) = &tape.saved[j] else {
+                        unreachable!()
+                    };
+                    let t = trace.directions(step, k, d)?;
+                    let out = t.slots[trace.plan.outputs[0]].clone();
+                    d.blocks.insert(j, t);
+                    out
+                }
                 Op::Weight(v) => match w(0) {
                     Some(t) => t.clone(),
                     None => V::allocate(&self.gpu, v.shape())?,
@@ -95,6 +150,10 @@ impl Model64<'_> {
                         None => a,
                     }
                 }
+                Op::Flex(m) => match &mut stream {
+                    Some(stage) if m.stateful() => stage.step(x, dx)?,
+                    _ => m.product(x, dx, w, None)?.0,
+                },
                 Op::Cable(h) => {
                     let Saved::Cable(state) = &tape.saved[j] else {
                         unreachable!()
@@ -104,11 +163,35 @@ impl Model64<'_> {
                     let z = pass.jvp(&d.hh(&k.slots, h, &seq))?;
                     layout.convert(&z, if h.source().is_rate() { 2 } else { 1 })?
                 }
+                Op::Embedding(e) => match w(0) {
+                    Some(dw) => e.tangent(x, dw)?,
+                    None => V::allocate(&self.gpu, out.shape())?,
+                },
+                Op::Norm(n) => {
+                    let Saved::Norm(s) = &tape.saved[j] else {
+                        unreachable!()
+                    };
+                    n.jvp(x, s, dx, w(0), w(1))?
+                }
                 Op::Random(_) => {
                     if let Saved::Tensor(slope) = &tape.saved[j] {
                         dx.binary(10, slope)?
                     } else {
                         dx.clone()
+                    }
+                }
+                Op::Softmax2d => out.softmax_grad64(axis(x, -3)?, dx, false, false)?,
+                Op::MaskedSoftmax => out.softmax_grad64(axis(x, -1)?, dx, false, false)?,
+                Op::Softmax(d, log, neg) => {
+                    let i = axis(x, *d)?;
+                    if *log {
+                        let avg = out
+                            .point(6, out, 0., 0.)?
+                            .binary(10, dx)?
+                            .reduce(i, true, false)?;
+                        dx.binary(9, &avg)?
+                    } else {
+                        out.softmax_grad64(i, dx, false, *neg)?
                     }
                 }
                 Op::Point(code, a, b) => {
@@ -119,20 +202,26 @@ impl Model64<'_> {
                     };
                     eval.point(code + 16, dx, *a, *b)?
                 }
+                Op::Grid(m) => m.apply(x, y(), Some((dx, dy())))?,
+                Op::Spatial(m) => m.jvp(x, dx, &tape.saved[j])?,
                 Op::Stack(frames) => sequence::stack(&d.slots, frames)?,
-                Op::Choose(no) => x.choose64(dy(), &d.slots[*no])?,
+                Op::Choose => x.choose64(dy(), &d.slots[step.z.unwrap()])?,
+                Op::Rows(row) => row.run(x, Some(dx), None)?,
                 Op::Binary(8 | 9) => {
                     let Op::Binary(op) = k.op else { unreachable!() };
                     dx.binary(op, dy())?
                 }
                 Op::Binary(10) => dx.binary(10, y())?.binary(8, &x.binary(10, dy())?)?,
                 Op::Binary(11) => dx.binary(9, &out.binary(10, dy())?)?.binary(11, y())?,
-                Op::Binary(_) => unreachable!(),
+                Op::Binary(code) => x
+                    .point(*code, y(), 1., 0.)?
+                    .binary(10, dx)?
+                    .binary(8, &x.point(*code, y(), 2., 0.)?.binary(10, dy())?)?,
                 Op::Matrix => dx.matmul64(y())?.binary(8, &x.matmul64(dy())?)?,
                 Op::Mse => x
                     .binary(9, y())?
                     .binary(10, &dx.binary(9, dy())?)?
-                    .fold(&[])?
+                    .fold_to(&[])?
                     .scaled(2. / x.numel() as f64)?,
                 Op::Detach => V::allocate(&self.gpu, x.shape())?,
                 op => op.layout(dx, step.y.map(|i| &d.slots[i]))?,
@@ -166,13 +255,52 @@ impl Model64<'_> {
             }
         };
         let term = match &k.op {
-            Op::Point(code, _, _) if !matches!(code, 0 | 4) => {
+            Op::Norm(n) => {
+                let Saved::Norm(s) = &tape.saved[j] else {
+                    unreachable!()
+                };
+                let dw = k.slots.first().and_then(|&i| d.weights[i].as_ref());
+                let scale_grad = k.slots.first().is_some_and(|&i| self.active[i]);
+                n.reverse(x, s, g, Some((dx, dw)), [scale_grad, false], &mut weight)?
+            }
+
+            Op::Flow(_) => {
+                let Saved::Flow(s) = &tape.saved[j] else {
+                    unreachable!()
+                };
+                let i = step.y.unwrap();
+                let du = &d.slots[i];
+                let rhs = flow::directional(&s[3], &s[4], dx, du)?.binary(10, g)?;
+                add(&mut h.inputs[i], rhs.fold_to(tape.values[i].shape())?)?;
+                flow::directional(&s[2], &s[3], dx, du)?.binary(10, g)?
+            }
+            Op::Softmax(..) | Op::Softmax2d | Op::MaskedSoftmax => {
+                let (axis_id, log, neg) = match k.op {
+                    Op::Softmax2d => (axis(x, -3)?, false, false),
+                    Op::Softmax(dim, l, n) => (axis(x, dim)?, l, n),
+                    _ => (axis(x, -1)?, false, false),
+                };
+                let dout = &d.slots[self.inputs + j];
+                if log {
+                    out.point(6, out, 0., 0.)?
+                        .binary(10, dout)?
+                        .binary(12, &g.reduce(axis_id, true, false)?)?
+                } else {
+                    let avg = out.binary(10, g)?.reduce(axis_id, true, false)?;
+                    let change = dout.binary(10, g)?.reduce(axis_id, true, false)?;
+                    let v = dout
+                        .binary(10, &g.binary(9, &avg)?)?
+                        .binary(9, &out.binary(10, &change)?)?;
+                    if neg { v.scaled(-1.)? } else { v }
+                }
+            }
+            Op::Point(code, a, b) if !matches!(code, 0 | 4) => {
                 let eval = if matches!(code, 1 | 2 | 6 | 7) {
                     out
                 } else {
                     x
                 };
-                eval.binary(code + 32, &g.binary(10, dx)?)?
+                eval.point(code + 32, &g.binary(10, dx)?, *a, *b)?
             }
             Op::Linear(..) => {
                 let grad = g.matrix()?;
@@ -203,6 +331,13 @@ impl Model64<'_> {
                 }
                 input
             }
+            Op::Flex(m) => {
+                let (term, dw) = m.product(x, dx, |i| d.weights[k.slots[i]].as_ref(), Some(g))?;
+                for (i, v) in dw.into_iter().enumerate() {
+                    weight(i, v)?;
+                }
+                term
+            }
             Op::Cable(cell) => {
                 let Saved::Cable(state) = &tape.saved[j] else {
                     unreachable!()
@@ -220,7 +355,21 @@ impl Model64<'_> {
                 }
                 layout.convert(&hv.grad_input, 1)?
             }
-            Op::Binary(10 | 11) | Op::Matrix | Op::Mse => {
+            Op::Grid(m) => {
+                let i = step.y.unwrap();
+                let (gx, gg) = m.reverse(x, &tape.values[i], g, Some((dx, &d.slots[i])))?;
+                add(&mut h.inputs[i], gg)?;
+                gx
+            }
+            Op::Spatial(m) => {
+                let Some(hv) = m.curvature(x, dx, g, &d.slots[self.inputs + j], &tape.saved[j])?
+                else {
+                    return Ok(());
+                };
+                hv
+            }
+            Op::Rows(row) => row.run(x, Some(dx), Some(g))?,
+            Op::Binary(10 | 11 | 210..=213) | Op::Matrix | Op::Mse => {
                 let i = step.y.unwrap();
                 let y = &tape.values[i];
                 let dy = &d.slots[i];
@@ -234,6 +383,18 @@ impl Model64<'_> {
                             .binary(9, &l.binary(10, out)?)?;
                         (l, r)
                     }
+                    Op::Binary(code) => {
+                        let cross = x.point(code, y, 4., 0.)?;
+                        let a = x
+                            .point(code, y, 3., 0.)?
+                            .binary(10, dx)?
+                            .binary(8, &cross.binary(10, dy)?)?;
+                        let b = x
+                            .point(code, y, 5., 0.)?
+                            .binary(10, dy)?
+                            .binary(8, &cross.binary(10, dx)?)?;
+                        (g.binary(10, &a)?, g.binary(10, &b)?)
+                    }
                     Op::Matrix => dx.matmul_grad(dy, g)?,
                     Op::Mse => {
                         let l = dx
@@ -244,8 +405,8 @@ impl Model64<'_> {
                     }
                     _ => unreachable!(),
                 };
-                add(&mut h.inputs[i], r.fold(y.shape())?)?;
-                l.fold(x.shape())?
+                add(&mut h.inputs[i], r.fold_to(y.shape())?)?;
+                l.fold_to(x.shape())?
             }
             _ => return Ok(()),
         };
@@ -256,10 +417,10 @@ impl Model64<'_> {
         if let Some(scan) = self.scan {
             return self.expand_host(scan, x)?.jvp(x, d);
         }
-        let inputs = self.upload(x)?;
+        let inputs = self.upload_inputs(x)?;
         let mut t = self.tangents(&inputs, d)?;
         self.gpu
-            .segment(|| self.pushforward(&self.forward(&inputs, true)?, &mut t))?;
+            .segment(|| self.pushforward(&self.forward_mode(&inputs, true, true)?, &mut t))?;
         download(
             &self.gpu,
             &self
@@ -280,13 +441,13 @@ impl Model64<'_> {
         if let Some(scan) = self.scan {
             return self.expand_host(scan, x)?.hvp(x, d, seeds, mse);
         }
-        let inputs = self.upload(x)?;
+        let inputs = self.upload_inputs(x)?;
         let seeds = self.upload(seeds)?;
         let mut t = self.tangents(&inputs, d)?;
-        let (tape, h) = self.gpu.segment(|| {
-            let tape = self.forward(&inputs, true)?;
+        let (encoder, (tape, h)) = self.gpu.capture(|| {
+            let tape = self.forward_mode(&inputs, true, true)?;
             self.pushforward(&tape, &mut t)?;
-            let (mut first, mut second) = if mse {
+            let (first, second) = if mse {
                 let ([i], [target]) = (self.outputs.as_slice(), seeds.as_slice()) else {
                     return Err(invalid("expected a single MSE output"));
                 };
@@ -307,19 +468,71 @@ impl Model64<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 (first, self.seeded(&tape, &zeros)?)
             };
-            for j in (0..self.steps.len()).rev() {
-                let i = self.inputs + j;
-                if let Some(g) = first.inputs[i].take() {
-                    self.curvature(&tape, &t, j, &g, &mut second)?;
-                    self.pullback(&tape, j, g, &mut first, false)?;
-                }
-                if let Some(h) = second.inputs[i].take() {
-                    self.pullback(&tape, j, h, &mut second, true)?;
-                }
-            }
-            second.inputs.truncate(self.inputs);
+            let (_, second) = self.reverse_higher(&tape, &t, first, second)?;
             Ok((tape, second))
         })?;
-        self.download_gradients(&tape, h)
+        self.download_gradients(encoder, &tape, h)
+    }
+
+    fn reverse_higher(
+        &self,
+        tape: &Tape,
+        t: &Tangents,
+        mut first: Gradients,
+        mut second: Gradients,
+    ) -> Result<(Gradients, Gradients)> {
+        for j in (0..self.steps.len()).rev() {
+            self.reverse_step(tape, t, j, &mut first, &mut second)?;
+        }
+        first.inputs.truncate(self.inputs);
+        second.inputs.truncate(self.inputs);
+        Ok((first, second))
+    }
+
+    pub(super) fn reverse_step(
+        &self,
+        tape: &Tape,
+        t: &Tangents,
+        j: usize,
+        first: &mut Gradients,
+        second: &mut Gradients,
+    ) -> Result<()> {
+        let i = self.inputs + j;
+        if let Some(g) = first.inputs[i].take() {
+            // Carry both adjoints through each block in one reverse sweep,
+            // reusing its saved primal draws and forward tangents.
+            if let Saved::Local(trace) = &tape.saved[j] {
+                let step = &self.steps[j];
+                let kernel = &self.kernels[step.kernel];
+                let Op::Local(block) = &kernel.op else {
+                    unreachable!()
+                };
+                let a = trace.plan.seeded(&trace.tape, &[g])?;
+                let mut b = Gradients {
+                    inputs: vec![None; trace.tape.values.len()],
+                    weights: vec![],
+                    boundaries: vec![],
+                };
+                b.inputs[trace.plan.outputs[0]] = second.inputs[i].take();
+                let (a, b) = trace
+                    .plan
+                    .reverse_higher(&trace.tape, &t.blocks[&j], a, b)?;
+                block.scatter(step, a, &mut first.inputs, &mut |_, _| Ok(()))?;
+                block.scatter(step, b, &mut second.inputs, &mut |n, v| {
+                    let slot = kernel.slots[n];
+                    if self.active[slot] {
+                        add(&mut second.weights[slot], v)?;
+                    }
+                    Ok(())
+                })?;
+                return Ok(());
+            }
+            self.curvature(tape, t, j, &g, second)?;
+            self.pullback(tape, j, g, first, false)?;
+        }
+        if let Some(h) = second.inputs[i].take() {
+            self.pullback(tape, j, h, second, true)?;
+        }
+        Ok(())
     }
 }

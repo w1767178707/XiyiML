@@ -8,7 +8,7 @@ import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
-UPSTREAM = "https://raw.githubusercontent.com/pytorch/pytorch/v2.15.0/docs/source/"
+UPSTREAM = "https://raw.githubusercontent.com/pytorch/pytorch/v2.16.0/docs/source/"
 MAPPED = {
     ("nn", "LinearCrossEntropyOptions"): "nn::LinearCrossEntropyConfig",
 }

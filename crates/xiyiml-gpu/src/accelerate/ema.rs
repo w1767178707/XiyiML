@@ -1,4 +1,6 @@
 use super::*;
+mod double;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
@@ -8,9 +10,24 @@ use xiyiml::{
     train::{AveragingStrategy, ModelAverager},
 };
 
-/// Device-resident exponential moving average. The update program is bound to
-/// the original device buffers, including frozen parameters. No model borrow
-/// is held, so an Adam optimizer can keep using the same model.
+pub(crate) trait EmaBinding {
+    fn validate_ema(&self, average: &GpuEma) -> Result<()>;
+    fn restore_ema(&self, state: ModelAverager) -> Result<GpuEma>;
+}
+
+impl EmaBinding for Accelerated<'_> {
+    fn validate_ema(&self, average: &GpuEma) -> Result<()> {
+        average.check_binding(self)
+    }
+    fn restore_ema(&self, state: ModelAverager) -> Result<GpuEma> {
+        GpuEma::from_cpu(self, state)
+    }
+}
+
+/// Device-resident exponential moving average, including frozen parameters.
+/// Create one with [Accelerated::ema] for F32 or [ModelRunner::ema_f64] for
+/// F64. No model borrow is held, so Adam can keep using the same model.
+/// An explicit list of F64 buffers can use [Self::from_tensors_f64].
 ///
 /// ```no_run
 /// # use xiyiml_gpu::{Accelerated, GpuTensor, Target};
@@ -27,12 +44,22 @@ use xiyiml::{
 #[derive(Debug)]
 pub struct GpuEma {
     gpu: Gpu,
-    bound: Vec<Buffer>,
-    average: Slots,
-    update: Program,
+    storage: Storage,
     count: u64,
     decay: f64,
     use_buffers: bool,
+}
+
+#[derive(Debug)]
+enum Storage {
+    Single(Single),
+    Double(Box<double::Double>),
+}
+#[derive(Debug)]
+struct Single {
+    bound: Vec<Buffer>,
+    average: Slots,
+    update: Program,
 }
 
 #[derive(Debug)]
@@ -46,7 +73,7 @@ pub(super) type Slots = BTreeMap<Vec<String>, Slot>;
 
 // A graph may traverse parameters in a different order from its source
 // module. Match by identity before using names for portable checkpoints.
-pub(super) fn slots(net: &Accelerated<'_>) -> Result<Slots> {
+pub(super) fn registered_slots(net: &Accelerated<'_>) -> Result<Slots> {
     let mut tensors = HashMap::new();
     match &net.plan {
         Plan::Mlp { layers, model } => {
@@ -113,10 +140,28 @@ pub(super) fn slots(net: &Accelerated<'_>) -> Result<Slots> {
             );
         }
     }
-    if state.is_empty() || !tensors.is_empty() {
+    if !tensors.is_empty() {
+        return Err(invalid("expected a fully registered GPU model"));
+    }
+    Ok(state)
+}
+
+// EMA and weight rebinding require tensors even for stochastic models.
+pub(super) fn slots(net: &Accelerated<'_>) -> Result<Slots> {
+    let state = registered_slots(net)?;
+    if state.is_empty() {
         return Err(invalid("expected a nonempty, fully registered GPU model"));
     }
     Ok(state)
+}
+
+struct Restore<'a>(&'a Gpu, Option<CommandEncoder>);
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        if let Some(enc) = self.1.take() {
+            self.0.submit(enc);
+        }
+    }
 }
 
 impl Accelerated<'_> {
@@ -172,25 +217,38 @@ impl GpuEma {
                 Ok(())
             })
         })?;
-        let result = Self {
-            gpu: gpu.clone(),
-            bound: source
-                .values()
-                .map(|s| (*s.tensor.buffer).clone())
-                .collect(),
-            average,
-            update,
-            count: 1,
-            decay,
-            use_buffers,
-        };
         gpu.record(|enc| {
-            for (dst, src) in result.average.values().zip(source.values()) {
+            for (dst, src) in average.values().zip(source.values()) {
                 dst.tensor.copy_from(enc, &src.tensor.buffer);
             }
             Ok(())
         })?;
-        Ok(result)
+        Ok(Self {
+            gpu: gpu.clone(),
+            storage: Storage::Single(Single {
+                bound: source
+                    .values()
+                    .map(|s| (*s.tensor.buffer).clone())
+                    .collect(),
+                average,
+                update,
+            }),
+            count: 1,
+            decay,
+            use_buffers,
+        })
+    }
+
+    fn single(&self) -> Result<&Single> {
+        match &self.storage {
+            Storage::Single(v) => Ok(v),
+            Storage::Double(_) => Err(invalid("expected F32 model EMA")),
+        }
+    }
+
+    /// Whether all averaged parameters use double precision storage and arithmetic.
+    pub fn is_f64(&self) -> bool {
+        matches!(self.storage, Storage::Double(_))
     }
 
     pub fn num_averaged(&self) -> u64 {
@@ -199,6 +257,7 @@ impl GpuEma {
 
     pub(super) fn check_binding(&self, model: &Accelerated<'_>) -> Result<()> {
         if self
+            .single()?
             .bound
             .iter()
             .zip(self.matching(model)?.values())
@@ -220,7 +279,10 @@ impl GpuEma {
             return Err(invalid("update EMA outside GPU command capture"));
         }
         self.gpu.record(|enc| {
-            self.update.encode(enc);
+            match &mut self.storage {
+                Storage::Single(v) => v.update.encode(enc),
+                Storage::Double(v) => v.update(&self.gpu, enc, self.decay, self.use_buffers)?,
+            }
             Ok(())
         })?;
         self.count = next;
@@ -229,9 +291,10 @@ impl GpuEma {
 
     fn matching(&self, model: &Accelerated<'_>) -> Result<Slots> {
         let target = slots(model)?;
+        let average = &self.single()?.average;
         if !Arc::ptr_eq(&self.gpu.0, &model.gpu.0)
-            || self.average.len() != target.len()
-            || self.average.iter().any(|(names, s)| {
+            || average.len() != target.len()
+            || average.iter().any(|(names, s)| {
                 target
                     .get(names)
                     .is_none_or(|t| s.tensor.shape() != t.tensor.shape() || s.counter != t.counter)
@@ -248,7 +311,7 @@ impl GpuEma {
     pub fn copy_to(&self, model: &mut Accelerated<'_>) -> Result<()> {
         let target = self.matching(model)?;
         self.gpu.record(|enc| {
-            for (dst, src) in target.values().zip(self.average.values()) {
+            for (dst, src) in target.values().zip(self.single()?.average.values()) {
                 dst.tensor.copy_from(enc, &src.tensor.buffer);
             }
             Ok(())
@@ -263,18 +326,10 @@ impl GpuEma {
         run: impl FnOnce(&Accelerated<'_>) -> Result<T>,
     ) -> Result<T> {
         let target = self.matching(model)?;
-        struct Restore<'a>(&'a Gpu, Option<CommandEncoder>);
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                if let Some(enc) = self.1.take() {
-                    self.0.submit(enc);
-                }
-            }
-        }
         let (apply, undo) = self.gpu.capture(|| {
             self.gpu.record(|enc| {
                 let mut undo = CommandEncoder::new(&self.gpu);
-                for (live, avg) in target.values().zip(self.average.values()) {
+                for (live, avg) in target.values().zip(self.single()?.average.values()) {
                     let tmp = self.gpu.allocate(live.tensor.shape())?;
                     tmp.copy_from(enc, &live.tensor.buffer);
                     live.tensor.copy_from(enc, &avg.tensor.buffer);
@@ -289,9 +344,12 @@ impl GpuEma {
     }
 
     fn download(&self) -> Result<Vec<(String, Tensor)>> {
-        let refs = self.average.values().map(|s| &s.tensor).collect::<Vec<_>>();
+        let Storage::Single(v) = &self.storage else {
+            return self.double()?.download(&self.gpu);
+        };
+        let refs = v.average.values().map(|s| &s.tensor).collect::<Vec<_>>();
         let mut state = Vec::new();
-        for ((names, slot), value) in self.average.iter().zip(self.gpu.download(&refs)?) {
+        for ((names, slot), value) in v.average.iter().zip(self.gpu.download(&refs)?) {
             let tensor = if slot.counter {
                 batch_norm::decode_count(&value)?
             } else {
@@ -352,11 +410,12 @@ impl GpuEma {
         };
         let mut state = cpu.state_dict()?.into_iter().collect::<BTreeMap<_, _>>();
         let mut out = Self::new(model, decay, cpu.use_buffers())?;
-        let paths = out.average.keys().map(Vec::len).sum::<usize>();
+        let average = &out.single()?.average;
+        let paths = average.keys().map(Vec::len).sum::<usize>();
         if cpu.num_averaged() == 0 || state.len() != paths + 2 {
             return Err(invalid("incompatible GPU EMA checkpoint"));
         }
-        for (names, slot) in &out.average {
+        for (names, slot) in average {
             let name = &names[0];
             let value = state
                 .remove(name)

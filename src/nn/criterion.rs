@@ -137,8 +137,9 @@ impl Criterion for BceWithLogitsLoss {
 
 /// Cross entropy for logits shaped `[C]` or `[N,C,...]`. I64 labels omit
 /// the class dimension. Floating probability targets have the logits' shape.
-/// Probability targets must be normalized. With index targets, a mean over
-/// zero total class weight returns an error.
+/// Soft labels are used without normalization or range checks. Invalid
+/// probabilities may yield misleading gradients. With index targets, a fully
+/// ignored mean returns NaN and leaves the input gradient zero.
 #[derive(Clone, Debug, Default)]
 pub struct CrossEntropyLoss {
     pub options: CrossEntropyOptions,
@@ -192,7 +193,7 @@ fn indices(input: &Tensor, target: &Tensor) -> Result<Vec<isize>> {
 }
 
 /// Negative log likelihood for log probabilities and I64 class indices.
-/// The mean requires a positive total weight across the selected targets.
+/// The mean divides by total selected class weight, excluding ignored targets.
 #[derive(Clone, Debug, Default)]
 pub struct NllLoss {
     options: CrossEntropyOptions,

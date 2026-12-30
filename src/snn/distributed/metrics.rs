@@ -68,6 +68,16 @@ pub fn language_metrics(
     valid: &[bool],
     group: Option<&CpuProcessGroup>,
 ) -> Result<LanguageMetrics> {
+    crate::no_grad(|| token_loss(logits, labels, valid, group).map(|(_, metrics)| metrics))
+}
+
+/// Return the local differentiable mean and global metrics from one loss pass.
+pub(super) fn token_loss(
+    logits: &Tensor,
+    labels: &[usize],
+    valid: &[bool],
+    group: Option<&CpuProcessGroup>,
+) -> Result<(Option<Tensor>, LanguageMetrics)> {
     let local = (|| {
         let shape = logits.shape();
         if shape.len() < 2
@@ -90,7 +100,7 @@ pub fn language_metrics(
             }
         }
         if targets.is_empty() {
-            return Ok([0., 0.]);
+            return Ok((None, [0., 0.]));
         }
         let rows = logits.reshape(&[labels.len(), vocab])?;
         let rows = if labels.len() == targets.len() {
@@ -99,27 +109,31 @@ pub fn language_metrics(
             rows.index_select(0, &indices)?
         };
         let n = targets.len() as f64;
-        let loss = crate::no_grad(|| crate::loss::cross_entropy(&rows, &targets))?.item()?;
-        if !loss.is_finite() {
+        let loss = crate::loss::cross_entropy(&rows, &targets)?;
+        let value = loss.item()?;
+        if !value.is_finite() {
             return Err(invalid("nonfinite token loss"));
         }
-        Ok([loss * n, n])
+        Ok((Some(loss), [value * n, n]))
     })();
+    let (local_loss, local) = super::synchronized(group, "language/validate", local)?;
     let (sum, count) = if let Some(g) = group {
-        let local = super::agree(g, "language/validate", local)?;
         let all = g.all_reduce_sum_tagged("language/metrics", &local)?;
         (all[0], all[1])
     } else {
-        let [sum, n] = local?;
+        let [sum, n] = local;
         (sum, n)
     };
     if count <= 0. {
         return Err(invalid("no valid tokens"));
     }
     let loss = sum / count;
-    Ok(LanguageMetrics {
-        loss,
-        perplexity: loss.exp(),
-        valid_tokens: count as usize,
-    })
+    Ok((
+        local_loss,
+        LanguageMetrics {
+            loss,
+            perplexity: loss.exp(),
+            valid_tokens: count as usize,
+        },
+    ))
 }

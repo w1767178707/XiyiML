@@ -11,6 +11,7 @@ pub(super) enum Op<'a> {
     ConvBn(Box<nn::Conv2d>),
     MaxPool2d(&'a nn::MaxPool2d),
     Spike(usize, bool),
+    External(super::external::FxOp),
     Add,
     Concat(usize),
 }
@@ -223,6 +224,9 @@ impl<'a> Converted<'a> {
             nn::Identity,
             nn::Dropout,
             nn::ChannelDropout,
+            nn::Dropout1d,
+            nn::Dropout2d,
+            nn::Dropout3d,
             nn::AlphaDropout,
             nn::FeatureAlphaDropout
         ) {
@@ -260,6 +264,7 @@ impl<'a> Converted<'a> {
                 Op::ConvBn(layer) => layer.forward(x)?,
                 Op::MaxPool2d(layer) => layer.forward(x)?,
                 Op::Spike(id, capped) => spike(*id, x, *capped)?,
+                Op::External(op) => op.forward(input)?,
                 Op::Add => x.add(input(1))?,
                 Op::Concat(axis) => Tensor::concat(
                     &(0..step.sources.len())

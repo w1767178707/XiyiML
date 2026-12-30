@@ -101,7 +101,7 @@ fn activations_and_derivatives() -> Result<()> {
             &gx.activation_vjp(op, &dy)?.to_cpu()?.data(),
         );
     }
-    assert!(gx.clamp(2., 1.).is_err());
+    assert!(gx.clamp(2., 1.)?.to_cpu()?.data().iter().all(|&x| x == 1.));
     assert!(
         gx.activation_vjp(Activation::Gelu, &dy.flatten(0)?)
             .is_err()
@@ -167,7 +167,13 @@ fn layout_broadcast_normalization_and_reductions() -> Result<()> {
         &norm.accelerate(&gpu)?.predict(&x)?,
     );
     assert!(a.mean_dim(-4, false).is_err());
-    assert!(a.var_dim(2, 5, false).is_err());
+    assert!(
+        a.var_dim(2, 5, false)?
+            .to_cpu()?
+            .data()
+            .iter()
+            .all(|x| !x.is_finite())
+    );
     assert!(a.rms_norm(&[4], None, 1e-5).is_err());
     let other = Gpu::new()?.upload(&x)?;
     assert!(a.add(&other).is_err());

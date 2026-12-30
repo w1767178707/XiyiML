@@ -2,6 +2,7 @@
 use super::{Module, checked_elements};
 use crate::{Error, Result, Tensor, random::Rng};
 mod convolution;
+pub(super) mod pooling;
 
 #[derive(Clone, Debug)]
 pub struct ConvNdConfig {
@@ -384,17 +385,6 @@ fn coordinates_into(mut index: usize, shape: &[usize], out: &mut [usize]) {
         index /= extent;
     }
 }
-fn coordinates(index: usize, shape: &[usize]) -> Vec<usize> {
-    let mut out = vec![0; shape.len()];
-    coordinates_into(index, shape, &mut out);
-    out
-}
-fn flattened(coords: &[usize], shape: &[usize]) -> usize {
-    coords
-        .iter()
-        .zip(shape)
-        .fold(0, |n, (&x, &dim)| n * dim + x)
-}
 fn visit_connections(
     input: &[usize],
     output: &[usize],
@@ -617,29 +607,25 @@ impl PoolNd {
                 "only maximum pooling returns selected indices".into(),
             ));
         }
-        let (output, indices) = self.compute(input)?;
-        if indices.is_empty() {
-            return Ok((output, indices));
-        }
-        let shape = input.shape();
-        let spatial: usize = shape[shape.len() - self.config.kernel_size.len()..]
-            .iter()
-            .product();
-        Ok((
-            output,
-            indices.into_iter().map(|index| index % spatial).collect(),
-        ))
+        self.compute(input, true)
     }
-    fn compute(&self, input: &Tensor) -> Result<(Tensor, Vec<usize>)> {
+    fn compute(&self, input: &Tensor, indices: bool) -> Result<(Tensor, Vec<usize>)> {
         let s = input.shape();
         let c = &self.config;
         let d = c.kernel_size.len();
         if s.len() == d + 1 {
-            let (output, selections) = self.compute(&input.unsqueeze(0)?)?;
+            let (output, selections) = self.compute(&input.unsqueeze(0)?, indices)?;
             return Ok((output.squeeze(Some(0))?, selections));
         }
-        if s.len() != d + 2 {
-            return Err(Error::InvalidShape("pooling spatial rank mismatch".into()));
+        if s.len() != d + 2 || s[1..].contains(&0) {
+            return Err(Error::InvalidShape(
+                "pooling requires positive channel and spatial dimensions".into(),
+            ));
+        }
+        if !self.maximum && d == 3 && s[2..].iter().zip(&c.kernel_size).any(|(n, k)| n < k) {
+            return Err(Error::InvalidShape(
+                "3-D average pool kernel exceeds input".into(),
+            ));
         }
         let mut os = s[..2].to_vec();
         for a in 0..d {
@@ -664,74 +650,12 @@ impl PoolNd {
         if count == 0 {
             return Ok((input.take_map(Vec::new(), os)?, Vec::new()));
         }
-        let ni: usize = s[2..].iter().product();
-        let no: usize = os[2..].iter().product();
-        let nk: usize = c.kernel_size.iter().product();
-        let x = input.data();
-        let mut y = vec![0.0; count];
-        let mut selections = vec![0; count];
-        let mut contributions: Vec<Vec<(usize, f64)>> = vec![Vec::new(); count];
-        for flat in 0..count {
-            let point = coordinates(flat % no, &os[2..]);
-            let mut valid = Vec::new();
-            let mut padded_count = 0;
-            for kernel in 0..nk {
-                let kp = coordinates(kernel, &c.kernel_size);
-                let mut mapped = vec![0; d];
-                let mut inside = true;
-                let mut inside_padding = true;
-                for a in 0..d {
-                    let pos = point[a] as i128 * c.stride[a] as i128
-                        + kp[a] as i128 * c.dilation[a] as i128
-                        - c.padding[a] as i128;
-                    if pos < -(c.padding[a] as i128)
-                        || pos >= s[a + 2] as i128 + c.padding[a] as i128
-                    {
-                        inside_padding = false;
-                    }
-                    if pos < 0 || pos >= s[a + 2] as i128 {
-                        inside = false;
-                    } else {
-                        mapped[a] = pos as usize;
-                    }
-                }
-                if inside_padding {
-                    padded_count += 1;
-                }
-                if inside {
-                    valid.push(flat / no * ni + flattened(&mapped, &s[2..]));
-                }
-            }
-            if valid.is_empty() {
-                return Err(Error::InvalidShape(
-                    "pooling window contains no valid input".into(),
-                ));
-            }
-            if self.maximum {
-                let mut best = valid[0];
-                for &i in &valid {
-                    if x[i] > x[best] || x[i].is_nan() {
-                        best = i;
-                    }
-                }
-                y[flat] = x[best];
-                selections[flat] = best;
-                contributions[flat].push((best, 1.0));
-            } else {
-                let divisor = c.divisor_override.unwrap_or(if c.count_include_pad {
-                    padded_count
-                } else {
-                    valid.len()
-                });
-                y[flat] = valid.iter().map(|&i| x[i]).sum::<f64>() / divisor as f64;
-                contributions[flat] = valid
-                    .into_iter()
-                    .map(|i| (i, 1.0 / divisor as f64))
-                    .collect();
-            }
+        let plan = pooling::Windows::new(&s, &os, Some(c))?;
+        if self.maximum {
+            plan.maximum(input, os, count, indices)
+        } else {
+            Ok((plan.average(input, os, count)?, Vec::new()))
         }
-        let output = super::higher::linear_operation(input, y, os, contributions)?;
-        Ok((output, selections))
     }
 }
 impl Module for PoolNd {
@@ -743,7 +667,7 @@ impl Module for PoolNd {
         self.forward(x)
     }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(self.compute(x)?.0)
+        Ok(self.compute(x, false)?.0)
     }
     fn parameters(&self) -> Vec<Tensor> {
         Vec::new()
@@ -818,20 +742,33 @@ impl AdaptivePoolNd {
             maximum,
         })
     }
-}
-impl Module for AdaptivePoolNd {
-    fn forward_with_state(
-        &self,
-        x: &Tensor,
-        _: &crate::func::FunctionalState<'_>,
-    ) -> Result<Tensor> {
-        self.forward(x)
+
+    /// Return maxima and the flattened spatial offsets within each channel.
+    /// Indices have the output shape and I64 dtype, including unbatched inputs.
+    pub fn forward_with_indices(&self, input: &Tensor) -> Result<(Tensor, Tensor)> {
+        if !self.maximum {
+            return Err(Error::InvalidArgument(
+                "only maximum pooling returns selected indices".into(),
+            ));
+        }
+        let mut indices = Vec::new();
+        let output = self.compute(input, Some(&mut indices))?;
+        let indices = Tensor::from_i64(indices, output.shape())?;
+        Ok((output, indices))
     }
-    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+
+    fn compute(&self, input: &Tensor, indices: Option<&mut Vec<i64>>) -> Result<Tensor> {
         let s = input.shape();
         let d = self.output_size.len();
         if s.len() == d + 1 {
-            return self.forward(&input.unsqueeze(0)?)?.squeeze(Some(0));
+            if self.maximum && s[0] == 0 && !s[1..].contains(&0) && input.dtype().is_floating() {
+                let mut os = vec![0];
+                os.extend(&self.output_size);
+                return input.take_map(Vec::new(), os);
+            }
+            return self
+                .compute(&input.unsqueeze(0)?, indices)?
+                .squeeze(Some(0));
         }
         if s.len() != d + 2 {
             return Err(Error::InvalidShape(
@@ -841,9 +778,9 @@ impl Module for AdaptivePoolNd {
         let mut os = s[..2].to_vec();
         os.extend(&self.output_size);
         let count = checked_elements(&os)?;
-        if self.maximum && s[1] == 0 {
+        if self.maximum && (s[1] == 0 || !input.dtype().is_floating()) {
             return Err(Error::InvalidShape(
-                "adaptive max pooling requires channels".into(),
+                "adaptive max pooling requires floating input with nonempty channels".into(),
             ));
         }
         if s[2..].contains(&0) {
@@ -864,7 +801,29 @@ impl Module for AdaptivePoolNd {
         }
         let ni: usize = s[2..].iter().product();
         let no: usize = self.output_size.iter().product();
-        if no == 1 && !self.maximum {
+        if self.maximum {
+            // Reuse window bounds for every plane. A single gather map also
+            // gives the adjoint, including repeated winners in overlapping bins.
+            let mut dims = [1; 3];
+            let mut bins = [1; 3];
+            dims[3 - d..].copy_from_slice(&s[2..]);
+            bins[3 - d..].copy_from_slice(&self.output_size);
+            let bounds: [Vec<_>; 3] = std::array::from_fn(|a| {
+                let (n, m) = (dims[a] as u128, bins[a] as u128);
+                (0..m)
+                    .map(|i| (i * n / m) as usize..((i + 1) * n).div_ceil(m) as usize)
+                    .collect()
+            });
+            let select = |x: &[f64]| adaptive_max_map(x, dims, &bounds, count);
+            let map = input
+                .with_contiguous_f32(|x| adaptive_max_map(x, dims, &bounds, count))
+                .unwrap_or_else(|| input.with_f64_data(select));
+            if let Some(indices) = indices {
+                indices.extend(map.iter().map(|i| (i % ni) as i64));
+            }
+            return input.take_map(map, os);
+        }
+        if no == 1 {
             let values = input
                 .with_contiguous_f32(|x| {
                     x.chunks_exact(ni)
@@ -896,49 +855,148 @@ impl Module for AdaptivePoolNd {
                 },
             );
         }
-        let x = input.data();
-        let mut out = vec![0.0; count];
-        let mut edges = vec![Vec::new(); count];
-        for flat in 0..count {
-            let p = coordinates(flat % no, &self.output_size);
-            let starts: Vec<_> = (0..d)
-                .map(|a| p[a] * s[a + 2] / self.output_size[a])
-                .collect();
-            let sizes: Vec<_> = (0..d)
-                .map(|a| ((p[a] + 1) * s[a + 2]).div_ceil(self.output_size[a]) - starts[a])
-                .collect();
-            let window: usize = sizes.iter().product();
-            let mut indices = Vec::with_capacity(window);
-            for index in 0..window {
-                let mut point = coordinates(index, &sizes);
-                for a in 0..d {
-                    point[a] += starts[a];
-                }
-                indices.push(flat / no * ni + flattened(&point, &s[2..]));
-            }
-            if self.maximum {
-                let mut best = indices[0];
-                for &i in &indices {
-                    if x[i] > x[best] || x[i].is_nan() {
-                        best = i;
+        pooling::Windows::new(&s, &os, None)?.average(input, os, count)
+    }
+}
+
+fn adaptive_max_map<T: Copy + PartialOrd>(
+    x: &[T],
+    dims: [usize; 3],
+    bounds: &[Vec<std::ops::Range<usize>>; 3],
+    count: usize,
+) -> Vec<usize> {
+    let mut map = Vec::with_capacity(count);
+    for base in (0..x.len()).step_by(dims.iter().product()) {
+        max_plane(x, dims, bounds, base, &mut map);
+    }
+    map
+}
+
+pub(super) fn max_plane<T: Copy + PartialOrd>(
+    x: &[T],
+    dims: [usize; 3],
+    bounds: &[Vec<std::ops::Range<usize>>; 3],
+    base: usize,
+    map: &mut Vec<usize>,
+) {
+    let xs = &bounds[2];
+    let span = xs[0].len();
+    match span {
+        2 if xs.iter().all(|r| r.len() == 2) => max_rows::<_, 2>(x, dims, bounds, base, map),
+        3 if xs.iter().all(|r| r.len() == 3) => max_rows::<_, 3>(x, dims, bounds, base, map),
+        _ => max_rows::<_, 0>(x, dims, bounds, base, map),
+    }
+}
+
+fn max_rows<T: Copy + PartialOrd, const WIDTH: usize>(
+    x: &[T],
+    [_, height, width]: [usize; 3],
+    [zs, ys, xs]: &[Vec<std::ops::Range<usize>>; 3],
+    base: usize,
+    map: &mut Vec<usize>,
+) {
+    for z in zs {
+        for y in ys {
+            for w in xs {
+                let mut best = base + (z.start * height + y.start) * width + w.start;
+                let mut maximum = x[best];
+                for plane in z.clone() {
+                    for row in y.clone() {
+                        let start = base + (plane * height + row) * width + w.start;
+                        let span = if WIDTH == 0 { w.len() } else { WIDTH };
+                        let strip = &x[start..start + span];
+                        for (col, &v) in strip.iter().enumerate() {
+                            // Finite ties keep the first column. An unordered
+                            // candidate replaces the winner only for a new NaN.
+                            if v > maximum || v.partial_cmp(&v).is_none() {
+                                maximum = v;
+                                best = start + col;
+                            }
+                        }
                     }
                 }
-                out[flat] = x[best];
-                edges[flat].push((best, 1.0));
-            } else {
-                out[flat] = indices.iter().map(|&i| x[i]).sum::<f64>() / window as f64;
-                edges[flat] = indices
-                    .into_iter()
-                    .map(|i| (i, 1.0 / window as f64))
-                    .collect();
+                map.push(best);
             }
         }
-        super::higher::linear_operation(input, out, os, edges)
+    }
+}
+
+impl Module for AdaptivePoolNd {
+    fn forward_with_state(
+        &self,
+        x: &Tensor,
+        _: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.forward(x)
+    }
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        self.compute(input, None)
     }
     fn parameters(&self) -> Vec<Tensor> {
         Vec::new()
     }
 }
+/// Adaptive pooling that preserves the input size on axes specified as `None`.
+/// Resolve dimensions at every forward, including for unbatched inputs.
+#[derive(Clone, Copy, Debug)]
+pub struct AdaptivePoolAxes<const D: usize> {
+    size: [Option<usize>; D],
+    maximum: bool,
+}
+
+impl<const D: usize> AdaptivePoolAxes<D> {
+    pub fn new(size: [Option<usize>; D], maximum: bool) -> Result<Self> {
+        if !(1..=3).contains(&D) || size.contains(&Some(0)) {
+            return Err(Error::InvalidShape(
+                "adaptive pool expects 1-3 positive or preserved axes".into(),
+            ));
+        }
+        Ok(Self { size, maximum })
+    }
+    /// Requested output sizes. None preserves the corresponding input axis.
+    pub fn output_size(&self) -> &[Option<usize>; D] {
+        &self.size
+    }
+
+    pub fn is_max(&self) -> bool {
+        self.maximum
+    }
+    /// Resolve preserved axes before selecting per-channel I64 offsets.
+    pub fn forward_with_indices(&self, input: &Tensor) -> Result<(Tensor, Tensor)> {
+        self.resolve(input)?.forward_with_indices(input)
+    }
+    fn resolve(&self, input: &Tensor) -> Result<AdaptivePoolNd> {
+        let shape = input.shape();
+        if shape.len() != D + 1 && shape.len() != D + 2 {
+            return Err(Error::InvalidShape(
+                "adaptive pool spatial rank mismatch".into(),
+            ));
+        }
+        let size: Vec<_> = self
+            .size
+            .iter()
+            .zip(&shape[shape.len() - D..])
+            .map(|(v, &n)| v.unwrap_or(n))
+            .collect();
+        AdaptivePoolNd::new(size, self.maximum)
+    }
+}
+impl<const D: usize> Module for AdaptivePoolAxes<D> {
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        self.resolve(input)?.forward(input)
+    }
+    fn parameters(&self) -> Vec<Tensor> {
+        Vec::new()
+    }
+    fn forward_with_state(
+        &self,
+        input: &Tensor,
+        _: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.forward(input)
+    }
+}
+
 macro_rules! adaptive_wrapper {
     ($name:ident,$max:expr,$d:expr) => {
         #[derive(Debug)]
@@ -954,6 +1012,9 @@ macro_rules! adaptive_wrapper {
                 &self.0.output_size
             }
 
+            pub fn with_axes(size: [Option<usize>; $d]) -> Result<AdaptivePoolAxes<$d>> {
+                AdaptivePoolAxes::new(size, $max)
+            }
             pub fn new(output_size: [usize; $d]) -> Result<Self> {
                 Ok(Self(AdaptivePoolNd::new(output_size.to_vec(), $max)?))
             }

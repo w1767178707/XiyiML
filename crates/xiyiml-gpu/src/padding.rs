@@ -53,15 +53,26 @@ impl GpuTensor {
             }
             axes.reverse();
         }
-        if axes.len() == 2
+        // Positive 3-D padding uses the same plane mapping. Its VJP
+        // sums depth, then height, then width, matching the staged path.
+        let volume = axes.len() == 3
+            && axes.iter().all(|(i, _)| *i >= output.len() - 3)
+            && padding.iter().all(|&n| n >= 0)
+            && (grad.is_none() || kind != 2 || padding.iter().all(|&n| n <= 4));
+        let plane = axes.len() == 2
             && axes.iter().all(|(i, _)| *i >= output.len() - 2)
-            && (grad.is_none() || kind != 2 || padding.iter().all(|&n| n <= 32))
-        {
+            && (grad.is_none() || kind != 2 || padding.iter().all(|&n| n <= 32));
+        if plane || volume {
             let vertical_first = axes[0].0 == output.len() - 2;
             axes.sort_by_key(|&(i, _)| i);
             let w = self.shape.len() - 1;
             let h = w - 1;
-            let (sy, sx) = (axes[0].1, axes[1].1);
+            let (sy, sx) = (axes[axes.len() - 2].1, axes[axes.len() - 1].1);
+            let (depth, layers, front) = if volume {
+                (self.shape[h - 1], output[h - 1], axes[0].1.left)
+            } else {
+                (0, 0, 0)
+            };
             let shape = if grad.is_some() { &self.shape } else { &output };
             let count = (gpu.bytes(shape)? / 4) as u32;
             let blocks = count.div_ceil(256);
@@ -80,6 +91,9 @@ impl GpuTensor {
                 sy.extent as u32,
                 sy.left as u32,
                 u32::from(vertical_first),
+                depth as u32,
+                layers as u32,
+                front as u32,
             ];
             let inputs: &[&Self] = match grad {
                 Some(g) => &[self, g],
@@ -90,7 +104,9 @@ impl GpuTensor {
                 gpu.record(|enc| {
                     gpu.dispatch(
                         enc,
-                        if grad.is_some() {
+                        if volume && grad.is_some() {
+                            &gpu.0.pad_volume_grad
+                        } else if grad.is_some() {
                             &gpu.0.pad_plane_grad
                         } else {
                             &gpu.0.pad_plane

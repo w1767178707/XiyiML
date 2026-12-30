@@ -2,8 +2,10 @@ use super::*;
 use std::cell::RefCell;
 use xiyiml::nn::{FractionalPoolOutput, Module};
 
-#[derive(Debug, Clone)]
-enum Spec {
+pub(crate) type HostStream = std::sync::Arc<std::sync::Mutex<xiyiml::random::Rng>>;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Spec {
     D2([usize; 2], FractionalPoolOutput<2>),
     D3([usize; 3], FractionalPoolOutput<3>),
 }
@@ -11,6 +13,7 @@ enum Spec {
 #[derive(Debug, Clone)]
 pub(super) struct Fractional<'a> {
     source: &'a dyn Module,
+    host: HostStream,
     config: Spec,
     stream: Buffer,
     saved: RefCell<Option<GpuFractionalPool>>,
@@ -18,20 +21,40 @@ pub(super) struct Fractional<'a> {
 
 impl<'a> Fractional<'a> {
     pub(super) fn lower(gpu: &Gpu, any: &'a dyn Any) -> Result<Option<Self>> {
-        let (config, source): (_, &dyn Module) =
+        let (config, source, host): (_, &dyn Module, _) =
             if let Some(l) = any.downcast_ref::<nn::FractionalMaxPool2d>() {
-                (Spec::D2(l.kernel_size(), l.output_spec()), l)
+                (
+                    Spec::D2(l.kernel_size(), l.output_spec()),
+                    l,
+                    l.shared_rng(),
+                )
             } else if let Some(l) = any.downcast_ref::<nn::FractionalMaxPool3d>() {
-                (Spec::D3(l.kernel_size(), l.output_spec()), l)
+                (
+                    Spec::D3(l.kernel_size(), l.output_spec()),
+                    l,
+                    l.shared_rng(),
+                )
             } else {
                 return Ok(None);
             };
         Ok(Some(Self {
             source,
+            host,
             config,
             stream: gpu.rng_stream(source)?,
             saved: RefCell::default(),
         }))
+    }
+
+    pub(super) fn layout(&self, input: &[usize]) -> Result<([u32; 24], Vec<usize>)> {
+        self.config.layout(input)
+    }
+
+    pub(super) fn packed(&self) -> (Spec, Buffer, HostStream) {
+        (self.config, self.stream.clone(), self.host.clone())
+    }
+    pub(super) fn stream(&self) -> &Buffer {
+        &self.stream
     }
 
     pub(super) fn checkpoint_stream(&self) -> (&Buffer, String) {
@@ -75,7 +98,16 @@ impl<'a> Fractional<'a> {
     }
 }
 
-enum Samples<'a> {
+impl Spec {
+    pub(crate) fn layout(self, input: &[usize]) -> Result<([u32; 24], Vec<usize>)> {
+        match self {
+            Spec::D2(k, o) => layout(input, k, o),
+            Spec::D3(k, o) => layout(input, k, o),
+        }
+    }
+}
+
+pub(crate) enum Samples<'a> {
     Stream(&'a Buffer),
     Fixed(&'a Tensor),
 }
@@ -93,18 +125,7 @@ pub struct GpuFractionalPool {
 impl GpuFractionalPool {
     /// Download plane-local native integer indices without F32 conversion.
     pub fn indices(&self) -> Result<Tensor> {
-        let t = &self.indices;
-        t.gpu.readback(
-            t.buffer.size(),
-            |enc, buf| enc.copy_buffer_to_buffer(&t.buffer, 0, buf, 0, t.buffer.size()),
-            |bytes| {
-                let values = bytemuck::try_cast_slice::<u8, u32>(bytes).map_err(backend)?;
-                Tensor::from_i64(
-                    values.iter().copied().map(i64::from).collect(),
-                    t.shape().to_vec(),
-                )
-            },
-        )
+        pool_indices(&self.indices)
     }
 
     pub fn backward(&self, dy: &GpuTensor) -> Result<GpuTensor> {
@@ -134,23 +155,20 @@ impl GpuFractionalPool {
     }
 }
 
-fn pool<const D: usize>(
-    x: &GpuTensor,
+fn layout<const D: usize>(
+    input: &[usize],
     kernel: [usize; D],
     output: FractionalPoolOutput<D>,
-    source: Samples<'_>,
-) -> Result<GpuFractionalPool> {
-    let gpu = &x.gpu;
-    if x.shape.len() != D + 1 && x.shape.len() != D + 2 {
+) -> Result<([u32; 24], Vec<usize>)> {
+    if input.len() != D + 1 && input.len() != D + 2 {
         return Err(Error::InvalidShape(
             "fractional pooling spatial rank mismatch".into(),
         ));
     }
-    let (prefix, spatial) = x.shape.split_at(x.shape.len() - D);
+    let (prefix, spatial) = input.split_at(input.len() - D);
     let size = output.dimensions(&spatial.try_into().unwrap(), &kernel)?;
     let mut shape = prefix.to_vec();
     shape.extend(size);
-    gpu.bytes(&shape)?;
     let mut p = [0; 24];
     p[..3].copy_from_slice(&dimensions(spatial, 1)?);
     p[4..7].copy_from_slice(&dimensions(&size, 1)?);
@@ -163,23 +181,22 @@ fn pool<const D: usize>(
     let planes = prefix.iter().product::<usize>();
     p[15] = planes as u32;
     p[20..23].fill(1);
+    Ok((p, shape))
+}
+
+fn pool<const D: usize>(
+    x: &GpuTensor,
+    kernel: [usize; D],
+    output: FractionalPoolOutput<D>,
+    source: Samples<'_>,
+) -> Result<GpuFractionalPool> {
+    let gpu = &x.gpu;
+    let (p, shape) = layout(x.shape(), kernel, output)?;
+    gpu.bytes(&shape)?;
+    let planes = p[15] as usize;
     let samples = match source {
         Samples::Stream(_) => gpu.allocate(&[planes, D])?,
-        Samples::Fixed(t) => {
-            let channels = *prefix.last().unwrap();
-            let shape = t.shape();
-            if shape.len() != 3
-                || shape[0] < planes / channels
-                || shape[1] != channels
-                || shape[2] != D
-                || !t.cpu_read(|v| v.iter().all(|x| (0.0..1.0).contains(x)), |_| false)?
-            {
-                return Err(invalid(
-                    "fractional pooling needs F32 samples in [0,1) shaped [N>=batch,C,rank]",
-                ));
-            }
-            gpu.upload(t)?
-        }
+        Samples::Fixed(t) => upload_samples(gpu, x.shape(), planes, D, t)?,
     };
     let output = gpu.allocate(&shape)?;
     let indices = gpu.allocate(&shape)?;
@@ -243,4 +260,40 @@ impl Gpu {
             Samples::Fixed(samples),
         )
     }
+}
+
+pub(crate) fn pool_indices(t: &GpuTensor) -> Result<Tensor> {
+    t.gpu.readback(
+        t.buffer.size(),
+        |enc, buf| enc.copy_buffer_to_buffer(&t.buffer, 0, buf, 0, t.buffer.size()),
+        |bytes| {
+            let values = bytemuck::try_cast_slice::<u8, u32>(bytes).map_err(backend)?;
+            Tensor::from_i64(
+                values.iter().copied().map(i64::from).collect(),
+                t.shape().to_vec(),
+            )
+        },
+    )
+}
+
+pub(crate) fn upload_samples(
+    gpu: &Gpu,
+    input: &[usize],
+    planes: usize,
+    rank: usize,
+    t: &Tensor,
+) -> Result<GpuTensor> {
+    let channels = input[input.len() - rank - 1];
+    let shape = t.shape();
+    if shape.len() != 3
+        || shape[0] < planes / channels
+        || shape[1] != channels
+        || shape[2] != rank
+        || !t.cpu_read(|v| v.iter().all(|x| (0.0..1.0).contains(x)), |_| false)?
+    {
+        return Err(invalid(
+            "fractional pooling needs F32 samples in [0,1) shaped [N>=batch,C,rank]",
+        ));
+    }
+    gpu.upload(t)
 }

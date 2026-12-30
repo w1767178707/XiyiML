@@ -1,24 +1,28 @@
-# XiyiML (希夷) v0.1.6-alpha
+# XiyiML (希夷) v0.1.7-alpha
 
-[简体中文](README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.6-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.6-alpha) · [API](https://docs.rs/xiyiml/0.1.6-alpha/xiyiml/)
+[简体中文](https://github.com/w1767178707/XiyiML/blob/v0.1.7-alpha/README.md) · **English** · [Project homepage](https://w1767178707.github.io/XiyiML/en/) · [Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.7-alpha) · [crates.io](https://crates.io/crates/xiyiml/0.1.7-alpha) · [API](https://docs.rs/xiyiml/0.1.7-alpha/xiyiml/)
 
 XiyiML is a Rust framework for research with artificial neural networks (ANNs) and spiking neural networks (SNNs). Both use the same tensors, automatic differentiation, training interfaces and SafeTensors weight files. The default CPU library has no third-party crate dependencies and forbids `unsafe` code.
 
-**v0.1.6-alpha** supports training multicompartment Hodgkin–Huxley (HH) neurons on CPU and Vulkan GPU. Custom models can reuse subgraphs with multiple inputs and outputs and differentiate with respect to inputs and parameters together. The CPU library on crates.io includes HH. For the Vulkan extension, download the full source from [GitHub Releases](https://github.com/w1767178707/XiyiML/releases/tag/v0.1.6-alpha).
+**New in v0.1.7-alpha** Choose a Vulkan GPU by its capabilities, pause a spiking simulation between blocks, or let individual samples finish at different steps. This release also corrects integration, reset and gradient calculations for continuous-time Izhikevich neurons on GPUs with F64 support.
+
+The [CPU library on crates.io](https://crates.io/crates/xiyiml/0.1.7-alpha) includes multicompartment Hodgkin–Huxley (HH) neurons. Get the [full source](https://github.com/w1767178707/XiyiML/releases/download/v0.1.7-alpha/xiyiml-0.1.7-alpha-source.zip) for the Vulkan extension, CLI and GPU examples.
 
 | Goal | Where to start |
 | --- | --- |
 | Train your first model | Follow the offline denoising example below using bundled handwritten digits |
-| Inspect weights or create a project | Use the Windows or Linux command-line tool (CLI) |
+| Inspect weights or create a project | Try the [digit classifier](https://github.com/w1767178707/XiyiML/blob/v0.1.7-alpha/tutorials/semeion/README.en.md) or [clothing classifier](https://github.com/w1767178707/XiyiML/blob/v0.1.7-alpha/tutorials/fashion-mnist/README.en.md) with the Windows or Linux CLI |
 | Define a network in Rust | [CPU operators](docs/ann-operators.md) · [Spiking networks](docs/snn.md) · [Datasets](docs/datasets.md) |
 | Train a custom model on CPU and GPU | [Multiple inputs, outputs and gradients](docs/portable-training.md) · [Spiking models](docs/snn-gpu-graphs.md) · [Device limits](docs/gpu-coverage.md) |
 | Fit a multicompartment HH model | [Morphology and synapses](docs/snn.md#hh-cable) · [Fit voltage traces on CPU or GPU](docs/gpu.md#hh-cable-training) |
-| Transfer a model or resume training | [PyTorch graph exchange](docs/graph-exchange.md) · [GPU checkpoints](docs/gpu-resume.md) |
+| Run a custom spiking neuron | [Rust callbacks and device loops](docs/snn-flex-callback.md) · [Compact F16 and BF16 training](docs/gpu-precision.md) · [Check recorded device outputs](docs/snn-hardware.md#逐帧核对外部设备输出) |
+| Work with GPU tensors | [Async readback](docs/portable-training.md#分开提交计算和读取结果) · [Dynamic windows](docs/portable-training.md#按设备张量决定多轴窗口) · [Verify training hardware](docs/distributed-training.md#在部署机器上验证训练) |
+| Transfer a model or resume training | [PyTorch graph exchange](docs/graph-exchange.md) · [ONNX exchange](docs/graph-exchange.md#双向转换-onnx) · [GPU checkpoints](docs/gpu-resume.md) |
 | Detect objects in your own photo | [YOLO26-XiyiML](https://github.com/w1767178707/YOLO26-XiyiML) · [Instructions and sample predictions](#application-example) |
 
 ## 1. Train your first model
 
-Download the [example project](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-examples.zip) for this tutorial, or the [full source](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha-source.zip) for all examples, the CLI and the optional GPU module. Verify the archive with `SHA256SUMS` from the same release, then open a terminal in the extracted folder containing `Cargo.toml`.
+Download the [example project](https://github.com/w1767178707/XiyiML/releases/download/v0.1.7-alpha/xiyiml-0.1.7-alpha-examples.zip) for this tutorial, or the [full source](https://github.com/w1767178707/XiyiML/releases/download/v0.1.7-alpha/xiyiml-0.1.7-alpha-source.zip) for all examples, the CLI and the optional GPU module. Verify the archive with `SHA256SUMS` from the same release, then open a terminal in the extracted folder containing `Cargo.toml`.
 
 Install [rustup](https://rustup.rs/) and a system linker. On Windows, install the [MSVC build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the Windows SDK. On Ubuntu, install `gcc` and `libc6-dev`. The initial toolchain installation needs an internet connection.
 
@@ -67,7 +71,7 @@ A prebuilt executable is sufficient for the built-in demo and weight inspection.
 | Distribution | Instructions |
 | --- | --- |
 | Windows x86-64 | Run the MSI installer or extract the portable ZIP. The default installation path is `%LOCALAPPDATA%\Programs\XiyiML\xiyiml.exe` |
-| Debian / Ubuntu x86-64 | Run `sudo apt install ./xiyiml_0.1.6.alpha-1_amd64.deb` from the download directory |
+| Debian / Ubuntu x86-64 | Run `sudo apt install ./xiyiml_0.1.7.alpha-1_amd64.deb` from the download directory |
 | Portable Linux x86-64 | Extract `-linux-x86_64.tar.gz` and run `./xiyiml --version` from the extracted directory |
 | Full source | Run the command below from the source root to build the CLI and check its version |
 
@@ -118,13 +122,13 @@ You can also edit a single Rust file. These commands create the model source, co
 
 ## 4. Use XiyiML in an existing Rust application
 
-Run `cargo add xiyiml@=0.1.6-alpha` in your Rust project to use the CPU library from crates.io. The [`.crate` on GitHub](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-0.1.6-alpha.crate) contains the same standalone CPU package for offline use.
+Run `cargo add xiyiml@=0.1.7-alpha` in your Rust project to use the CPU library from crates.io. The [`.crate` on GitHub](https://github.com/w1767178707/XiyiML/releases/download/v0.1.7-alpha/xiyiml-0.1.7-alpha.crate) contains the same standalone CPU package for offline use.
 
 For a local dependency, extract the full source archive or the standalone `.crate` next to your application directory. Merge the dependency below into your application’s `Cargo.toml` and adjust the path as needed.
 
 ```toml
 [dependencies]
-xiyiml = { path = "../xiyiml-0.1.6-alpha", version = "=0.1.6-alpha" }
+xiyiml = { path = "../xiyiml-0.1.7-alpha", version = "=0.1.7-alpha" }
 ```
 
 Copy `demo.safetensors` from section 2 into the application root and create `examples/predict.rs`. Parameter names, shapes and data types must match the saved weights.
@@ -189,7 +193,9 @@ cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.t
 
 The `placement` example uses `model.on(device)?` with the same F32 parameters and inputs in both runs. The first run selects CPU. The `--gpu` flag selects Vulkan for the second run.
 
-The [fit_cable example](crates/xiyiml-gpu/examples/fit_cable.rs) fits synthetic voltage traces for two neurons connected by a synapse. Run it with `cpu` first, then replace `cpu` with `gpu` to use Vulkan. Add `--implicit` for the fully implicit solver or `--geometry` to train morphology parameters.
+To choose a device, inspect `Gpu::adapter_profiles()?` before creating a context. `Gpu::new()?` tries discrete GPUs first. For double precision, use `Gpu::select_adapter(|p| p.shader_f64)?`. The same F32 API works across compatible Vulkan devices. Check [driver requirements](docs/gpu.md) and [test your hardware](docs/distributed-training.md#在部署机器上验证训练) before choosing a precision mode.
+
+The [fit_cable example](https://github.com/w1767178707/XiyiML/blob/v0.1.7-alpha/crates/xiyiml-gpu/examples/fit_cable.rs) fits synthetic voltage traces for two neurons connected by a synapse. Run it with `cpu` first, then replace `cpu` with `gpu` to use Vulkan. Add `--implicit` for the fully implicit solver or `--geometry` to train morphology parameters.
 
 ```sh
 cargo run --release --locked --offline --manifest-path crates/xiyiml-gpu/Cargo.toml --example fit_cable -- cpu
@@ -210,6 +216,7 @@ For **custom layers and higher derivatives**, use `GpuRegistry::register_graph` 
 On an F32 `Accelerated` model, call `supports_training()` to check training support. Unsupported layers cause a binding error. If you explicitly select `hybrid`, graphs containing CPU layers support inference only. Call `sync_to_cpu()?` before reusing the original CPU model after training. See the [GPU guide](docs/gpu.md).
 
 - [Spiking graphs](docs/snn-gpu-graphs.md) support trainable spiking cross-attention. Online training through time (OTTT) can update per frame or sum frame gradients with `step_accumulated` for one SGD update. [Checkpoints](docs/gpu-resume.md) preserve voltages, traces and locked dropout masks.
+- For variable-length inference, `bind_masked_loop` retains the stop mask between calls to `advance()`. The host schedules blocks. When several outputs change shape, [resolve their dimensions together](docs/snn-flex-callback.md#按设备给出的秩和轴长精确分配) before allocating the final buffers.
 - [Distributed training](docs/distributed-training.md) supports microbatches and optimizer sharding. Communication runs through the host, and each GPU holds a full model replica. Autoregressive inference can use a fixed-capacity [KV cache](docs/gpu-decode.md).
 
 ## 7. Reproduce real-data tasks
@@ -228,7 +235,7 @@ Use an empty output directory for each training run. The scripts write `runs/fir
 
 ### Run individual examples
 
-Use `--prepare-only` above to prepare the data. You can skip that step for `denoise` in section 1 and `semeion` below, which use bundled data. For full Fashion-MNIST, you can also [download the IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-fashion-mnist-idx.zip) and extract it to `data/fashion`.
+Use `--prepare-only` above to prepare the data. You can skip that step for `denoise` in section 1 and `semeion` below, which use bundled data. For full Fashion-MNIST, you can also [download the IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.7-alpha/xiyiml-fashion-mnist-idx.zip) and extract it to `data/fashion`.
 
 ```sh
 cargo run --release --locked --offline --example real_vision -- cnn train data runs/cnn.safetensors
@@ -278,3 +285,5 @@ cargo doc --locked --offline --no-deps --open
 ## License
 
 The framework code uses Apache License 2.0. SEMEION data uses CC BY 4.0 and Fashion-MNIST data uses the MIT license. See the [license](LICENSE) and the source and attribution notices in `datasets/`.
+
+[简体中文](README.md) · **English**

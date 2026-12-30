@@ -142,7 +142,7 @@ pub fn hardtanh_(input: &mut Tensor, min: f64, max: f64) -> Result<()> {
                 v.max(min).min(max)
             }
         },
-        |v| !(v <= min || v >= max),
+        |v| v > min && v < max,
     )
 }
 
@@ -172,9 +172,12 @@ pub fn elu_(input: &mut Tensor, alpha: f64) -> Result<()> {
         let y = result.data();
         let slopes: Vec<_> = y
             .iter()
-            .map(|&v| if v <= 0. { v + alpha } else { 1. })
+            .map(|&v| if v > 0. { 1. } else { v + alpha })
             .collect();
-        let negative = Tensor::from_bool(y.iter().map(|&v| v <= 0.).collect(), x.shape())?;
+        let negative = Tensor::from_bool(
+            y.iter().map(|&v| v <= 0. || v.is_nan()).collect(),
+            x.shape(),
+        )?;
         let saved = x.clone();
         Ok(
             Tensor::operation_with_dtype(y, x.shape(), x.dtype(), vec![x.clone()], move |g| {
@@ -242,4 +245,16 @@ pub fn rrelu_(
     })?;
     *rng = next;
     Ok(())
+}
+
+/// Scaled exponential linear unit using the same storage and alias checks as ELU.
+pub fn selu_(input: &mut Tensor) -> Result<()> {
+    floating(input)?;
+    input.inplace_update(super::selu)
+}
+
+/// Continuous exponential linear unit in place.
+pub fn celu_(input: &mut Tensor, alpha: f64) -> Result<()> {
+    floating(input)?;
+    input.inplace_update(|x| super::celu(x, alpha))
 }

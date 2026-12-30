@@ -1,4 +1,6 @@
 use super::*;
+mod packed_spike;
+pub use packed_spike::GpuSpikeConv;
 use xiyiml::nn::{Conv2d, Conv2dConfig, ConvNd, ConvNdConfig, MaxPool2d};
 
 /// A device snapshot of an ordinary or transposed spatial convolution.
@@ -61,6 +63,17 @@ impl GpuConv2d {
         };
         conv.validate(&conv.weight.gpu)?;
         Ok(conv)
+    }
+
+    // Mixed precision spatial kernels round the unbiased convolution before
+    // adding bias, so move just the ephemeral device view's bias to its epilogue.
+    pub(crate) fn take_bias(&mut self) -> Option<GpuTensor> {
+        let bias = self.bias.take()?;
+        self.config.bias = false;
+        if let Some(nd) = self.nd.as_mut() {
+            Arc::make_mut(nd).bias = false;
+        }
+        Some(bias)
     }
 
     /// The logical channel counts and normalized height/width window.
@@ -126,29 +139,32 @@ impl GpuConv2d {
     }
 
     fn layout(&self, x: &GpuTensor) -> Result<Layout> {
+        self.weight.gpu.check(x)?;
+        self.layout_shape(x.shape())
+    }
+
+    fn layout_shape(&self, x: &[usize]) -> Result<Layout> {
         let gpu = &self.weight.gpu;
-        gpu.check(x)?;
         self.validate(gpu)?;
-        let rank = x.shape().len();
+        let rank = x.len();
         if !(rank == self.rank + 2 || (self.nd.is_some() && rank == self.rank + 1))
-            || x.shape()[rank - 1 - self.rank] != self.config.in_channels
+            || x[rank - 1 - self.rank] != self.config.in_channels
         {
             return Err(Error::InvalidShape(
                 "convolution input rank or channels do not match".into(),
             ));
         }
-        let expanded;
+        let mut expanded;
         let input = if self.rank == 1 {
-            let mut shape = x.shape().to_vec();
-            shape.insert(rank - 1, 1);
-            expanded = x.reshape(&shape)?;
-            &expanded
+            expanded = x.to_vec();
+            expanded.insert(rank - 1, 1);
+            &expanded[..]
         } else {
             x
         };
         let mut layout = Layout::new(
             gpu,
-            input.shape(),
+            input,
             self.config,
             None,
             0,
@@ -291,10 +307,29 @@ impl GpuConv2d {
         need_weight: bool,
         need_bias: bool,
     ) -> Result<(Option<GpuTensor>, Option<GpuTensor>, Option<GpuTensor>)> {
+        let layout = self.layout(x)?;
+        self.adjoints(
+            layout,
+            x.shape(),
+            &x.buffer,
+            None,
+            grad_output,
+            [need_input, need_weight, need_bias],
+        )
+    }
+
+    fn adjoints(
+        &self,
+        mut layout: Layout,
+        shape: &[usize],
+        x: &Buffer,
+        frame: Option<u32>,
+        grad_output: &GpuTensor,
+        [need_input, need_weight, need_bias]: [bool; 3],
+    ) -> Result<(Option<GpuTensor>, Option<GpuTensor>, Option<GpuTensor>)> {
         let gpu = &self.weight.gpu;
-        let mut layout = self.layout(x)?;
         layout.check_seed(gpu, grad_output)?;
-        let grad_input = need_input.then(|| gpu.allocate(x.shape())).transpose()?;
+        let grad_input = need_input.then(|| gpu.allocate(shape)).transpose()?;
         let grad_weight = need_weight
             .then(|| gpu.allocate(self.weight.shape()))
             .transpose()?;
@@ -307,7 +342,7 @@ impl GpuConv2d {
         let transpose = self.output_padding.is_some();
         layout.params[18] = 0;
         layout.params[19] = if transpose { 2 } else { 0 };
-        let p = gpu.init(&layout.params, Usage::UNIFORM);
+        let p = gpu.uniform(&layout.params);
         gpu.record(|enc| {
             if let Some(dx) = &grad_input {
                 let (kernel, groups) = layout.kernel(dx, !transpose);
@@ -325,25 +360,29 @@ impl GpuConv2d {
                 .encode(enc);
             }
             if let Some(dw) = &grad_weight {
-                let (kernel, groups) = if self.rank == 3 {
-                    (13, elements(dw))
-                } else if layout.same3() {
-                    (9, elements(dw) / 3)
+                let dy = &*grad_output.buffer;
+                let (a, b) = if transpose { (dy, x) } else { (x, dy) };
+                if let Some(width) = frame {
+                    let mut cfg = layout.params;
+                    cfg[17] = width;
+                    gpu.dispatch(
+                        enc,
+                        packed_spike::weight_kernel(gpu, self.rank)?,
+                        &cfg,
+                        &[&dw.buffer, a, b],
+                        grid(elements(dw)),
+                    )?;
                 } else {
-                    (3, elements(dw))
-                };
-                let (a, b) = if transpose {
-                    (grad_output, x)
-                } else {
-                    (x, grad_output)
-                };
-                gpu.bind(
-                    &gpu.0.vision[kernel],
-                    &p,
-                    &[&dw.buffer, &a.buffer, &b.buffer],
-                    grid(groups),
-                )?
-                .encode(enc);
+                    let (kernel, groups) = if self.rank == 3 {
+                        (13, elements(dw))
+                    } else if layout.same3() {
+                        (9, elements(dw) / 3)
+                    } else {
+                        (3, elements(dw))
+                    };
+                    gpu.bind(&gpu.0.vision[kernel], &p, &[&dw.buffer, a, b], grid(groups))?
+                        .encode(enc);
+                }
             }
             if let Some(db) = &grad_bias {
                 gpu.bind(
@@ -757,15 +796,21 @@ impl Gpu {
         } else {
             &layout.output
         })?;
+        let partition = op.adaptive.is_none()
+            && op.kernel == [2; 2]
+            && op.stride == [2; 2]
+            && op.padding == [0; 2]
+            && layout.params[2].is_multiple_of(2)
+            && layout.params[3].is_multiple_of(2);
         let save_indices = op.kind & 1 != 0 && dy.is_some();
         if save_indices {
             layout.params[19] |= 8;
         }
-        let p = self.init(&layout.params, Usage::UNIFORM);
+        let p = self.uniform(&layout.params);
         self.record(|enc| {
             let forward = |enc: &mut CommandEncoder, dest: &GpuTensor| -> Result<()> {
                 self.bind(
-                    &self.0.vision[5],
+                    &self.0.vision[if partition { 19 } else { 5 }],
                     &p,
                     &[&dest.buffer, &x.buffer],
                     grid(elements(dest).div_ceil(128)),
@@ -774,14 +819,7 @@ impl Gpu {
                 Ok(())
             };
             if let Some(dy) = dy {
-                if save_indices
-                    && op.adaptive.is_none()
-                    && op.kernel == [2; 2]
-                    && op.stride == [2; 2]
-                    && op.padding == [0; 2]
-                    && layout.params[2].is_multiple_of(2)
-                    && layout.params[3].is_multiple_of(2)
-                {
+                if partition {
                     self.bind(
                         &self.0.vision[10],
                         &p,

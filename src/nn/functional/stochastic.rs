@@ -56,33 +56,36 @@ fn inverted(
 
 /// Drop full channels of a `[C,L]` or `[N,C,L]` input.
 pub fn dropout1d(x: &Tensor, p: f64, training: bool, rng: &mut Rng) -> Result<Tensor> {
-    if !(2..=3).contains(&x.ndim()) {
-        return Err(Error::InvalidShape(
-            "dropout1d expects [C,L] or [N,C,L]".into(),
-        ));
-    }
-    inverted(x, p, training, x.ndim() - 1, rng)
+    inverted(
+        x,
+        p,
+        training,
+        crate::nn::Dropout1d::mask_axes(x.ndim())?,
+        rng,
+    )
 }
 
 /// Drop full channels of `[N,C,H,W]`. For rank three, PyTorch's historical
 /// Dropout2d convention interprets the axes as `[N,C,L]`.
 pub fn dropout2d(x: &Tensor, p: f64, training: bool, rng: &mut Rng) -> Result<Tensor> {
-    if !(3..=4).contains(&x.ndim()) {
-        return Err(Error::InvalidShape(
-            "dropout2d expects [N,C,L] or [N,C,H,W]".into(),
-        ));
-    }
-    inverted(x, p, training, 2, rng)
+    inverted(
+        x,
+        p,
+        training,
+        crate::nn::Dropout2d::mask_axes(x.ndim())?,
+        rng,
+    )
 }
 
 /// Drop independent channels for `[C,D,H,W]` or `[N,C,D,H,W]`.
 pub fn dropout3d(x: &Tensor, p: f64, training: bool, rng: &mut Rng) -> Result<Tensor> {
-    if !(4..=5).contains(&x.ndim()) {
-        return Err(Error::InvalidShape(
-            "dropout3d expects [C,D,H,W] or [N,C,D,H,W]".into(),
-        ));
-    }
-    inverted(x, p, training, x.ndim() - 3, rng)
+    inverted(
+        x,
+        p,
+        training,
+        crate::nn::Dropout3d::mask_axes(x.ndim())?,
+        rng,
+    )
 }
 
 /// SELU dropout with a separate draw for each element.
@@ -118,11 +121,19 @@ fn alpha(x: &Tensor, p: f64, training: bool, feature: bool, rng: &mut Rng) -> Re
     let bias = -scale * alpha * p;
     let mut next = rng.clone();
     let count = super::super::checked_elements(&shape)?;
-    let mask = (0..count)
-        .map(|_| f64::from(next.uniform() < keep))
-        .collect();
-    let mask = Tensor::new_with_dtype(mask, shape, x.dtype())?;
-    let dropped = mask.neg()?.add_scalar(1.0)?.scale(alpha)?;
+    // Both constants come from the same draw. Avoid three separate
+    // tensor operations while preserving the mask's dtype and signed zero.
+    let (mask, dropped) = (0..count)
+        .map(|_| {
+            if next.uniform() < keep {
+                (1., -0.)
+            } else {
+                (0., alpha)
+            }
+        })
+        .unzip();
+    let mask = Tensor::new_with_dtype(mask, shape.clone(), x.dtype())?;
+    let dropped = Tensor::new_with_dtype(dropped, shape, x.dtype())?;
     let y = x
         .mul(&mask)?
         .add(&dropped)?

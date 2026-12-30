@@ -1,6 +1,61 @@
 use super::{CpuProcessGroup, RankSchedule, TrainingPlan, agree, invalid};
 use crate::Result;
-use std::{net::TcpListener, thread, time::Duration};
+use std::{
+    net::{SocketAddr, TcpListener},
+    thread,
+    time::Duration,
+};
+
+/// One independently launched rank. Use a specific IPv4 or IPv6 address,
+/// not a wildcard listener. Non-loopback communication is always opt-in.
+#[derive(Clone, Copy, Debug)]
+pub struct TcpRank {
+    pub coordinator: SocketAddr,
+    pub rank: usize,
+    pub world_size: usize,
+}
+impl TcpRank {
+    /// Read MASTER_ADDR, MASTER_PORT, RANK and WORLD_SIZE.
+    pub fn from_env() -> Result<Self> {
+        fn field<T: std::str::FromStr>(key: &str) -> Result<T> {
+            std::env::var(key)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| invalid(&format!("missing or invalid {key}")))
+        }
+        let rank = Self {
+            coordinator: SocketAddr::new(field("MASTER_ADDR")?, field("MASTER_PORT")?),
+            rank: field("RANK")?,
+            world_size: field("WORLD_SIZE")?,
+        };
+        rank.validate()?;
+        Ok(rank)
+    }
+
+    fn validate(self) -> Result<()> {
+        if self.rank >= self.world_size
+            || self.coordinator.port() == 0
+            || self.coordinator.ip().is_unspecified()
+            || self.coordinator.ip().is_multicast()
+        {
+            return Err(invalid(
+                "expected a specific coordinator IP, nonzero port and rank < world size",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn connect(self, timeout: Duration) -> Result<CpuProcessGroup> {
+        self.validate()?;
+        CpuProcessGroup::connect(self.coordinator, self.rank, self.world_size, timeout)
+    }
+
+    /// Plain TCP, for an explicitly trusted network or authenticated tunnel.
+    pub fn connect_trusted(self, timeout: Duration) -> Result<CpuProcessGroup> {
+        self.validate()?;
+        CpuProcessGroup::connect_trusted(self.coordinator, self.rank, self.world_size, timeout)
+    }
+}
 
 /// Run a team with an ephemeral loopback rendezvous. Each rank creates its own
 /// tensors and model. Results are returned in rank order after all ranks exit.

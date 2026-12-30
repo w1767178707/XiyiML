@@ -1,5 +1,6 @@
 //! Training checkpoints use XiyiML's atomic named tensor writer. The host
 //! module need not be synchronized, even for a graph with shared layers.
+use super::ema::EmaBinding;
 use super::*;
 use mlp::AdamState;
 use std::{collections::BTreeMap, path::Path};
@@ -25,13 +26,13 @@ pub struct GpuTrainingState {
     pub ema: Option<GpuEma>,
 }
 
-type Records = BTreeMap<String, Tensor>;
+pub(crate) type Records = BTreeMap<String, Tensor>;
 pub(crate) type Extras = Vec<(String, Tensor)>;
 
 // The named tensor encoder sorts the records, checks duplicate names and
 // preserves the dtype and exact values. The checksum detects accidental
 // corruption of the optional section, including in SafeTensors files.
-fn extras_checksum(extras: &[(String, Tensor)]) -> Result<i64> {
+pub(crate) fn records_checksum(extras: &[(String, Tensor)]) -> Result<i64> {
     let bytes = encode_named_tensors(extras)?;
     Ok(bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
@@ -48,18 +49,18 @@ pub(crate) fn no_extras(extras: Extras) -> Result<()> {
     }
 }
 
-fn take(records: &mut Records, key: &str) -> Result<Tensor> {
+pub(crate) fn take(records: &mut Records, key: &str) -> Result<Tensor> {
     records
         .remove(key)
         .ok_or_else(|| invalid(format!("missing checkpoint entry {key}")))
 }
 
-fn integers(values: Vec<i64>) -> Result<Tensor> {
+pub(crate) fn integers(values: Vec<i64>) -> Result<Tensor> {
     let n = values.len();
     Tensor::from_i64(values, vec![n])
 }
 
-fn read_ints<const N: usize>(records: &mut Records, key: &str) -> Result<[i64; N]> {
+pub(crate) fn read_ints<const N: usize>(records: &mut Records, key: &str) -> Result<[i64; N]> {
     let value = take(records, key)?;
     if value.shape() != [N] {
         return Err(invalid(format!("invalid checkpoint shape for {key}")));
@@ -71,15 +72,15 @@ fn read_ints<const N: usize>(records: &mut Records, key: &str) -> Result<[i64; N
 }
 
 impl GpuTrainingState {
-    fn encode(
+    pub(crate) fn encode(
         &self,
         records: &mut Records,
-        model: Option<&Accelerated<'_>>,
+        model: Option<&dyn EmaBinding>,
         adam: bool,
         extras: &[(String, Tensor)],
     ) -> Result<()> {
         if !extras.is_empty() {
-            let checksum = extras_checksum(extras)?;
+            let checksum = records_checksum(extras)?;
             records.insert(
                 "gpu/extras".into(),
                 integers(vec![extras.len() as i64, checksum])?,
@@ -119,8 +120,8 @@ impl GpuTrainingState {
             );
         }
         if let Some(ema) = &self.ema {
-            let model = model.ok_or_else(|| invalid("EMA requires an Accelerated model"))?;
-            ema.check_binding(model)?;
+            let model = model.ok_or_else(|| invalid("missing device EMA binding"))?;
+            model.validate_ema(ema)?;
             for (name, tensor) in ema.to_cpu()?.state_dict()? {
                 records.insert(format!("ema/{name}"), tensor);
             }
@@ -128,9 +129,9 @@ impl GpuTrainingState {
         Ok(())
     }
 
-    fn decode<T>(
+    pub(crate) fn decode<T>(
         records: &mut Records,
-        model: Option<&Accelerated<'_>>,
+        model: Option<&dyn EmaBinding>,
         adam: bool,
         check: impl FnOnce(Extras) -> Result<T>,
     ) -> Result<(Self, T)> {
@@ -153,9 +154,17 @@ impl GpuTrainingState {
                     true
                 }
             });
-            if count <= 0 || count != extras.len() as i64 || checksum != extras_checksum(&extras)? {
+            if count <= 0 || count != extras.len() as i64 || checksum != records_checksum(&extras)?
+            {
                 return Err(invalid("invalid GPU checkpoint extra state"));
             }
+        }
+        if adam
+            && let Some(config) = records.get("adam/config")
+            && let Some(expected) = crate::runner::resume::scheduled_rate(&extras)?
+            && (config.shape() != [7] || config.data()[0] != expected)
+        {
+            return Err(invalid("saved scheduler and GPU Adam rates differ"));
         }
         let checked = check(extras)?;
         let rng = if rng == 1 {
@@ -190,7 +199,7 @@ impl GpuTrainingState {
             None
         };
         let ema = if ema == 1 {
-            let model = model.ok_or_else(|| invalid("EMA requires an Accelerated model"))?;
+            let model = model.ok_or_else(|| invalid("missing device EMA binding"))?;
             let mut state = Vec::new();
             records.retain(|key, tensor| {
                 if let Some(name) = key.strip_prefix("ema/") {
@@ -200,10 +209,7 @@ impl GpuTrainingState {
                     true
                 }
             });
-            Some(GpuEma::from_cpu(
-                model,
-                ModelAverager::from_state_dict(state)?,
-            )?)
+            Some(model.restore_ema(ModelAverager::from_state_dict(state)?)?)
         } else {
             None
         };
@@ -220,11 +226,10 @@ impl GpuTrainingState {
     }
 }
 
-fn encode_adam(records: &mut Records, state: &AdamState) -> Result<()> {
-    let c = state.config();
+pub(crate) fn encode_adam(records: &mut Records, c: &AdamConfig, steps: u64) -> Result<()> {
     records.insert(
         "adam/steps".into(),
-        integers(vec![state.steps as u32 as i64, (state.steps >> 32) as i64])?,
+        integers(vec![steps as u32 as i64, (steps >> 32) as i64])?,
     );
     records.insert(
         "adam/config".into(),
@@ -244,7 +249,7 @@ fn encode_adam(records: &mut Records, state: &AdamState) -> Result<()> {
     Ok(())
 }
 
-fn decode_adam(records: &mut Records) -> Result<(AdamConfig, u64)> {
+pub(crate) fn decode_adam(records: &mut Records) -> Result<(AdamConfig, u64)> {
     let [lo, hi] = read_ints(records, "adam/steps")?;
     if [lo, hi]
         .iter()
@@ -348,12 +353,12 @@ impl Layout {
                 );
             }
         }
-        let mut flags = vec![i64::from(net.source.is_training())];
+        let mut flags = vec![i64::from(net.is_training())];
         let trainable = layout
             .trainable
             .iter()
             .collect::<std::collections::BTreeSet<_>>();
-        for (i, (paths, slot)) in ema::slots(net)?.into_iter().enumerate() {
+        for (i, (paths, slot)) in ema::registered_slots(net)?.into_iter().enumerate() {
             flags.push(i64::from(trainable.contains(&paths[0])));
             for alias in &paths[1..] {
                 layout
@@ -374,6 +379,8 @@ impl Layout {
             for (i, op) in ops.iter().enumerate() {
                 let stream = match op {
                     Kernel::Dropout(d) => Some(d.checkpoint_stream()),
+                    Kernel::Coding(c) => c.checkpoint_stream(),
+                    Kernel::Recurrent(layer) => layer.op.checkpoint_stream(),
                     Kernel::RRelu(r) => Some(r.checkpoint_stream()),
                     Kernel::PoolNd(p) => p.checkpoint_stream(),
                     _ => None,
@@ -390,6 +397,10 @@ impl Layout {
                     }
                 }
             }
+        }
+        // Standalone Poisson/dropout graphs may own only an RNG stream.
+        if layout.slots.is_empty() && layout.streams.is_empty() {
+            return Err(invalid("GPU checkpoint requires tensors or RNG state"));
         }
         Ok(layout)
     }
@@ -467,9 +478,14 @@ impl Layout {
         extras: &[(String, Tensor)],
     ) -> Result<()> {
         let mut records = Records::new();
-        state.encode(&mut records, model, adam.is_some(), extras)?;
+        state.encode(
+            &mut records,
+            model.map(|m| m as &dyn EmaBinding),
+            adam.is_some(),
+            extras,
+        )?;
         if let Some(adam) = adam {
-            encode_adam(&mut records, adam)?;
+            encode_adam(&mut records, adam.config(), adam.steps)?;
             self.add_moments(adam)?;
         }
         let refs = self
@@ -548,7 +564,7 @@ impl Layout {
     }
 }
 
-fn read(path: &Path) -> Result<Records> {
+pub(crate) fn read(path: &Path) -> Result<Records> {
     if SEGMENT.with_borrow(Option::is_some) {
         return Err(invalid("restore a checkpoint outside command capture"));
     }
@@ -588,7 +604,7 @@ impl Accelerated<'_> {
         self.load_checkpoint_checked(path, Ok)
     }
 
-    pub(in crate::accelerate) fn load_checkpoint_checked<T>(
+    pub(crate) fn load_checkpoint_checked<T>(
         &mut self,
         path: impl AsRef<Path>,
         check: impl FnOnce(Extras) -> Result<T>,

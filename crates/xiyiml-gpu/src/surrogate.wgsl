@@ -32,8 +32,9 @@ fn surrogate_slope(z: f32) -> f32 {
             return a * 0.5641895835477563 * exp(-t * t);
         }
         case 11u: { return select(p.beta, 1.0 / a, r < a); }
+        case 18u: { return select(p.beta, 0.5 / a, r < a); }
         case 12u: {
-            var sum = 0.0;
+            var sum:f32 = 0.0;
             for (var j = 0u; j < p.terms; j++) {
                 sum += cos((2.0 * f32(j) + 1.0) * a * z);
             }

@@ -108,9 +108,11 @@ pub use response::{Srm, SrmConfig, SrmState};
 mod nonlinear;
 pub mod normalization;
 pub use nonlinear::{EifConfig, QifConfig};
+mod custom;
 #[cfg(test)]
 mod inference_tests;
 mod readout;
+pub use custom::SurrogateNeuron;
 mod trainable_hh;
 use charge::{Charge, Factor};
 pub use trainable_hh::{HhReadout, TrainableHh};
@@ -181,7 +183,7 @@ impl Default for NeuronConfig {
 
 use NeuronDynamics as Dynamics;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum NeuronDynamics {
     Integrate,
     ParametricIf {
@@ -215,6 +217,7 @@ pub struct Neuron {
     config: NeuronConfig,
     dynamics: Dynamics,
     voltage: RefCell<Option<Tensor>>,
+    trace: Option<RefCell<Vec<Tensor>>>,
 }
 
 impl Neuron {
@@ -237,6 +240,7 @@ impl Neuron {
             config,
             dynamics,
             voltage: RefCell::default(),
+            trace: None,
         })
     }
 
@@ -310,25 +314,61 @@ impl Neuron {
     pub fn voltage(&self) -> Option<Tensor> {
         self.voltage.borrow().clone()
     }
+    /// Enable recording of post-reset voltages. Changing this setting clears
+    /// the trace without disturbing the current membrane potential.
+    pub fn store_v_seq(&mut self, enabled: bool) {
+        self.trace = enabled.then(RefCell::default);
+    }
+
+    /// Single steps append to the history. A new multi-step call replaces it.
+    pub fn v_seq(&self) -> Result<Option<Tensor>> {
+        let Some(trace) = &self.trace else {
+            return Ok(None);
+        };
+        match &trace.borrow()[..] {
+            [] => Ok(None),
+            [t] => Ok(Some(t.clone())),
+            history => Tensor::concat(history, 0).map(Some),
+        }
+    }
+
     pub fn reset(&self) {
         self.voltage.replace(None);
+        if let Some(trace) = &self.trace {
+            trace.borrow_mut().clear();
+        }
     }
 
     /// Preserve the voltage value and start a new BPTT segment.
     pub fn detach_state(&self) {
         let state = self.voltage().map(|v| v.detach());
         self.voltage.replace(state);
+        if let Some(trace) = &self.trace {
+            for v in trace.borrow_mut().iter_mut() {
+                *v = v.detach();
+            }
+        }
     }
 
     pub fn single_step(&self, input: &Tensor) -> Result<Tensor> {
         let (spikes, voltage) = self.single_step_with_state(input, self.voltage().as_ref())?;
+        if let Some(trace) = &self.trace {
+            trace.borrow_mut().push(voltage.unsqueeze(0)?);
+        }
         self.voltage.replace(Some(voltage));
         Ok(spikes)
     }
 
     /// Consume a sequence shaped [T, ...] and retain the final voltage.
     pub fn multi_step(&self, input: &Tensor) -> Result<Tensor> {
-        let (spikes, voltage) = self.multi_step_with_state(input, self.voltage().as_ref())?;
+        let (spikes, voltage) = if let Some(history) = &self.trace {
+            let (s, trace) = self.multi_step_trace(input, self.voltage().as_ref())?;
+            let v = trace.select(0, (trace.shape()[0] - 1) as isize)?;
+            history.replace(vec![trace]);
+            (s, v)
+        } else {
+            self.multi_step_with_state(input, self.voltage().as_ref())?
+        };
         self.voltage.replace(Some(voltage));
         Ok(spikes)
     }
@@ -356,6 +396,16 @@ impl Neuron {
         voltage: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
         self.multi_step_with_weight(input, voltage, None)
+    }
+
+    /// Pure time-major scan returning spikes and differentiable post-reset
+    /// voltages with the same shape. Leaves streaming memory untouched.
+    pub fn multi_step_trace(
+        &self,
+        input: &Tensor,
+        voltage: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
+        self.scan_sequence(input, voltage, None, true)
     }
 
     fn validate_voltage(
@@ -404,7 +454,6 @@ impl Neuron {
     }
 
     fn charge(&self, dtype: DType, replacement: Option<&Tensor>) -> Result<Charge> {
-        let zero_rest = self.config.reset.resting() == 0.;
         match &self.dynamics {
             Dynamics::Parametric { w, decay_input } => {
                 let w = replacement.unwrap_or(w);
@@ -416,8 +465,6 @@ impl Neuron {
                 let inv = w.sigmoid()?;
                 Ok(if *decay_input {
                     Charge::DecayInput(Factor::Multiply(inv))
-                } else if zero_rest {
-                    Charge::Retain(Factor::Multiply(inv.neg()?.add_scalar(1.)?))
                 } else {
                     Charge::Leak(Factor::Multiply(inv))
                 })
@@ -472,8 +519,6 @@ impl Neuron {
                 let constant = |value| Tensor::full(&[], value, op_dtype);
                 Ok(if *decay_input {
                     Charge::DecayInput(Factor::Divide(constant(*tau)?))
-                } else if zero_rest {
-                    Charge::Retain(Factor::Multiply(constant(1. - 1. / tau)?))
                 } else {
                     Charge::Leak(Factor::Divide(constant(*tau)?))
                 })
@@ -487,34 +532,52 @@ impl Neuron {
         voltage: Option<&Tensor>,
         w: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
+        self.scan_sequence(input, voltage, w, false)
+    }
+
+    fn scan_sequence(
+        &self,
+        input: &Tensor,
+        voltage: Option<&Tensor>,
+        w: Option<&Tensor>,
+        trace: bool,
+    ) -> Result<(Tensor, Tensor)> {
         let shape = input.shape();
         let Some((&steps, frame)) = shape.split_first() else {
             return Err(Error::InvalidShape(
                 "multi-step input needs a time axis".into(),
             ));
         };
-        if steps == 0 {
+        if steps == 0 || (trace && frame.contains(&0)) {
             return Err(Error::InvalidShape(
                 "multi-step input needs at least one time step".into(),
             ));
         }
         let config = self.config.for_dtype(input.dtype());
         let charge = self.charge(input.dtype(), w)?;
-        if charge.can_fuse(input, voltage) {
+        if !trace && charge.can_fuse(input, voltage) {
             self.validate_voltage(frame, input.dtype(), voltage)?;
             return charge.inference(input, voltage, frame.to_vec(), steps, config);
         }
         let mut v = self.initial_voltage(frame, input.dtype(), voltage)?;
-        if let Some(result) = bptt::sequence(input, &v, &charge, config)? {
+        if !trace && let Some(result) = bptt::sequence(input, &v, &charge, config)? {
             return Ok(result);
         }
-        let mut spikes = Vec::new();
+        let mut spikes = Vec::with_capacity(steps);
+        let mut history = trace.then(|| Vec::with_capacity(steps));
         for t in 0..steps {
             let (s, next) = Self::advance(&input.select(0, t as isize)?, &v, &charge, config)?;
             spikes.push(s);
             v = next;
+            if let Some(history) = &mut history {
+                history.push(v.clone());
+            }
         }
-        Ok((Tensor::stack(&spikes, 0)?, v))
+        let state = match history {
+            Some(history) => Tensor::stack(&history, 0)?,
+            None => v,
+        };
+        Ok((Tensor::stack(&spikes, 0)?, state))
     }
 
     fn advance(
@@ -523,8 +586,18 @@ impl Neuron {
         charge: &Charge,
         config: NeuronConfig,
     ) -> Result<(Tensor, Tensor)> {
+        Self::advance_with(input, v, charge, config, |x| config.surrogate.spike(x))
+    }
+
+    fn advance_with(
+        input: &Tensor,
+        v: &Tensor,
+        charge: &Charge,
+        config: NeuronConfig,
+        fire: impl FnOnce(&Tensor) -> Result<Tensor>,
+    ) -> Result<(Tensor, Tensor)> {
         let h = charge.apply(input, v, config.reset.resting())?;
-        let spike = config.surrogate.spike(&h.add_scalar(-config.threshold)?)?;
+        let spike = fire(&h.add_scalar(-config.threshold)?)?;
         let gate = if config.detach_reset {
             spike.detach()
         } else {
@@ -559,5 +632,19 @@ fn validate_tau(tau: f64) -> Result<()> {
 }
 
 impl crate::nn::TemporalMemory for Neuron {
-    stream_memory!(voltage, "v");
+    fn reset_memory(&self) {
+        self.reset();
+    }
+    fn detach_memory(&self) -> Result<()> {
+        self.detach_state();
+        Ok(())
+    }
+    fn memory_slots(&self) -> Result<Vec<crate::nn::MemorySlot<'_>>> {
+        use crate::nn::MemorySlot;
+        let mut slots = vec![MemorySlot::from_cell("v", &self.voltage)];
+        if let Some(trace) = &self.trace {
+            slots.push(MemorySlot::from_cell("v_seq", trace));
+        }
+        Ok(slots)
+    }
 }

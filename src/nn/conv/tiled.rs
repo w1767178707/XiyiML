@@ -1,12 +1,42 @@
 //! Channel tiles for stride-one pointwise and 3×3 convolution.
 use super::Conv2dConfig;
-use crate::cpu::row_groups;
+use crate::cpu::{linear::workers, row_groups};
 
 const CHANNELS: usize = 4;
 const PIXELS: usize = 8;
 const WORK: usize = 512 * 1024;
 type Column = [f64; CHANNELS];
 type Tile = [f64; PIXELS];
+
+// Medium projections and weight reductions can share the resident Linear team.
+// Larger jobs keep borrowed inputs and write directly into the destination.
+fn tiled_rows<T: Copy + Default + Send + 'static>(
+    pool: &workers::Outputs<T>,
+    [rows, reduction, width]: [usize; 3],
+    x: &[f64],
+    other: &[f64],
+    compute: impl Fn(usize, &mut [T], &[f64], &[f64]) + Send + Sync + 'static,
+) -> Vec<T> {
+    let len = rows * width;
+    let work = len.saturating_mul(reduction);
+    if (2 * WORK..32 * WORK).contains(&work)
+        && x.len() + other.len() + len <= (2 << 20) / size_of::<f64>()
+    {
+        let team = crate::cpu::num_threads().min(4).min(rows / CHANNELS);
+        if team > 1 {
+            let x = x.to_vec();
+            let other = other.to_vec();
+            return pool.collect(rows, width, CHANNELS, team, move |range, part| {
+                compute(range.start, part, &x, &other)
+            });
+        }
+    }
+    let mut out = vec![T::default(); len];
+    row_groups(&mut out, reduction, width, CHANNELS, WORK, |start, part| {
+        compute(start, part, x, other)
+    });
+    out
+}
 
 #[derive(Clone, Copy)]
 struct Image {
@@ -52,12 +82,15 @@ impl Image {
                         row[i].copy_from_slice(&run[i..i + PIXELS]);
                     }
                 } else {
-                    for (i, tile) in row.iter_mut().enumerate() {
-                        let left = px.saturating_sub(x + i);
-                        let start = (x + i).saturating_sub(px).min(self.w);
-                        let len = (self.w - start).min(PIXELS - left);
-                        tile.fill(0.);
-                        tile[left..left + len].copy_from_slice(&input[start..start + len]);
+                    // The three taps share one contiguous input span, including
+                    // at the left/right edges of the transposed convolution.
+                    let mut run = [0.; PIXELS + 2];
+                    let left = px.saturating_sub(x);
+                    let start = x.saturating_sub(px).min(self.w);
+                    let len = (self.w - start).min(run.len() - left);
+                    run[left..left + len].copy_from_slice(&input[start..start + len]);
+                    for i in 0..3 {
+                        row[i].copy_from_slice(&run[i..i + PIXELS]);
                     }
                 }
             }
@@ -121,14 +154,14 @@ impl Layout {
         }
     }
 
-    fn project<const DX: bool, const SINGLE: bool, T: Copy + Send>(
+    fn project<const DX: bool, const SINGLE: bool, T: Copy + Default + Send + 'static>(
         self,
         x: &[f64],
         weights: &[f64],
         bias: Option<&[f64]>,
-        out: &mut [T],
-        convert: impl Fn(f64) -> T + Sync,
-    ) {
+        pool: &workers::Outputs<T>,
+        convert: impl Fn(f64) -> T + Send + Sync + 'static,
+    ) -> Vec<T> {
         let Self {
             input,
             output,
@@ -154,44 +187,52 @@ impl Layout {
             }
         }
 
-        row_groups(out, fan_in, plane, CHANNELS, WORK, |start, mut part| {
-            let mut patch = vec![[0.; PIXELS]; fan_in];
-            let mut base = start;
-            while !part.is_empty() {
-                let count = (co - base % co).min(part.len() / plane);
-                let (dst, tail) = part.split_at_mut(count * plane);
-                let src = &x[(base / co) * ci * input.size()..][..ci * input.size()];
-                let oc = base % (groups * co);
-                let kernels = &packed[oc / CHANNELS * fan_in..][..count / CHANNELS * fan_in];
-                for y in 0..output.h {
-                    for x0 in (0..output.w).step_by(PIXELS) {
-                        let offset = y * output.w + x0;
-                        let len = (output.w - x0).min(PIXELS);
-                        input.pack(src, &mut patch, self.pad, y, x0);
-                        for (i, (k, block)) in kernels
-                            .chunks_exact(fan_in)
-                            .zip(dst.chunks_exact_mut(CHANNELS * plane))
-                            .enumerate()
-                        {
-                            let b = bias.map_or([0.; CHANNELS], |v| {
-                                std::array::from_fn(|j| v[oc + i * CHANNELS + j])
-                            });
-                            let sums = product::<SINGLE>(k, patch.iter().copied(), b);
-                            for (channel, row) in block.chunks_exact_mut(plane).zip(sums) {
-                                let values = row.map(&convert);
-                                if len == PIXELS {
-                                    channel[offset..][..PIXELS].copy_from_slice(&values);
+        tiled_rows(
+            pool,
+            [self.batch * groups * co, fan_in, plane],
+            x,
+            bias.unwrap_or_default(),
+            move |start, mut part, x, bias| {
+                let mut patch = vec![[0.; PIXELS]; fan_in];
+                let mut base = start;
+                while !part.is_empty() {
+                    let count = (co - base % co).min(part.len() / plane);
+                    let (dst, tail) = part.split_at_mut(count * plane);
+                    let src = &x[(base / co) * ci * input.size()..][..ci * input.size()];
+                    let oc = base % (groups * co);
+                    let kernels = &packed[oc / CHANNELS * fan_in..][..count / CHANNELS * fan_in];
+                    for y in 0..output.h {
+                        for x0 in (0..output.w).step_by(PIXELS) {
+                            let offset = y * output.w + x0;
+                            let len = (output.w - x0).min(PIXELS);
+                            input.pack(src, &mut patch, self.pad, y, x0);
+                            for (i, (k, block)) in kernels
+                                .chunks_exact(fan_in)
+                                .zip(dst.chunks_exact_mut(CHANNELS * plane))
+                                .enumerate()
+                            {
+                                let b = if bias.is_empty() {
+                                    [0.; CHANNELS]
                                 } else {
-                                    channel[offset..][..len].copy_from_slice(&values[..len]);
+                                    std::array::from_fn(|j| bias[oc + i * CHANNELS + j])
+                                };
+                                let sums = product::<SINGLE>(k, patch.iter().copied(), b);
+                                for (channel, row) in block.chunks_exact_mut(plane).zip(sums) {
+                                    let values = row.map(&convert);
+                                    if len == PIXELS {
+                                        channel[offset..][..PIXELS].copy_from_slice(&values);
+                                    } else {
+                                        channel[offset..][..len].copy_from_slice(&values[..len]);
+                                    }
                                 }
                             }
                         }
                     }
+                    part = tail;
+                    base += count;
                 }
-                part = tail;
-                base += count;
-            }
-        });
+            },
+        )
     }
 
     pub(super) fn forward(
@@ -202,28 +243,24 @@ impl Layout {
         shape: Vec<usize>,
         dtype: crate::DType,
     ) -> crate::Result<crate::Tensor> {
-        let count = self.batch * self.groups * self.output.channels * self.output.size();
         if dtype == crate::DType::F32 {
-            let mut out = vec![0f32; count];
-            self.project::<false, true, _>(x, weights, bias, &mut out, |v| v as f32);
+            let out =
+                self.project::<false, true, _>(x, weights, bias, &workers::SINGLE, |v| v as f32);
             crate::Tensor::from_f32_values(out, shape)
         } else {
-            let mut out = vec![0.; count];
-            self.project::<false, false, _>(x, weights, bias, &mut out, |v| v);
+            let out = self.project::<false, false, _>(x, weights, bias, &workers::WIDE, |v| v);
             crate::Tensor::new_with_dtype(out, shape, dtype)
         }
     }
 
-    pub(super) fn grad_input(self, g: &[f64], weights: &[f64], dx: &mut [f64]) -> bool {
-        if !self.input.channels.is_multiple_of(CHANNELS) {
-            return false;
-        }
-        self.adjoint()
-            .project::<true, false, _>(g, weights, None, dx, |v| v);
-        true
+    pub(super) fn grad_input(self, g: &[f64], weights: &[f64]) -> Option<Vec<f64>> {
+        self.input.channels.is_multiple_of(CHANNELS).then(|| {
+            self.adjoint()
+                .project::<true, false, _>(g, weights, None, &workers::WIDE, |v| v)
+        })
     }
 
-    pub(super) fn grad_weight(self, x: &[f64], g: &[f64], dw: &mut [f64]) -> bool {
+    pub(super) fn grad_weight(self, x: &[f64], g: &[f64]) -> Option<Vec<f64>> {
         let n = self.batch;
         let ci = self.input.channels;
         let co = self.output.channels;
@@ -232,50 +269,57 @@ impl Layout {
         let [py, px] = self.pad;
         // Keep scratch space bounded and preserve the omission of padded taps.
         if size > 65536 || self.pad != [0, 0] && !finite(g) {
-            return false;
+            return None;
         }
-        row_groups(dw, n * size, fan_in, CHANNELS, WORK, |start, dw| {
-            let mut transposed = vec![[0.; CHANNELS]; size];
-            let pitch = self.output.w + 2;
-            let mut pad = vec![0.; pitch * (self.output.h + 2)];
-            for (index, dst) in dw.chunks_exact_mut(fan_in * CHANNELS).enumerate() {
-                let oc = start + index * CHANNELS;
-                let group = oc / co;
-                for batch in 0..n {
-                    let dy = &g[(batch * self.groups * co + oc) * size..][..size * CHANNELS];
-                    for (c, grads) in dy.chunks_exact(size).enumerate() {
-                        for (v, &g) in transposed.iter_mut().zip(grads) {
-                            v[c] = g;
+        Some(tiled_rows(
+            &workers::WIDE,
+            [self.groups * co, n * size, fan_in],
+            x,
+            g,
+            move |start, dw, x, g| {
+                // The team can return scratch previously used by a different shape.
+                dw.fill(0.);
+                let mut transposed = vec![[0.; CHANNELS]; size];
+                let pitch = self.output.w + 2;
+                let mut pad = vec![0.; pitch * (self.output.h + 2)];
+                for (index, dst) in dw.chunks_exact_mut(fan_in * CHANNELS).enumerate() {
+                    let oc = start + index * CHANNELS;
+                    let group = oc / co;
+                    for batch in 0..n {
+                        let dy = &g[(batch * self.groups * co + oc) * size..][..size * CHANNELS];
+                        for (c, grads) in dy.chunks_exact(size).enumerate() {
+                            for (v, &g) in transposed.iter_mut().zip(grads) {
+                                v[c] = g;
+                            }
                         }
-                    }
-                    let image_size = self.input.size() * ci;
-                    let image = &x[(batch * self.groups + group) * image_size..][..image_size];
-                    for (ic, src) in image.chunks_exact(self.input.size()).enumerate() {
-                        for (s, t) in src
-                            .chunks_exact(self.input.w)
-                            .zip(pad[py * pitch..].chunks_exact_mut(pitch))
-                        {
-                            t[px..px + self.input.w].copy_from_slice(s);
-                        }
-                        let offset = ic * 9;
-                        let sums = weight_product(
-                            &pad,
-                            &transposed,
-                            self.output.w,
-                            std::array::from_fn(|k| {
-                                std::array::from_fn(|d| dst[d * fan_in + offset + k])
-                            }),
-                        );
-                        for (d, channel) in dst.chunks_exact_mut(fan_in).enumerate() {
-                            for k in 0..9 {
-                                channel[offset + k] = sums[k][d];
+                        let image_size = self.input.size() * ci;
+                        let image = &x[(batch * self.groups + group) * image_size..][..image_size];
+                        for (ic, src) in image.chunks_exact(self.input.size()).enumerate() {
+                            for (s, t) in src
+                                .chunks_exact(self.input.w)
+                                .zip(pad[py * pitch..].chunks_exact_mut(pitch))
+                            {
+                                t[px..px + self.input.w].copy_from_slice(s);
+                            }
+                            let offset = ic * 9;
+                            let sums = weight_product(
+                                &pad,
+                                &transposed,
+                                self.output.w,
+                                std::array::from_fn(|k| {
+                                    std::array::from_fn(|d| dst[d * fan_in + offset + k])
+                                }),
+                            );
+                            for (d, channel) in dst.chunks_exact_mut(fan_in).enumerate() {
+                                for k in 0..9 {
+                                    channel[offset + k] = sums[k][d];
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
-        true
+            },
+        ))
     }
 }
 

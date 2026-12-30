@@ -1,6 +1,6 @@
 //! Temporal reductions, supervised spike-train objectives and class coding.
 use super::TemporalCrossEntropy;
-use crate::{DType, Error, Result, Tensor, loss, nn::Criterion};
+use crate::{DType, Error, Result, Tensor, amp, loss, nn::Criterion};
 mod forward;
 pub mod fusion;
 mod memory;
@@ -8,7 +8,7 @@ mod neuron;
 pub(crate) use forward::map_frames;
 pub use forward::{
     chunk_multi_step_forward, multi_step_forward, seq_to_ann_forward, seq_to_ann_forward_many,
-    t_last_multi_step_forward, t_last_seq_to_ann_forward,
+    t_last_multi_step_forward, t_last_seq_to_ann_forward, t_last_seq_to_ann_forward_many,
 };
 pub use memory::{
     Memories, MemorySlot, MemorySource, MemoryValue, TemporalMemory, collect_reset_modules,
@@ -150,18 +150,14 @@ fn axis(x: &Tensor, axis: isize) -> Result<(usize, usize, usize)> {
 pub fn first_spike_index(x: &Tensor, time_dim: isize) -> Result<Tensor> {
     let (_, steps, width) = axis(x, time_dim)?;
     let mut mask = vec![false; x.numel()];
-    let mut fired = vec![false; width];
+    let mut cumulative = vec![0.; width];
     for (i, v) in x.data().into_iter().enumerate() {
-        if v != 0. && v != 1. {
-            return Err(invalid());
-        }
         if i % (steps * width) == 0 {
-            fired.fill(false);
+            cumulative.fill(0.);
         }
-        if v != 0. && !fired[i % width] {
-            mask[i] = true;
-            fired[i % width] = true;
-        }
+        let sum = &mut cumulative[i % width];
+        *sum += v;
+        mask[i] = v != 0. && super::storage_scalar(*sum, x.dtype()) == 1.;
     }
     Tensor::from_bool(mask, x.shape())
 }
@@ -176,6 +172,7 @@ pub fn first_spike_time(x: &Tensor, time_dim: isize, silent: i64) -> Result<Tens
         .data_bool()?
         .into_iter()
         .enumerate()
+        .rev()
     {
         if m {
             out[(i / width / steps) * width + i % width] = ((i / width) % steps) as i64;
@@ -185,7 +182,17 @@ pub fn first_spike_time(x: &Tensor, time_dim: isize, silent: i64) -> Result<Tens
 }
 
 pub fn redundant_one_hot(labels: &Tensor, classes: usize, repeats: usize) -> Result<Tensor> {
-    if labels.dtype() != DType::I64 || labels.ndim() != 1 || classes == 0 || repeats == 0 {
+    redundant_one_hot_with_dtype(labels, classes, repeats, DType::F64)
+}
+
+/// Append a `classes * repeats` axis to an arbitrary I64 label tensor.
+pub fn redundant_one_hot_with_dtype(
+    labels: &Tensor,
+    classes: usize,
+    repeats: usize,
+    dtype: DType,
+) -> Result<Tensor> {
+    if labels.dtype() != DType::I64 || !dtype.is_floating() || classes == 0 || repeats == 0 {
         return Err(invalid());
     }
     let cols = classes.checked_mul(repeats).ok_or_else(invalid)?;
@@ -202,7 +209,9 @@ pub fn redundant_one_hot(labels: &Tensor, classes: usize, repeats: usize) -> Res
         let start = b * cols + c * repeats;
         y[start..start + repeats].fill(1.);
     }
-    Tensor::new(y, [batch, cols])
+    let mut shape = labels.shape();
+    shape.push(cols);
+    Tensor::new_with_dtype(y, shape, dtype)
 }
 
 pub trait ThresholdTarget {
@@ -263,7 +272,7 @@ pub fn threshold_margin(
     positive: f64,
 ) -> Result<Tensor> {
     if ![base, negative, positive].iter().all(|v| v.is_finite())
-        || labels.data().iter().any(|&x| x != 0. && x != 1.)
+        || labels.data().iter().any(|v| !v.is_finite())
     {
         return Err(invalid());
     }
@@ -306,6 +315,31 @@ pub enum SimilarityLoss {
 }
 
 pub fn kernel_dot_product(x: &Tensor, y: &Tensor, kernel: Kernel) -> Result<Tensor> {
+    // Gaussian distance is especially susceptible to cancellation and half overflow.
+    // Keep the matmul out of autocast as well as the two squared norms.
+    let low = |t: &Tensor| matches!(t.dtype(), DType::BF16 | DType::F16);
+    let castable = |t: &Tensor| low(t) || t.dtype() == DType::F32;
+    if matches!(kernel, Kernel::Gaussian(_))
+        && castable(x)
+        && castable(y)
+        && (amp::is_autocast_enabled() || (low(x) && x.dtype() == y.dtype()))
+    {
+        let output = if amp::is_autocast_enabled() {
+            DType::F32
+        } else {
+            x.dtype()
+        };
+        return amp::autocast(
+            amp::AutocastConfig {
+                enabled: false,
+                ..amp::autocast_config()
+            },
+            || {
+                kernel_dot_product(&x.to_dtype(DType::F32)?, &y.to_dtype(DType::F32)?, kernel)?
+                    .to_dtype(output)
+            },
+        );
+    }
     if x.ndim() != 2
         || y.ndim() != 2
         || x.shape()[1] != y.shape()[1]
@@ -319,7 +353,8 @@ pub fn kernel_dot_product(x: &Tensor, y: &Tensor, kernel: Kernel) -> Result<Tens
     let dot = x.matmul(&y.transpose(0, 1)?)?;
     match kernel {
         Kernel::Linear => Ok(dot),
-        Kernel::Polynomial(d) if d >= 1 => dot.powf(d as f64),
+        Kernel::Polynomial(0) => dot.scale(0.)?.add_scalar(1.),
+        Kernel::Polynomial(d) => dot.powf(d as f64),
         Kernel::Sigmoid(a) if a.is_finite() => dot.scale(a)?.sigmoid(),
         Kernel::Gaussian(sigma)
             if sigma > 0. && sigma.is_finite() && (-0.5 / sigma / sigma).is_finite() =>
@@ -350,7 +385,7 @@ pub fn spike_similar_loss(
         || labels.ndim() != 2
         || labels.shape()[0] != shape[0]
         || labels.numel() == 0
-        || labels.data().iter().any(|&x| x != 0. && x != 1.)
+        || labels.data().iter().any(|v| !v.is_finite())
     {
         return Err(invalid());
     }
@@ -363,18 +398,18 @@ pub fn spike_similar_loss(
     let mut sim = kernel_dot_product(&x, &x, kernel)?;
     if matches!(kernel, Kernel::Linear) {
         let norms = x.norm(2., 1, true)?;
-        sim = sim.div(&norms.matmul(&norms.transpose(0, 1)?)?.add_scalar(1e-8)?)?;
+        sim = sim
+            .div(&norms.matmul(&norms.transpose(0, 1)?)?.add_scalar(1e-8)?)?
+            .clamp(-1., 1.)?;
     }
-    let labels = labels.to_dtype(x.dtype())?;
-    let target = labels.matmul(&labels.transpose(0, 1)?)?.clamp(0., 1.)?;
+    let labels = labels.to_dtype(sim.dtype())?;
+    let target = labels
+        .matmul(&labels.transpose(0, 1)?)?
+        .clamp(f64::NEG_INFINITY, 1.)?;
     match kind {
         SimilarityLoss::Mse => loss::mse(&sim, &target),
         SimilarityLoss::L1 => sim.sub(&target)?.abs()?.mean(),
         SimilarityLoss::Bce => {
-            // The rounded dot product can slightly exceed the product of the norms.
-            if matches!(kernel, Kernel::Linear) {
-                sim = sim.clamp(f64::NEG_INFINITY, 1.)?;
-            }
             loss::binary_cross_entropy(&sim, &target, None, loss::Reduction::Mean)
         }
     }
@@ -414,6 +449,47 @@ impl Criterion for RateMse {
     }
 }
 
+/// Mean temporal cross entropy for [T,B,C,...] logits and [B,...] indices
+/// or [B,C,...] probabilities. The target is shared across all frames.
+pub fn temporal_efficient_training_cross_entropy(x: &Tensor, target: &Tensor) -> Result<Tensor> {
+    TemporalCrossEntropy::TimeFirst.forward(x, target)
+}
+
+/// Apply the SpikingJelly Kaiming normal convention to native affine/conv
+/// modules. Shared weights are initialized once. Biases are left unchanged.
+pub fn kaiming_normal_conv_linear_weight(
+    model: &dyn crate::nn::Module,
+    rng: &mut crate::random::Rng,
+) -> Result<()> {
+    use crate::nn::{
+        self,
+        init::{FanMode, Nonlinearity, kaiming_normal},
+    };
+    use std::{any::type_name, collections::HashSet};
+    let kinds = [
+        type_name::<nn::Linear>(),
+        type_name::<nn::Conv1d>(),
+        type_name::<nn::Conv2d>(),
+        type_name::<nn::Conv3d>(),
+    ];
+    let mut weights = HashSet::new();
+    for (_, layer) in nn::named_modules(model)? {
+        if kinds.contains(&layer.module_type_name()) {
+            for (name, w) in layer.named_parameters() {
+                if name == "weight" && weights.insert(w.id()) {
+                    kaiming_normal(
+                        &w,
+                        FanMode::FanIn,
+                        Nonlinearity::LeakyRelu(5f64.sqrt()),
+                        rng,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Split time-major input, carrying explicit state and optionally truncating BPTT.
 pub fn chunk_forward<S>(
     input: &Tensor,
@@ -430,9 +506,8 @@ pub fn chunk_forward<S>(
     let parts = steps.div_ceil(chunk);
     let mut outputs = Vec::with_capacity(parts);
     forward::visit(input, 0, steps, Some(chunk), &mut |part| {
-        let len = part.shape()[0];
         let (y, s) = forward(part, state.as_ref())?;
-        if y.shape().first() != Some(&len) {
+        if y.ndim() == 0 {
             return Err(invalid());
         }
         outputs.push(y);
@@ -448,6 +523,10 @@ pub fn chunk_forward<S>(
 
 /// Expand each time-major count to consecutive binary slots with a mean-gradient STE.
 pub fn spike_count_to_binary(x: &Tensor, slots: usize) -> Result<Tensor> {
+    // The straight-through division promotes integer counts to floating point.
+    if matches!(x.dtype(), DType::I64 | DType::Bool) {
+        return spike_count_to_binary(&x.to_dtype(DType::F32)?, slots);
+    }
     let mut shape = x.shape();
     if shape.is_empty() || shape.contains(&0) || slots == 0 || !x.dtype().is_floating() {
         return Err(invalid());
@@ -506,6 +585,23 @@ pub fn spike_count_to_binary(x: &Tensor, slots: usize) -> Result<Tensor> {
 
 /// Sum consecutive time-major slots. A short final bin is padded with zeros.
 pub fn temporal_bin_sum(x: &Tensor, slots: usize) -> Result<Tensor> {
+    if matches!(x.dtype(), DType::I64 | DType::Bool) {
+        let mut shape = x.shape();
+        if shape.is_empty() || shape.contains(&0) || slots == 0 {
+            return Err(invalid());
+        }
+        let t = shape[0];
+        let width = x.numel() / t;
+        shape[0] = t.div_ceil(slots);
+        let mut sums = vec![0i64; shape[0] * width];
+        let values = x.to_dtype(DType::I64)?.data_i64()?;
+        for (i, row) in values.chunks_exact(width).enumerate() {
+            for (sum, &v) in sums[(i / slots) * width..].iter_mut().zip(row) {
+                *sum = sum.wrapping_add(v);
+            }
+        }
+        return Tensor::from_i64(sums, shape);
+    }
     let mut shape = x.shape();
     if shape.is_empty() || shape.contains(&0) || slots == 0 || !x.dtype().is_floating() {
         return Err(invalid());

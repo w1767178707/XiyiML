@@ -1,4 +1,6 @@
 use super::{Module, checked_elements};
+#[path = "batch_rows.rs"]
+mod batch_rows;
 #[path = "sync_batch_norm.rs"]
 mod sync;
 use crate::func::FunctionalState;
@@ -160,15 +162,6 @@ fn reduce_axes(input: &Tensor, axes: &[usize]) -> Result<Tensor> {
     axes.iter()
         .try_fold(input.clone(), |x, &axis| x.mean_axis(axis, true))
 }
-fn normalize(input: &Tensor, axes: &[usize], eps: f64) -> Result<Tensor> {
-    let centered = input.sub(&reduce_axes(input, axes)?)?;
-    centered.div(
-        &reduce_axes(&centered.mul(&centered)?, axes)?
-            .add_scalar(eps)?
-            .sqrt()?,
-    )
-}
-
 fn validate_momentum(momentum: Option<f64>) -> Result<()> {
     if momentum.is_some_and(|m| !m.is_finite() || !(0.0..=1.0).contains(&m)) {
         return Err(Error::InvalidArgument("momentum must be in [0,1]".into()));
@@ -223,6 +216,7 @@ pub struct LayerNorm {
     normalized_shape: Vec<usize>,
     eps: f64,
     affine: bool,
+    bias_enabled: bool,
 }
 impl LayerNorm {
     pub fn normalized_shape(&self) -> &[usize] {
@@ -235,6 +229,16 @@ impl LayerNorm {
 
     pub fn has_affine(&self) -> bool {
         self.affine
+    }
+
+    /// Disable only the additive parameter while retaining the learned scale.
+    pub fn with_bias(mut self, enabled: bool) -> Self {
+        self.bias_enabled = enabled;
+        self
+    }
+
+    pub fn has_bias(&self) -> bool {
+        self.affine && self.bias_enabled
     }
 
     pub fn new(features: usize, eps: f64) -> Result<Self> {
@@ -254,6 +258,7 @@ impl LayerNorm {
             normalized_shape: shape.to_vec(),
             eps,
             affine: true,
+            bias_enabled: true,
         })
     }
     pub fn affine(mut self, enabled: bool) -> Self {
@@ -263,28 +268,13 @@ impl LayerNorm {
 }
 impl LayerNorm {
     fn compute(&self, input: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {
-        let affine_parameters = [weight, bias];
-        if crate::amp::norm_input(input, if self.affine { &affine_parameters } else { &[] }) {
-            return crate::amp::disabled(|| {
-                self.compute(&input.to_dtype(DType::F32)?, weight, bias)?
-                    .to_dtype(input.dtype())
-            });
-        }
-        let shape = input.shape();
-        if shape.len() < self.normalized_shape.len()
-            || shape[shape.len() - self.normalized_shape.len()..] != self.normalized_shape
-        {
-            return Err(Error::InvalidShape(
-                "layer norm trailing shape mismatch".into(),
-            ));
-        }
-        let axes: Vec<_> = (shape.len() - self.normalized_shape.len()..shape.len()).collect();
-        let output = normalize(input, &axes, self.eps)?;
-        if self.affine {
-            output.mul(weight)?.add(bias)
-        } else {
-            Ok(output)
-        }
+        super::functional_layers::layer_norm(
+            input,
+            &self.normalized_shape,
+            self.affine.then_some(weight),
+            self.has_bias().then_some(bias),
+            self.eps,
+        )
     }
 }
 
@@ -310,51 +300,66 @@ macro_rules! affine_parameters {
     };
 }
 
-macro_rules! impl_affine_norm {
-    ($name:ident) => {
-        impl Module for $name {
-            fn forward(&self, input: &Tensor) -> Result<Tensor> {
-                self.compute(input, &self.weight, &self.bias)
-            }
-            fn forward_with_state(
-                &self,
-                input: &Tensor,
-                state: &FunctionalState<'_>,
-            ) -> Result<Tensor> {
-                if self.affine {
-                    self.compute(input, state.get("weight")?, state.get("bias")?)
-                } else {
-                    self.forward(input)
-                }
-            }
-            affine_parameters!();
+impl Module for LayerNorm {
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        self.compute(input, &self.weight, &self.bias)
+    }
+    fn forward_with_state(&self, input: &Tensor, state: &FunctionalState<'_>) -> Result<Tensor> {
+        if !self.affine {
+            return self.forward(input);
         }
-    };
+        let bias = if self.has_bias() {
+            state.get("bias")?
+        } else {
+            &self.bias
+        };
+        self.compute(input, state.get("weight")?, bias)
+    }
+    fn parameters(&self) -> Vec<Tensor> {
+        self.affine
+            .then(|| self.weight.clone())
+            .into_iter()
+            .chain(self.has_bias().then(|| self.bias.clone()))
+            .collect()
+    }
+    fn named_parameters(&self) -> Vec<(String, Tensor)> {
+        ["weight", "bias"]
+            .into_iter()
+            .zip(self.parameters())
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect()
+    }
 }
-impl_affine_norm!(LayerNorm);
 
 /// Root mean square normalization over arbitrary trailing dimensions.
 #[derive(Debug)]
 pub struct RmsNorm {
     pub weight: Tensor,
     shape: Vec<usize>,
-    eps: f64,
+    eps: Option<f64>,
 }
 impl RmsNorm {
     pub fn normalized_shape(&self) -> &[usize] {
         &self.shape
     }
 
+    /// Effective epsilon after conversion to the current parameter dtype.
     pub fn eps(&self) -> f64 {
-        self.eps
+        self.eps.unwrap_or_else(|| match self.weight.dtype() {
+            DType::F64 => f64::EPSILON,
+            _ => f64::from(f32::EPSILON),
+        })
     }
 
-    pub fn new(features: usize, eps: f64) -> Result<Self> {
+    /// Pass `None` to select the arithmetic dtype's machine epsilon at execution.
+    /// Existing explicit F64 epsilon values remain fixed across dtype conversions.
+    pub fn new(features: usize, eps: impl Into<Option<f64>>) -> Result<Self> {
         Self::with_shape(&[features], eps)
     }
-    pub fn with_shape(shape: &[usize], eps: f64) -> Result<Self> {
+    pub fn with_shape(shape: &[usize], eps: impl Into<Option<f64>>) -> Result<Self> {
         let count = checked_elements(shape)?;
-        validate(count, eps)?;
+        let eps = eps.into();
+        validate(count, eps.unwrap_or(f64::EPSILON))?;
         if shape.is_empty() || shape.contains(&0) {
             return Err(Error::InvalidShape(
                 "RMS normalized shape must be positive".into(),
@@ -369,26 +374,7 @@ impl RmsNorm {
 }
 impl RmsNorm {
     fn compute(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
-        if crate::amp::norm_input(input, &[weight]) {
-            return crate::amp::disabled(|| {
-                self.compute(&input.to_dtype(DType::F32)?, weight)?
-                    .to_dtype(input.dtype())
-            });
-        }
-        let s = input.shape();
-        if s.len() < self.shape.len() || s[s.len() - self.shape.len()..] != self.shape {
-            return Err(Error::InvalidShape(
-                "RMS norm trailing shape mismatch".into(),
-            ));
-        }
-        let axes: Vec<_> = (s.len() - self.shape.len()..s.len()).collect();
-        input
-            .div(
-                &reduce_axes(&input.mul(input)?, &axes)?
-                    .add_scalar(self.eps)?
-                    .sqrt()?,
-            )?
-            .mul(weight)
+        super::functional_layers::rms_norm(input, &self.shape, Some(weight), self.eps)
     }
 }
 impl Module for RmsNorm {
@@ -545,8 +531,6 @@ impl BatchNorm1d {
                 "batch norm input rank/channels mismatch".into(),
             ));
         }
-        let broadcast = channel_shape(s.len(), self.features);
-        let axes: Vec<_> = (0..s.len()).filter(|&axis| axis != 1).collect();
         let samples = input.numel() / self.features;
         validate_channel_state(input, self.features, parameters, state.registered)?;
         let count = if self.track_running {
@@ -561,64 +545,67 @@ impl BatchNorm1d {
                     .ok_or_else(|| Error::InvalidArgument("batch counter overflows I64".into()))
             })
             .transpose()?;
-        let mut updates = None;
-        let (mean, var) = if self.training || !self.track_running {
-            if samples == 1 {
-                return Err(Error::InvalidShape(
-                    "batch norm training requires two values per channel".into(),
-                ));
-            }
-            // Empty inputs preserve running statistics, but still count as a batch.
-            let (mean, var) = if samples == 0 {
+        let batch = self.training || !self.track_running;
+        if batch && samples == 1 {
+            return Err(Error::InvalidShape(
+                "batch norm training requires two values per channel".into(),
+            ));
+        }
+        let mut stats = None;
+        let output = if batch
+            && samples > 1
+            && s.len() == 2
+            && matches!(input.dtype(), DType::F32 | DType::F64)
+        {
+            let (y, mean, var) = batch_rows::apply(input, self, state)?;
+            stats = Some((mean, var));
+            y
+        } else {
+            let broadcast = channel_shape(s.len(), self.features);
+            let (centered, var) = if !batch {
+                let mean = state.running_mean.detach().copy().reshape(&broadcast)?;
                 (
-                    Tensor::full(&broadcast, 0.0, input.dtype())?,
-                    Tensor::full(&broadcast, 1.0, input.dtype())?,
+                    input.sub(&mean)?,
+                    state.running_var.detach().copy().reshape(&broadcast)?,
                 )
+            } else if samples == 0 {
+                // Empty inputs preserve running statistics, but still count as a batch.
+                (input.clone(), Tensor::full(&broadcast, 1.0, input.dtype())?)
             } else {
+                let axes: Vec<_> = (0..s.len()).filter(|&axis| axis != 1).collect();
                 let mean = reduce_axes(input, &axes)?;
                 let centered = input.sub(&mean)?;
-                let var = reduce_axes(&centered.mul(&centered)?, &axes)?;
-                (mean, var)
+                let var = reduce_axes(&centered.square()?, &axes)?;
+                if next_count.is_some() {
+                    stats = Some((mean.data(), var.data()));
+                }
+                (centered, var)
             };
-            if let Some(count) = next_count.filter(|_| samples != 0) {
-                let m = mean.data();
-                let v = var.data();
-                let oldm = state.running_mean.data();
-                let oldv = state.running_var.data();
-                let corr = samples as f64 / (samples - 1) as f64;
-                let factor = self.momentum.unwrap_or(1.0 / count as f64);
-                updates = Some((
-                    oldm.iter()
-                        .zip(m)
-                        .map(|(a, b)| (1.0 - factor) * a + factor * b)
-                        .collect::<Vec<_>>(),
-                    oldv.iter()
-                        .zip(v)
-                        .map(|(a, b)| (1.0 - factor) * a + factor * b * corr)
-                        .collect::<Vec<_>>(),
-                ));
+            let output = centered.div(&var.add_scalar(self.eps)?.sqrt()?)?;
+            if self.affine {
+                output
+                    .mul(&state.weight.reshape(&broadcast)?)?
+                    .add(&state.bias.reshape(&broadcast)?)?
+            } else {
+                output
             }
-            (mean, var)
-        } else {
-            (
-                state.running_mean.detach().copy().reshape(&broadcast)?,
-                state.running_var.detach().copy().reshape(&broadcast)?,
-            )
-        };
-        let output = input.sub(&mean)?.div(&var.add_scalar(self.eps)?.sqrt()?)?;
-        let output = if self.affine {
-            output
-                .mul(&state.weight.reshape(&broadcast)?)?
-                .add(&state.bias.reshape(&broadcast)?)?
-        } else {
-            output
         };
         // Commit only after shape/dtype validation and graph construction succeed.
-        if let Some((mean, var)) = updates {
-            state.running_mean.assign(&mean)?;
-            state.running_var.assign(&var)?;
-        }
         if let Some(count) = next_count {
+            if let Some((mean, var)) = stats {
+                let factor = self.momentum.unwrap_or(1.0 / count as f64);
+                let corr = samples as f64 / (samples - 1) as f64;
+                let mut running_mean = state.running_mean.data();
+                let mut running_var = state.running_var.data();
+                for (a, b) in running_mean.iter_mut().zip(mean) {
+                    *a = (1.0 - factor) * *a + factor * b;
+                }
+                for (a, b) in running_var.iter_mut().zip(var) {
+                    *a = (1.0 - factor) * *a + factor * b * corr;
+                }
+                state.running_mean.assign(&running_mean)?;
+                state.running_var.assign(&running_var)?;
+            }
             state
                 .num_batches_tracked
                 .assign_tensor(&Tensor::from_i64(vec![count], vec![])?)?;
@@ -834,31 +821,31 @@ impl GroupNorm {
 }
 impl GroupNorm {
     fn compute(&self, input: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {
-        let affine_parameters = [weight, bias];
-        if crate::amp::norm_input(input, if self.affine { &affine_parameters } else { &[] }) {
-            return crate::amp::disabled(|| {
-                self.compute(&input.to_dtype(DType::F32)?, weight, bias)?
-                    .to_dtype(input.dtype())
-            });
-        }
-        let s = input.shape();
-        if s.len() < 2 || s[1] != self.channels {
+        if input.shape_ref().get(1) != Some(&self.channels) {
             return Err(Error::InvalidShape("group norm expects [N,C,...]".into()));
         }
-        let group_size = checked_elements(&s[1..])? / self.groups;
-        let grouped = input.reshape(&[s[0], self.groups, group_size])?;
-        let output = normalize(&grouped, &[2], self.eps)?.reshape(&s)?;
-        if self.affine {
-            let broadcast = channel_shape(s.len(), self.channels);
-            output
-                .mul(&weight.reshape(&broadcast)?)?
-                .add(&bias.reshape(&broadcast)?)
-        } else {
-            Ok(output)
-        }
+        super::functional_layers::group_norm(
+            input,
+            self.groups,
+            self.affine.then_some(weight),
+            self.affine.then_some(bias),
+            self.eps,
+        )
     }
 }
-impl_affine_norm!(GroupNorm);
+impl Module for GroupNorm {
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        self.compute(input, &self.weight, &self.bias)
+    }
+    fn forward_with_state(&self, input: &Tensor, state: &FunctionalState<'_>) -> Result<Tensor> {
+        if self.affine {
+            self.compute(input, state.get("weight")?, state.get("bias")?)
+        } else {
+            self.forward(input)
+        }
+    }
+    affine_parameters!();
+}
 
 /// Shared state for the spatial instance-normalization layers.
 #[derive(Debug)]

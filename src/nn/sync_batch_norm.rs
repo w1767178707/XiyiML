@@ -35,6 +35,10 @@ impl SyncBatchNorm {
         self.norm = self.norm.track_running_stats(enabled);
         self
     }
+    /// Local parameters and running statistics shared with the synchronized layer.
+    pub fn local_norm(&self) -> &BatchNorm1d {
+        &self.norm
+    }
     pub fn process_group(&self) -> &CpuProcessGroup {
         &self.group
     }

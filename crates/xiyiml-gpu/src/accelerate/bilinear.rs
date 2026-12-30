@@ -2,11 +2,11 @@ use super::{training::LayerStep, *};
 
 /// Partial derivatives for two independent inputs and a bilinear table.
 #[derive(Debug)]
-pub struct BilinearGrad {
-    pub grad_left: GpuTensor,
-    pub grad_right: GpuTensor,
-    pub grad_weight: GpuTensor,
-    pub grad_bias: Option<GpuTensor>,
+pub struct BilinearGrad<T = GpuTensor> {
+    pub grad_left: T,
+    pub grad_right: T,
+    pub grad_weight: T,
+    pub grad_bias: Option<T>,
 }
 
 struct Pair<'a> {

@@ -102,18 +102,14 @@ impl<'a> Model64<'a> {
             for s in &self.steps {
                 let x = slots[s.x];
                 let y = s.y.map(|i| slots[i]);
-                // Predicate graphs have a third slot stored in the operator.
-                let out = if let Op::Choose(no) = self.kernels[s.kernel].op {
-                    plan.push(x, y, Op::Choose(slots[no]), vec![])?
-                } else {
-                    plan.steps.push(Step {
-                        x,
-                        y,
-                        kernel: s.kernel,
-                    });
-                    self.inputs + plan.steps.len() - 1
-                };
-                slots.push(out);
+                let z = s.z.map(|i| slots[i]);
+                plan.steps.push(Step {
+                    x,
+                    y,
+                    z,
+                    kernel: s.kernel,
+                });
+                slots.push(self.inputs + plan.steps.len() - 1);
             }
             for (dst, &i) in series.iter_mut().zip(&self.outputs) {
                 dst.push(slots[i]);

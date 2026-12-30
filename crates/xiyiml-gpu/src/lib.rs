@@ -3,82 +3,135 @@
 #![forbid(unsafe_code)]
 
 mod accelerate;
-pub use accelerate::GpuTrainingState;
+mod adapter;
 pub use accelerate::{
-    Accelerate, Accelerated, AcceleratedAdam, BilinearGrad, BoundInference, FusionReport,
+    Accelerate, Accelerated, AcceleratedAdam, BilinearGrad, BoundInference, DynamicSequence,
+    FusionReport,
 };
-pub use accelerate::{DataParallel, GpuEma, GpuFptt, GraphDirection, GraphFptt, GraphGradients};
+pub use accelerate::{
+    DataParallel, GpuEma, GpuFptt, GraphDirection, GraphFptt, GraphGradients, data_parallel,
+};
+pub use accelerate::{GpuLayerSample, GpuMemory, GpuMonitor, GpuRecord};
+pub use accelerate::{GpuMomentum, GpuOptimizer, GpuOptimizerConfig, GpuTrainingState};
 pub use accelerate::{GpuOperator, GpuRegistry};
-pub use accelerate::{GpuOttt, HhAdamSnapshot};
+pub use accelerate::{GpuOttt, GpuOtttAdam, HhAdamSnapshot};
+pub use accelerate::{SpikeCalibration, SpikeNetworkPlan, SpikeTrainer};
+pub use adapter::VulkanProfile;
 mod attention;
 pub use attention::AttentionGrad;
 mod decode;
 pub use decode::GpuKvCache;
 mod batched;
 mod cable;
+pub use cable::DataParallel64;
 pub use cable::{
     GpuCableAdam64, GpuCableDirection, GpuCableGradients, GpuCablePass, GpuCableTensor64,
     GpuHhCable, GpuHhCable64, GpuHhLayer64, GpuHhTrainer,
 };
+pub mod attention_ext;
 mod commands;
+mod control_flow;
+pub use control_flow::{
+    DeviceLoop, DeviceLoopSession, DeviceRun, GpuRowGradients, GpuRows, GpuSegments, GpuWindow,
+    LoopEdit, LoopRoute, LoopSlot,
+};
+mod grouped;
+pub mod losses;
+pub mod quantization;
 mod regression;
+mod sequence;
+pub use sequence::{GpuSequence, SequenceStats};
 mod storage;
-pub use commands::BoundCompute;
+mod sync_batch;
+pub use sync_batch::{SyncBatch, SyncBatch64, SyncBatchGrad, SyncBatchGrad64};
+mod vector;
+pub mod vision_ops;
+pub use commands::{BoundCompute, GpuReplay};
 use commands::{CommandEncoder, Program};
+pub use vector::{GumbelSample, GumbelSample64};
 mod dynamics;
 pub use dynamics::{GpuHhGradients, GpuHhPass, GpuStatefulNeuron, StatefulVjp};
 const SCAN: &str = concat!(
+    include_str!("rounding.wgsl"),
+    include_str!("quantization/fp8.wgsl"),
+    "\n",
     include_str!("spikes.wgsl"),
     "\n",
     include_str!("surrogate.wgsl")
 );
 mod embedding;
-pub use embedding::GpuEmbedding;
+pub use embedding::{BagOffsets, GpuEmbedding, GpuEmbedding64};
 mod events;
-pub use events::{GpuPackedSpikes, GpuSpikeLinear, PackedLinearGrad};
+pub use events::{
+    GpuPackedSpikes, GpuSpikeEvents, GpuSpikeLinear, PackedLinearGrad, SpikeLinearVjp,
+};
+pub use events::{GpuSpikeLinear16, PackedLinearGrad16};
+pub use vision::GpuSpikeConv;
 mod few_spike;
 pub use few_spike::GpuFewSpike;
 mod mamba;
 pub use mamba::{GpuMamba3, GpuMamba3PackedVjp, GpuMamba3State, GpuMamba3Vjp};
 mod flow;
+mod inplace;
+pub use inplace::{GpuRng, InplaceMode};
 mod layout;
 mod map;
 mod matrix_layout;
+pub mod native_bf16;
+pub use native_bf16::{
+    NativeBf16Activation, NativeBf16Gradients, NativeBf16Kernel, NativeBf16Layer, NativeBf16Linear,
+    NativeBf16Model, NativeBf16ModelGradients, NativeBf16Optimizer,
+};
+mod packed16;
 mod padding;
 mod patches;
 mod pooling;
+pub use accelerate::{Accelerated16, GraphGradients16, SpikeStream, SpikeStream16};
+pub use accelerate::{SpikeDirection64, SpikeTape64, SpikeTapeGradients64};
+pub use accelerate::{SpikeTape, SpikeTapeGradients};
+pub use accelerate::{SpikeTape16, SpikeTapeGradients16};
+pub use cable::{SpikeGraphDirection64, SpikeGraphGradients64, SpikeGraphTape64};
+pub use packed16::{AcceleratedAdam16, GpuFractionalPool16, GpuTensor16};
 mod resample;
 pub use pooling::GpuFractionalPool;
 mod vision;
 pub use map::Activation;
+/// Activation configuration with double-precision scalar parameters.
+pub type Activation64 = Activation<f64>;
 pub use vision::{Conv2dGrad, GpuConv2d};
 pub use vision::{Conv2dGrad as ConvNdGrad, GpuConv2d as GpuConvNd};
 mod mlp;
 mod plasticity;
 mod readback;
+pub use readback::GpuReadback;
 mod rows;
 mod runner;
 pub use plasticity::{GpuStdp, GpuStdpConfig, GpuStdpState};
 pub use runner::{
     Device, GpuHhModelTrainer, InferenceStream, ModelAdam, ModelDirection, ModelHhAdamSnapshot,
-    ModelRunner, PreparedBatch,
+    ModelRunner, Prediction, PreparedBatch,
 };
 pub use xiyiml::autograd::ModelGradients;
 mod recurrent;
 mod slot_coding;
+mod spike_memory;
 mod spikes;
 mod srm;
 mod temporal;
 pub use mlp::{GpuAdam, GpuBatches, GpuLabels, GpuMlp, GpuSamples, Target};
-pub use recurrent::{GpuPackedSequence, GpuRecurrent, RecurrentState, RecurrentVjp};
-pub use spikes::{Dynamics, GpuNeuron, SpikeVjp};
+pub use recurrent::{
+    GpuPackedSequence, GpuPackedSequence64, GpuRecurrent, GpuRecurrent64, RecurrentState,
+    RecurrentState64, RecurrentVjp, RecurrentVjp64,
+};
+pub use spike_memory::{SpikeBackwardPlan, SpikeGradients};
+pub use spikes::GpuVoltage8;
+pub use spikes::{Dynamics, GpuNeuron, GpuNeuron16, SpikePrecision, SpikeVjp, SpikeVjp16};
 pub use srm::{GpuSrm, GpuSrmGradState, GpuSrmState, SrmVjp};
 pub use temporal::{GpuTemporal, TemporalVjp};
 
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
-    mpsc,
 };
 use wgpu::{Buffer, BufferUsages as Usage, ComputePipeline, util::DeviceExt};
 use xiyiml::{Error, Result, Tensor};
@@ -99,14 +152,37 @@ fn grid_128(elements: usize) -> [u32; 2] {
 
 #[derive(Debug)]
 struct Context {
+    device_loss: Arc<std::sync::OnceLock<String>>,
+    pending: Option<Mutex<commands::SubmissionBatch>>,
+    losses64: losses::Programs,
+    losses: losses::Programs,
+    vision_ops: vision_ops::Pipelines,
+    attention_ext: attention_ext::Pipelines,
+    scan_higher: std::sync::OnceLock<[ComputePipeline; 2]>,
+    vector64: std::sync::OnceLock<[ComputePipeline; 5]>,
+    vector: std::sync::OnceLock<[ComputePipeline; 5]>,
     cable: [std::sync::OnceLock<[ComputePipeline; 2]>; 12],
     cable_parallel: [[std::sync::OnceLock<[ComputePipeline; 2]>; 24]; 3],
     cable_geometry: [std::sync::OnceLock<[ComputePipeline; 1]>; 3],
     cable_finite: [std::sync::OnceLock<[ComputePipeline; 1]>; 2],
+    inplace: std::sync::OnceLock<[ComputePipeline; 1]>,
+    branches: std::sync::OnceLock<[ComputePipeline; 7]>,
+    compact_rows: std::sync::OnceLock<[ComputePipeline; 4]>,
+    windows: std::sync::OnceLock<[ComputePipeline; 8]>,
+    optimizer: [std::sync::OnceLock<[ComputePipeline; 1]>; 2],
     conv64: std::sync::OnceLock<[ComputePipeline; 7]>,
     pad64: std::sync::OnceLock<[ComputePipeline; 1]>,
+    pool64: std::sync::OnceLock<[ComputePipeline; 6]>,
+    patches64: std::sync::OnceLock<[ComputePipeline; 2]>,
+    affine64: std::sync::OnceLock<[ComputePipeline; 2]>,
+    unpool64: std::sync::OnceLock<[ComputePipeline; 2]>,
+    grid64: std::sync::OnceLock<[ComputePipeline; 3]>,
+    resample64: std::sync::OnceLock<[ComputePipeline; 1]>,
     random64: std::sync::OnceLock<[ComputePipeline; 4]>,
-    graph64: std::sync::OnceLock<[ComputePipeline; 6]>,
+    norm64: std::sync::OnceLock<[ComputePipeline; 7]>,
+    layout64: std::sync::OnceLock<[ComputePipeline; 1]>,
+    rows64: std::sync::OnceLock<[ComputePipeline; 2]>,
+    graph64: std::sync::OnceLock<[ComputePipeline; 9]>,
     cable_adam64: std::sync::OnceLock<[ComputePipeline; 1]>,
     cable_layout64: std::sync::OnceLock<[ComputePipeline; 1]>,
     cable_train64: std::sync::OnceLock<[ComputePipeline; 3]>,
@@ -128,6 +204,7 @@ struct Context {
     masked_attention64: Option<ComputePipeline>,
     masked_scores: ComputePipeline,
     attention_tangent: std::sync::OnceLock<[ComputePipeline; 2]>,
+    attention_probabilities: std::sync::OnceLock<[ComputePipeline; 2]>,
     batched: ComputePipeline,
     reduced_product: ComputePipeline,
     gemm: [ComputePipeline; 4],
@@ -144,22 +221,31 @@ struct Context {
     gather: ComputePipeline,
     adam: ComputePipeline,
     bias: ComputePipeline,
+    normalized_rows: [std::sync::OnceLock<[ComputePipeline; 1]>; 2],
     rows: ComputePipeline,
     ordered_rows: ComputePipeline,
     batch_norm: [ComputePipeline; 3],
     batch_norm_hvp: std::sync::OnceLock<[ComputePipeline; 4]>,
+    frame_batch_norm: std::sync::OnceLock<[ComputePipeline; 4]>,
     argmax: ComputePipeline,
+    wide_index: ComputePipeline,
     classify: ComputePipeline,
     layout: ComputePipeline,
     map: ComputePipeline,
+    specialized_map: std::sync::OnceLock<[ComputePipeline; 2]>,
     pointwise: [ComputePipeline; 2],
     fptt: ComputePipeline,
     ema: ComputePipeline,
     half_gemm: Option<ComputePipeline>,
-    unscale: Option<ComputePipeline>,
+    unscale: std::sync::OnceLock<[ComputePipeline; 1]>,
+    rounded_gemm: std::sync::OnceLock<[ComputePipeline; 1]>,
+    cast_precision: std::sync::OnceLock<[ComputePipeline; 1]>,
+    packed16: std::sync::OnceLock<packed16::Pipelines>,
+    packed_pool16: std::sync::OnceLock<[ComputePipeline; 5]>,
     pad_axis: ComputePipeline,
     pad_plane: ComputePipeline,
     pad_plane_grad: ComputePipeline,
+    pad_volume_grad: ComputePipeline,
     resample: ComputePipeline,
     resample_plane: ComputePipeline,
     resize_double: ComputePipeline,
@@ -167,27 +253,35 @@ struct Context {
     filters: Mutex<resample::Filters>,
     flows: Mutex<Vec<flow::Compiled>>,
     choose: [ComputePipeline; 2],
-    nonlinear: [ComputePipeline; 5],
+    nonlinear: [ComputePipeline; 6],
     rrelu: [ComputePipeline; 3],
     mamba: [ComputePipeline; 2],
     mamba_scan: [ComputePipeline; 5],
     binary_vjp: ComputePipeline,
     gates: [ComputePipeline; 2],
-    vision: [ComputePipeline; 19],
-    pooling: [ComputePipeline; 7],
+    vision: [ComputePipeline; 20],
+    pooling: [ComputePipeline; 9],
     patches: [ComputePipeline; 2],
     dropout: [ComputePipeline; 2],
-    events: [ComputePipeline; 5],
+    events: [ComputePipeline; 7],
+    scatter_spikes: std::sync::OnceLock<[ComputePipeline; 10]>,
+    packed_conv: std::sync::OnceLock<[ComputePipeline; 5]>,
     plasticity: [ComputePipeline; 4],
     spike_weight: ComputePipeline,
     temporal: [ComputePipeline; 2],
     standardized: [ComputePipeline; 2],
-    population: [ComputePipeline; 2],
+    population: [ComputePipeline; 3],
     coding: [ComputePipeline; 5],
     few_spike: ComputePipeline,
-    embedding: [ComputePipeline; 5],
+    embedding: [ComputePipeline; 6],
+    embedding64: std::sync::OnceLock<[ComputePipeline; 6]>,
+    quantization: quantization::Programs,
     recurrent: [[ComputePipeline; 2]; 2],
+    recurrent64: [std::sync::OnceLock<[ComputePipeline; 2]>; 2],
     spikes: [ComputePipeline; 3],
+    precise_spikes: std::sync::OnceLock<[ComputePipeline; 8]>,
+    native_spikes: std::sync::OnceLock<[ComputePipeline; 4]>,
+    eager_spikes: std::sync::OnceLock<[ComputePipeline; 2]>,
     bptt: [ComputePipeline; 3],
     bptt32: [ComputePipeline; 2],
     packed: ComputePipeline,
@@ -196,8 +290,10 @@ struct Context {
     staging: Mutex<Option<Buffer>>,
     uniforms: Mutex<std::collections::HashMap<Vec<u32>, Buffer>>,
     products: storage::OpCache,
+    projections: storage::OpCache,
     sdpa: storage::OpCache,
     padding: storage::OpCache,
+    point_ops: storage::OpCache,
 }
 
 #[derive(Debug, Default)]
@@ -205,6 +301,7 @@ struct Counters {
     upload: AtomicU64,
     download: AtomicU64,
     submit: AtomicU64,
+    completed: AtomicU64,
     wait: AtomicU64,
 }
 
@@ -231,7 +328,7 @@ impl TransferStats {
 
 /// Clones share a device, command queue and compiled pipelines.
 #[derive(Clone, Debug)]
-pub struct Gpu(Arc<Context>);
+pub struct Gpu(Arc<Context>, InplaceMode);
 
 /// Dense row-major GPU storage. Only explicit downloads synchronize with the host.
 #[derive(Clone, Debug)]
@@ -257,16 +354,12 @@ impl Gpu {
             waits: c.wait.load(Ordering::Relaxed),
         }
     }
-    fn submit(&self, encoder: CommandEncoder) {
-        self.0.queue.submit([encoder.finish()]);
-        self.0.counters.submit.fetch_add(1, Ordering::Relaxed);
-    }
     pub(crate) fn cached_program<'a, const N: usize>(
         &self,
         cache: &'a std::sync::OnceLock<[ComputePipeline; N]>,
         entries: [&str; N],
         constants: &[(&str, f64)],
-        source: &'static str,
+        source: &str,
     ) -> Result<&'a [ComputePipeline; N]> {
         if let Some(kernels) = cache.get() {
             return Ok(kernels);
@@ -291,6 +384,19 @@ impl Gpu {
             })
         });
         if let Some(error) = pollster::block_on(scope.pop()) {
+            // wgpu reports the source diagnostics separately from the error scope.
+            let info = pollster::block_on(module.get_compilation_info());
+            if let Some(msg) = info
+                .messages
+                .into_iter()
+                .find(|m| m.message_type == wgpu::CompilationMessageType::Error)
+            {
+                let at = msg
+                    .location
+                    .map(|p| format!(" at {}:{}", p.line_number, p.line_position))
+                    .unwrap_or_default();
+                return Err(backend(format!("{}{}: {}", entries[0], at, msg.message)));
+            }
             return Err(backend(error));
         }
         Ok(cache.get_or_init(|| kernels))
@@ -302,11 +408,19 @@ impl Gpu {
         }) {
             return run();
         }
-        let (encoder, value) = self.capture(run)?;
+        let (encoder, value) = self.capture_with(CommandEncoder::standalone(self), run)?;
         self.submit(encoder);
         Ok(value)
     }
     fn capture<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<(CommandEncoder, T)> {
+        self.capture_with(CommandEncoder::new(self), run)
+    }
+    fn capture_with<T>(
+        &self,
+        encoder: CommandEncoder,
+        run: impl FnOnce() -> Result<T>,
+    ) -> Result<(CommandEncoder, T)> {
+        self.ensure_device()?;
         if SEGMENT.with_borrow(Option::is_some) {
             return Err(invalid("cannot nest independent GPU captures"));
         }
@@ -316,7 +430,6 @@ impl Gpu {
                 SEGMENT.take();
             }
         }
-        let encoder = CommandEncoder::new(self);
         SEGMENT.set(Some((self.clone(), encoder)));
         let _guard = Guard;
         let value = run()?;
@@ -324,86 +437,22 @@ impl Gpu {
         Ok((encoder, value))
     }
 
-    /// Prefer a discrete GPU. Software Vulkan adapters are never selected.
-    pub fn new() -> Result<Self> {
-        Self::matching("")
-    }
-
-    fn adapters() -> Result<Vec<wgpu::Adapter>> {
-        use wgpu::DeviceType;
-        if !wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::VULKAN) {
-            return Err(invalid("Vulkan unavailable on this platform"));
-        }
-        let instance = wgpu::Instance::default();
-        let mut devices: Vec<_> =
-            pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
-                .into_iter()
-                .filter(|a| {
-                    matches!(
-                        a.get_info().device_type,
-                        DeviceType::DiscreteGpu | DeviceType::IntegratedGpu
-                    )
-                })
-                .collect();
-        devices.sort_by_key(|a| a.get_info().device_type != DeviceType::DiscreteGpu);
-        Ok(devices)
-    }
-
-    /// List Vulkan hardware in selection order without compiling kernels.
-    /// A listed driver can still fail device or pipeline initialization.
-    pub fn available_devices() -> Result<Vec<String>> {
-        Ok(Self::adapters()?
-            .iter()
-            .map(|a| a.get_info().name)
-            .collect())
-    }
-
-    /// Initialize the first compatible Vulkan GPU matching a name substring.
-    pub fn matching(name: &str) -> Result<Self> {
-        let name = name.to_lowercase();
-        let mut errors = Vec::new();
-        for adapter in Self::adapters()? {
-            let device = adapter.get_info().name;
-            if !device.to_lowercase().contains(&name) {
-                continue;
-            }
-            match Self::open(adapter) {
-                Ok(gpu) => return Ok(gpu),
-                Err(error) => errors.push(format!("{device} ({error})")),
-            }
-        }
-        if errors.is_empty() {
-            Err(invalid(format!("no matching Vulkan GPU ({name:?})")))
-        } else {
-            Err(backend(errors.join(", ")))
-        }
-    }
-
-    fn open(adapter: wgpu::Adapter) -> Result<Self> {
-        Self::open_with_features(
-            adapter,
-            wgpu::Features::SHADER_F16 | wgpu::Features::SHADER_F64,
-        )
-    }
-
     fn open_with_features(adapter: wgpu::Adapter, optional: wgpu::Features) -> Result<Self> {
-        let mut descriptor = wgpu::DeviceDescriptor {
+        let required_limits = adapter::compute_limits(&adapter.limits())?;
+        let wide = required_limits.max_compute_workgroup_storage_size >= 24 * 1024;
+        let descriptor = wgpu::DeviceDescriptor {
             required_features: adapter.features() & optional,
+            required_limits,
             ..Default::default()
         };
-        let available = adapter.limits().max_compute_workgroup_storage_size;
-        let wide = available >= 24 * 1024;
-        if wide {
-            descriptor
-                .required_limits
-                .max_compute_workgroup_storage_size = if available >= 32 * 1024 {
-                32 * 1024
-            } else {
-                24 * 1024
-            };
-        }
         let (device, queue) =
             pollster::block_on(adapter.request_device(&descriptor)).map_err(backend)?;
+        // The callback must not retain the device (even indirectly).
+        let device_loss = Arc::new(std::sync::OnceLock::new());
+        let notice = device_loss.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            let _ = notice.set(format!("{reason:?}: {message}"));
+        });
         let fp16 = device.features().contains(wgpu::Features::SHADER_F16);
         let limits = device.limits();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -461,19 +510,45 @@ impl Gpu {
                 compile(source, entry, &[("mode", i as f64), ("edges", edges)])
             })
         });
-        let gpu = Self(Arc::new(Context {
+        let context = Arc::new(Context {
+            device_loss,
+            pending: Some(Mutex::new(commands::SubmissionBatch::automatic())),
+            losses64: Default::default(),
+            losses: Default::default(),
+            vision_ops: Default::default(),
+            attention_ext: Default::default(),
+            vector64: Default::default(),
+            vector: Default::default(),
+            scan_higher: Default::default(),
             counters: Counters::default(),
             ema: compile(include_str!("accelerate/ema.wgsl"), "update", &[]),
-            half_gemm: fp16.then(|| compile(include_str!("accelerate/amp.wgsl"), "half_gemm", &[])),
-            unscale: fp16.then(|| compile(include_str!("accelerate/unscale.wgsl"), "unscale", &[])),
+            half_gemm: fp16.then(|| compile(concat!(
+                "enable f16;\nalias Tile = vec4h;\nfn operand(x:f32)->f16{return f16(x);}\n",
+                include_str!("rounding.wgsl"),include_str!("accelerate/amp.wgsl")
+            ), "half_gemm", &[])),
+            unscale: Default::default(),
+            rounded_gemm: Default::default(),
+            cast_precision: Default::default(),
+            packed16: Default::default(),
+            packed_pool16: Default::default(),
             cable: Default::default(),
             cable_parallel: Default::default(),
             cable_geometry: Default::default(),
             cable_finite: Default::default(),
+            optimizer: Default::default(),
+            layout64: Default::default(),
+            rows64: Default::default(),
             graph64: Default::default(),
             random64: Default::default(),
+            norm64: Default::default(),
             conv64: Default::default(),
             pad64: Default::default(),
+            pool64: Default::default(),
+            patches64: Default::default(),
+            affine64: Default::default(),
+            unpool64: Default::default(),
+            grid64: Default::default(),
+            resample64: Default::default(),
             cable_adam64: Default::default(),
             cable_layout64: Default::default(),
             cable_train64: Default::default(),
@@ -522,6 +597,7 @@ impl Gpu {
                 )
             }),
             attention_tangent: std::sync::OnceLock::new(),
+            attention_probabilities: std::sync::OnceLock::new(),
             masked_scores: compile(
                 include_str!("attention_grad.wgsl"),
                 "scores",
@@ -556,36 +632,60 @@ impl Gpu {
             gather: compile(include_str!("gather.wgsl"), "gather", &[]),
             adam: compile(include_str!("adam.wgsl"), "adam", &[]),
             bias: compile(include_str!("bias.wgsl"), "bias_sgd", &[]),
+            normalized_rows: Default::default(),
             rows: compile(include_str!("rows.wgsl"), "rows", &[]),
             ordered_rows: compile(include_str!("rows.wgsl"), "ordered_rows", &[]),
             batch_norm_hvp: std::sync::OnceLock::new(),
+            frame_batch_norm: std::sync::OnceLock::new(),
             batch_norm: ["advance", "batch_forward", "batch_reverse"]
                 .map(|entry| compile(include_str!("accelerate/batch_norm.wgsl"), entry, &[])),
             argmax: compile(include_str!("argmax.wgsl"), "argmax", &[]),
+            wide_index: compile(include_str!("argmax.wgsl"), "wide_index", &[]),
             classify: compile(include_str!("argmax.wgsl"), "classify", &[]),
-            layout: compile(include_str!("layout.wgsl"), "layout_transform", &[]),
+            layout: compile(
+                concat!("alias Scalar=f32;\n", include_str!("layout.wgsl")),
+                "layout_transform",
+                &[],
+            ),
+            specialized_map: Default::default(),
             map: compile(include_str!("map.wgsl"), "map_values", &[]),
             pointwise: ["pointwise", "branches"]
                 .map(|entry| compile(include_str!("map.wgsl"), entry, &[])),
             fptt: compile(include_str!("accelerate/fptt.wgsl"), "update", &[]),
             pad_axis: compile(
-                concat!("alias PadReal=f32;\n", include_str!("padding.wgsl")),
+                concat!(
+                    "alias PadReal=f32; alias PadFill=f32;\n",
+                    include_str!("padding.wgsl")
+                ),
                 "pad_axis",
                 &[],
             ),
             pad_plane: compile(include_str!("padding_plane.wgsl"), "pad_plane", &[]),
             pad_plane_grad: compile(include_str!("padding_plane.wgsl"), "pad_plane_grad", &[]),
+            pad_volume_grad: compile(include_str!("padding_plane.wgsl"), "pad_volume_grad", &[]),
             resample: compile(include_str!("resample.wgsl"), "resample", &[]),
             resample_plane: compile(include_str!("resample_plane.wgsl"), "resample_plane", &[]),
             resize_double: compile(include_str!("resize_double.wgsl"), "resize_double", &[]),
             conv_resize: compile(include_str!("conv_resize.wgsl"), "conv_resize", &[]),
             filters: Mutex::default(),
-            population: ["encode", "derive"]
-                .map(|k| compile(include_str!("population.wgsl"), k, &[])),
+            population: ["encode", "derive", "poisson"].map(|k| {
+                compile(
+                    concat!(include_str!("splitmix.wgsl"), "\n", include_str!("population.wgsl")),
+                    k,
+                    &[],
+                )
+            }),
             flows: Mutex::default(),
             choose: ["choose", "route"].map(|k| compile(include_str!("select.wgsl"), k, &[])),
-            nonlinear: ["glu", "prelu", "prelu_grad", "local_norm", "local_grad"]
-                .map(|entry| compile(include_str!("accelerate/nonlinear.wgsl"), entry, &[])),
+            nonlinear: [
+                "glu",
+                "prelu",
+                "prelu_grad",
+                "local_norm",
+                "local_grad",
+                "channel_sum",
+            ]
+            .map(|entry| compile(include_str!("accelerate/nonlinear.wgsl"), entry, &[])),
             rrelu: ["count_slopes", "reserve_slopes", "apply_slopes"].map(|entry| {
                 compile(
                     concat!(
@@ -617,7 +717,7 @@ impl Gpu {
                 "conv3",
                 "conv3_dx",
                 "conv3_dw",
-                "max_pool2_dx",
+                "pool2_dx",
                 "conv_volume",
                 "conv_volume_dx",
                 "conv_volume_dw",
@@ -626,6 +726,7 @@ impl Gpu {
                 "conv_point4_dx",
                 "conv_depth3",
                 "conv_depth3_dx",
+                "pool2",
             ]
             .map(|entry| {
                 compile(
@@ -639,8 +740,13 @@ impl Gpu {
                     &[],
                 )
             }),
-            patches: ["unfold", "fold"]
-                .map(|entry| compile(include_str!("patches.wgsl"), entry, &[])),
+            patches: ["unfold", "fold"].map(|entry| {
+                compile(
+                    concat!("alias PatchReal=f32;\n", include_str!("patches.wgsl")),
+                    entry,
+                    &[],
+                )
+            }),
             pooling: [
                 "forward",
                 "backward",
@@ -649,12 +755,18 @@ impl Gpu {
                 "fractional_forward",
                 "fractional_backward",
                 "max_jvp",
+                "lp_jvp",
+                "lp_reverse",
             ]
             .map(|entry| {
                 compile(
                     concat!(
                         include_str!("splitmix.wgsl"),
                         "\n",
+                        include_str!("pool_geometry.wgsl"),
+                        "\n",
+                        include_str!("pooling/value.wgsl"),
+                        include_str!("pooling/fractional.wgsl"),
                         include_str!("pooling.wgsl")
                     ),
                     entry,
@@ -674,21 +786,26 @@ impl Gpu {
             }),
             plasticity: ["spike_traces", "synapse_pairs", "conv_pairs", "pad_frames"]
                 .map(|entry| compile(include_str!("plasticity.wgsl"), entry, &[])),
+            scatter_spikes:Default::default(),
+            packed_conv: Default::default(),
             events: [
                 "accumulate",
                 "as_float",
                 "unpack_spikes",
                 "spike_linear",
                 "packed_weight_grad",
+                "spike_linear_wide",
+                "spike_linear_sparse",
             ]
             .map(|entry| compile(include_str!("events.wgsl"), entry, &[])),
             spike_weight: compile(include_str!("spikes_weight.wgsl"), "spike_weight", &[]),
-            embedding: ["lookup", "build_index", "clip", "summary", "gradient"]
-                .map(|entry| compile(include_str!("embedding.wgsl"), entry, &[])),
+            embedding64: Default::default(),
+            quantization: Default::default(),
+            embedding: embedding::ENTRIES.map(|entry| compile(embedding::F32_SOURCE, entry, &[])),
+            recurrent64: Default::default(),
             recurrent: [0., 1.].map(|packed| {
-                ["scan", "bptt"].map(|entry| {
-                    compile(include_str!("recurrent.wgsl"), entry, &[("PACKED", packed)])
-                })
+                ["scan", "bptt"]
+                    .map(|entry| compile(recurrent::F32_SOURCE, entry, &[("PACKED", packed)]))
             }),
             coding: ["quant", "tuning", "tuning_grad", "dsr", "dsr_grad"]
                 .map(|entry| compile(include_str!("accelerate/coding.wgsl"), entry, &[])),
@@ -715,14 +832,19 @@ impl Gpu {
                 )
             }),
             spikes: scan("spikes"),
+            precise_spikes: std::sync::OnceLock::new(),
+            native_spikes: std::sync::OnceLock::new(),
+            eager_spikes: Default::default(),
             bptt: scan("bptt"),
             bptt32: [0., 1.].map(|mode| compile(SCAN, "bptt32", &[("fixed_mode", mode)])),
             packed: compile(SCAN, "packed", &[]),
             staging: Mutex::new(None),
             uniforms: Mutex::default(),
             products: storage::OpCache::default(),
+            projections: storage::OpCache::default(),
             sdpa: storage::OpCache::default(),
             padding: storage::OpCache::default(),
+            point_ops: storage::OpCache::default(),
             dummy: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: &[0; 16],
@@ -735,7 +857,12 @@ impl Gpu {
             }),
             device,
             queue,
-        }));
+            inplace: Default::default(),
+            branches: Default::default(),
+            compact_rows: Default::default(),
+            windows: Default::default(),
+        });
+        let gpu = Self(context, InplaceMode::default());
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(backend(error));
         }
@@ -746,24 +873,125 @@ impl Gpu {
         &self.0.name
     }
 
+    /// The first device-loss notification observed on this context. This does
+    /// not poll the driver. Use [Gpu::synchronize] to check pending work.
+    pub fn device_loss_reason(&self) -> Option<&str> {
+        self.0.device_loss.get().map(String::as_str)
+    }
+
+    fn ensure_device(&self) -> Result<()> {
+        if let Some(cause) = self.device_loss_reason() {
+            return Err(backend(format_args!(
+                "GPU device lost on {} ({cause}). Recreate the GPU and restore a verified checkpoint.",
+                self.name()
+            )));
+        }
+        Ok(())
+    }
+
+    // Only publish the submission count sampled *before* the poll. A producer
+    // sharing this context may have submitted more work while we were waiting.
+    fn poll_complete(&self, through: u64) -> Result<bool> {
+        let status = self.0.device.poll(wgpu::PollType::Poll);
+        self.ensure_device()?;
+        if matches!(status.map_err(backend)?, wgpu::PollStatus::QueueEmpty) {
+            self.0
+                .counters
+                .completed
+                .fetch_max(through, Ordering::Release);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    // Explicit fences must test their own submission even if another thread
+    // is between queue.submit and publishing the new counter.
+    fn submitted_ready(&self, index: Option<&wgpu::SubmissionIndex>, through: u64) -> Result<bool> {
+        self.ensure_device()?;
+        let counters = &self.0.counters;
+        if counters.completed.load(Ordering::Acquire) >= through {
+            return Ok(true);
+        }
+        let Some(index) = index else {
+            return self.poll_complete(through);
+        };
+        let poll = self.0.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(index.clone()),
+            timeout: Some(std::time::Duration::ZERO),
+        });
+        self.ensure_device()?;
+        match poll {
+            Ok(status) if status.wait_finished() => {
+                counters.completed.fetch_max(through, Ordering::Release);
+                Ok(true)
+            }
+            Ok(_) | Err(wgpu::PollError::Timeout) => Ok(false),
+            Err(err) => Err(backend(err)),
+        }
+    }
+
+    /// Flush completed resident calls and test for completion without blocking.
+    /// A false result means the host can continue working and check again later.
+    /// This does not close a batch or recording in progress.
+    pub fn try_synchronize(&self) -> Result<bool> {
+        self.ensure_device()?;
+        let (index, through) = self.flush_point();
+        self.submitted_ready(index.as_ref(), through)
+    }
+
     /// Wait for completion, including previously submitted training updates.
     pub fn synchronize(&self) -> Result<()> {
-        self.0.counters.wait.fetch_add(1, Ordering::Relaxed);
-        // Short submissions may complete before the OS wakes a blocking waiter.
-        let start = std::time::Instant::now();
-        while start.elapsed().as_micros() < 50 {
-            if matches!(
-                self.0.device.poll(wgpu::PollType::Poll).map_err(backend)?,
-                wgpu::PollStatus::QueueEmpty
-            ) {
-                return Ok(());
-            }
-            std::hint::spin_loop();
+        self.ensure_device()?;
+        let (index, through) = self.flush_point();
+        self.wait_submitted(index, through)
+    }
+
+    /// Submit pending calls and capture a completion point without waiting.
+    /// Subsequent calls can be queued before [GpuFence::wait]. With the
+    /// immediate submission policy a wait can include later queue work.
+    pub fn fence(&self) -> GpuFence {
+        let (index, through) = self.flush_point();
+        GpuFence {
+            gpu: self.clone(),
+            index,
+            through,
         }
+    }
+
+    fn wait_submitted(&self, index: Option<wgpu::SubmissionIndex>, through: u64) -> Result<()> {
+        self.ensure_device()?;
+        let counters = &self.0.counters;
+        counters.wait.fetch_add(1, Ordering::Relaxed);
+        // A short wait can finish before an OS wakeup. If another producer
+        // queues work past this fence, switch to nonblocking probes of the
+        // exact submission, even when the newer work arrived mid-poll.
+        if !poll_briefly(|| {
+            // Another waiter may already have drained this prefix.
+            if counters.completed.load(Ordering::Acquire) >= through {
+                return Ok(true);
+            }
+            if index.is_some() && counters.submit.load(Ordering::Acquire) > through {
+                self.submitted_ready(index.as_ref(), through)
+            } else {
+                self.poll_complete(through)
+            }
+        })? {
+            self.wait_point(index, through)?;
+        }
+        Ok(())
+    }
+
+    fn wait_point(&self, index: Option<wgpu::SubmissionIndex>, through: u64) -> Result<()> {
+        let poll = self.0.device.poll(wgpu::PollType::Wait {
+            submission_index: index,
+            timeout: None,
+        });
+        self.ensure_device()?;
+        poll.map_err(backend)?;
         self.0
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(backend)?;
+            .counters
+            .completed
+            .fetch_max(through, Ordering::Release);
         Ok(())
     }
 
@@ -775,6 +1003,7 @@ impl Gpu {
     }
 
     fn bytes(&self, shape: &[usize]) -> Result<u64> {
+        self.ensure_device()?;
         shape
             .iter()
             .try_fold(4u64, |bytes, &n| bytes.checked_mul(n as u64))
@@ -783,10 +1012,11 @@ impl Gpu {
     }
 
     fn allocate(&self, shape: &[usize]) -> Result<GpuTensor> {
+        let size = self.bytes(shape)?;
         let buffer = self.0.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: self.bytes(shape)?,
-            usage: Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
+            size,
+            usage: readback::storage_usage(self, size),
             mapped_at_creation: false,
         });
         Ok(GpuTensor {
@@ -839,6 +1069,7 @@ impl Gpu {
     }
 
     fn record<T>(&self, f: impl FnOnce(&mut CommandEncoder) -> Result<T>) -> Result<T> {
+        self.ensure_device()?;
         let mut op = Some(f);
         if let Some(value) = SEGMENT.with_borrow_mut(|slot| {
             let (gpu, encoder) = slot.as_mut()?;
@@ -849,7 +1080,7 @@ impl Gpu {
         }) {
             return value;
         }
-        let mut encoder = CommandEncoder::new(self);
+        let mut encoder = CommandEncoder::standalone(self);
         let value = op.unwrap()(&mut encoder)?;
         self.submit(encoder);
         Ok(value)
@@ -997,15 +1228,21 @@ impl Gpu {
             Product::WeightStep(lr) => (3, None, false, lr),
         };
         let k = a.shape[usize::from(mode != 3)] as u32;
-        if mode != 2 && lr == 0. && self.autocast_product() {
-            let pipeline = self
-                .0
-                .half_gemm
-                .as_ref()
-                .ok_or_else(|| invalid("GPU lacks SHADER_F16"))?;
+        if mode != 2
+            && lr == 0.
+            && let Some((pipeline, rounding)) = self.autocast_product()?
+        {
             return self.prepare(
                 pipeline,
-                &[m, n, k, extra.is_some() as u32, relu as u32, mode as u32],
+                &[
+                    m,
+                    n,
+                    k,
+                    extra.is_some() as u32,
+                    relu as u32,
+                    mode as u32,
+                    rounding,
+                ],
                 &[
                     &a.buffer,
                     &b.buffer,
@@ -1063,12 +1300,6 @@ impl Dispatch {
     fn encode(&self, enc: &mut CommandEncoder) {
         enc.compute([self]);
     }
-
-    fn run(&self, pass: &mut wgpu::ComputePass<'_>) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.group, &[]);
-        pass.dispatch_workgroups(self.grid[0], self.grid[1], 1);
-    }
 }
 
 enum Product<'a> {
@@ -1103,5 +1334,54 @@ impl GpuTensor {
             .as_slice()
             .try_into()
             .map_err(|_| Error::InvalidShape("expected rank-2 GPU tensor".into()))
+    }
+}
+
+/// Resident float64 GPU tensor. Uses the same storage as double-precision HH models.
+pub type GpuTensor64 = GpuCableTensor64;
+
+// Share a bounded fast path between readbacks and fences. The first phase
+// probes for small jobs. Near the OS sleep threshold, space out the probes
+// instead of changing the next call's budget based on unrelated long jobs.
+fn poll_briefly(mut poll: impl FnMut() -> Result<bool>) -> Result<bool> {
+    if poll()? {
+        return Ok(true);
+    }
+    let start = std::time::Instant::now();
+    let mut spins = 4;
+    loop {
+        for _ in 0..spins {
+            std::hint::spin_loop();
+        }
+        if poll()? {
+            return Ok(true);
+        }
+        match start.elapsed().as_micros() {
+            0..64 => (),
+            64..128 => spins = 16,
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// Queue completion point returned by [Gpu::fence]. Keeps the device alive
+/// without holding its submission lock. This does not snapshot tensor values.
+#[derive(Clone, Debug)]
+pub struct GpuFence {
+    gpu: Gpu,
+    index: Option<wgpu::SubmissionIndex>,
+    through: u64,
+}
+
+impl GpuFence {
+    /// Test this completion point without flushing or waiting for work
+    /// enqueued after it. Without a submission index, check the whole queue.
+    pub fn is_ready(&self) -> Result<bool> {
+        self.gpu.submitted_ready(self.index.as_ref(), self.through)
+    }
+
+    /// Wait for work captured by this fence. Repeated waits are allowed.
+    pub fn wait(&self) -> Result<()> {
+        self.gpu.wait_submitted(self.index.clone(), self.through)
     }
 }

@@ -22,6 +22,9 @@ fn tiled_conv_matches_scalar_with_tail_groups_strided_inputs_and_gradients() -> 
         (2, 1, 3, 12, 13, 16, [0, 1]),
         (1, 1, 8, 8, 12, 18, [0, 0]),
         (3, 2, 8, 16, 17, 24, [1, 1]),
+        // Reuse worker outputs across valid convolutions and shorter groups.
+        (8, 1, 8, 16, 16, 16, [0, 0]),
+        (5, 2, 8, 12, 14, 13, [1, 0]),
     ] {
         let [py, px] = padding;
         let oh = h + 2 * py - 2;

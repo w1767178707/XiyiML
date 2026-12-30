@@ -26,6 +26,61 @@ impl Drop for File {
 
 #[test]
 #[ignore = "requires hardware Vulkan compute"]
+fn recurrent_and_attention_dropout_replay_after_checkpoint_or_failed_step() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let mut rng = Rng::new(240);
+    let mut cfg = nn::RecurrentConfig::new(4, 4);
+    cfg.dropout = 0.4;
+    cfg.num_layers = 3;
+    let gru = nn::Gru::new(cfg, &mut rng)?;
+    let mut cfg = nn::MultiheadAttentionConfig::new(4, 2);
+    cfg.dropout = 0.5;
+    let attn = nn::MultiheadAttention::with_extras(
+        cfg,
+        nn::AttentionExtras {
+            add_bias_kv: true,
+            add_zero_attn: true,
+        },
+        &mut rng,
+    )?;
+    let graph = nn::ForwardGraph::build(|g, x| {
+        let a = g.apply(x, &gru)?;
+        let b = g.apply(a, &gru)?;
+        let y = g.multihead_attention(a, b, b, &attn, true)?;
+        g.multihead_attention(y, y, y, &attn, false)
+    })?;
+    graph.to_dtype(DType::F32)?;
+    let mut live = gpu.accelerate_graph(&graph)?;
+    let mut resumed = gpu.accelerate_graph(&graph)?;
+    let x = gpu.upload(&Tensor::from_f32_values(
+        (0..48).map(|i| i as f32 / 31. - 0.6).collect(),
+        vec![2, 6, 4],
+    )?)?;
+    let checkpoint = File::new("attention-recurrent.nfg");
+    live.step_gradients(&[&x], &[&x], 0.01)?;
+    live.save_checkpoint(&checkpoint.0, &GpuTrainingState::default())?;
+    let _ = resumed.load_checkpoint(&checkpoint.0)?;
+    let bad = x.reshape(&[12, 4])?;
+    assert!(resumed.vjp(&[&x], &[&bad]).is_err());
+    let a = live.vjp(&[&x], &[&x])?;
+    let b = resumed.vjp(&[&x], &[&x])?;
+    assert_eq!(a.outputs[0].to_cpu()?.data(), b.outputs[0].to_cpu()?.data());
+    for (left, right) in a
+        .inputs
+        .iter()
+        .chain(&a.parameters)
+        .zip(b.inputs.iter().chain(&b.parameters))
+    {
+        assert_eq!(
+            left.as_ref().unwrap().to_cpu()?.data(),
+            right.as_ref().unwrap().to_cpu()?.data()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
 fn graph_adamw_amsgrad_streams_bn_shared_ema_and_bad_data() -> Result<()> {
     let gpu = Gpu::new()?;
     let mut rng = Rng::new(183);

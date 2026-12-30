@@ -1,4 +1,4 @@
-use crate::{Error, Result, Tensor, is_grad_enabled};
+use crate::{DType, Error, Result, Tensor, is_grad_enabled};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 mod function;
 pub use function::{SurrogateFunction, SurrogateFunctionBase};
@@ -38,7 +38,15 @@ pub enum Surrogate {
     Erf {
         alpha: f64,
     },
+    /// Legacy SpikingJelly 0.0.0.0.14 gradient (1 / width inside the window).
+    /// For a slope consistent with the continuous primitive use
+    /// [Self::NormalizedPiecewiseLeakyRelu].
     PiecewiseLeakyRelu {
+        width: f64,
+        leak: f64,
+    },
+    /// SpikingJelly 2.1 gradient (0.5 / width for |x| < width, leak elsewhere).
+    NormalizedPiecewiseLeakyRelu {
         width: f64,
         leak: f64,
     },
@@ -67,6 +75,17 @@ pub enum Surrogate {
 }
 
 impl Surrogate {
+    /// Convert the exclusive upper bound in SpikingJelly's
+    /// `SquarewaveFourierSeries(n, T_period)` to an actual harmonic count.
+    pub fn squarewave_fourier_series(n: usize, period: f64) -> Result<Self> {
+        let rule = Self::SquarewaveFourier {
+            terms: n.saturating_sub(1),
+            period,
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+
     pub(super) fn validate(self) -> Result<()> {
         let positive = |a: f64| a > 0. && a.is_finite();
         let valid = match self {
@@ -82,7 +101,10 @@ impl Surrogate {
             | Self::Erf { alpha }
             | Self::FakeNumericalGradient { alpha } => positive(alpha),
             Self::LogTailedRelu { alpha } => alpha.is_finite() && alpha >= 0.,
-            Self::PiecewiseLeakyRelu { width, leak } => positive(width) && leak.is_finite(),
+            Self::PiecewiseLeakyRelu { width, leak }
+            | Self::NormalizedPiecewiseLeakyRelu { width, leak } => {
+                positive(width) && leak.is_finite()
+            }
             Self::LeakyKRelu { leak, k } => k.is_finite() && leak.is_finite(),
             Self::S2nn { alpha, beta } => positive(alpha) && positive(beta),
             Self::QPseudoSpike { alpha } => alpha > 1. && alpha.is_finite(),
@@ -133,9 +155,14 @@ impl Surrogate {
             Self::SoftSign { alpha } => 0.5 * alpha / (1. + alpha * value.abs()).powi(2),
             Self::NonzeroSignLogAbs { alpha } => alpha / (1. + alpha * value.abs()),
             Self::Erf { alpha } => alpha / PI.sqrt() * (-(alpha * value).powi(2)).exp(),
-            Self::PiecewiseLeakyRelu { width, leak } => {
+            Self::PiecewiseLeakyRelu { width, leak }
+            | Self::NormalizedPiecewiseLeakyRelu { width, leak } => {
                 if value.abs() < width {
-                    width.recip()
+                    if matches!(self, Self::NormalizedPiecewiseLeakyRelu { .. }) {
+                        0.5 / width
+                    } else {
+                        width.recip()
+                    }
                 } else {
                     leak
                 }
@@ -171,6 +198,30 @@ impl Surrogate {
                     .sum::<f64>()
                     * (4. / period)
             }
+        }
+    }
+
+    /// Tensor comparisons to scalar bounds round the bounds to the input
+    /// dtype. In particular a stored 0.7f32 is slightly less than 0.7f64.
+    #[inline]
+    pub(super) fn slope_for(self, value: f64, dtype: DType) -> f64 {
+        let scalar = |v| super::storage_scalar(v, dtype);
+        match self {
+            Self::Rect { alpha } => {
+                if value.abs() < scalar(0.5 / alpha) {
+                    alpha
+                } else {
+                    0.
+                }
+            }
+            Self::NormalizedPiecewiseLeakyRelu { width, leak } => {
+                if value.abs() < scalar(width) {
+                    0.5 / width
+                } else {
+                    leak
+                }
+            }
+            _ => self.slope(value),
         }
     }
 
@@ -237,8 +288,14 @@ impl Surrogate {
             Self::Rect { .. }
             | Self::DeterministicPass
             | Self::PiecewiseLeakyRelu { .. }
+            | Self::NormalizedPiecewiseLeakyRelu { .. }
             | Self::LeakyKRelu { .. } => {
-                let values = x.data().into_iter().map(|v| self.slope(v)).collect();
+                let dtype = x.dtype();
+                let values = x
+                    .data()
+                    .into_iter()
+                    .map(|v| self.slope_for(v, dtype))
+                    .collect();
                 x.scale(0.)?
                     .add(&Tensor::new_with_dtype(values, x.shape(), x.dtype())?)
             }
@@ -255,12 +312,16 @@ impl Surrogate {
             Self::FakeNumericalGradient { alpha } => {
                 x.abs()?.clamp(alpha.recip(), f64::INFINITY)?.reciprocal()
             }
-            Self::LogTailedRelu { alpha } => Self::select(
-                x,
-                |v| v <= 0.,
-                &x.scale(0.)?.add_scalar(alpha)?,
-                &x.clamp(1., f64::INFINITY)?.reciprocal()?,
-            ),
+            Self::LogTailedRelu { alpha } => {
+                let one = x.scale(0.)?.add_scalar(1.)?;
+                let flat = Self::select(x, |v| v <= 0., &one.scale(alpha)?, &one)?;
+                Self::select(
+                    x,
+                    |v| v > 1.,
+                    &x.clamp(1., f64::INFINITY)?.reciprocal()?,
+                    &flat,
+                )
+            }
             Self::SquarewaveFourier { terms, period } => {
                 let mut v = x.scale(TAU / period)?.cos()?;
                 for k in 1..terms {
@@ -295,7 +356,16 @@ impl Surrogate {
                 .div(&x.abs()?.add_scalar(1.)?)?
                 .scale(alpha)?
                 .add_scalar(0.5),
-            Self::Rect { alpha } => x.scale(alpha)?.add_scalar(0.5)?.clamp(0., 1.),
+            Self::Rect { alpha } => {
+                let y = x.scale(alpha)?.add_scalar(0.5)?.clamp(0., 1.)?;
+                if !y.requires_grad() {
+                    return Ok(y);
+                }
+                // SJ's continuous Rect uses the same open backward window as
+                // its binary spike. Tensor::clamp alone includes both endpoints.
+                let bound = super::storage_scalar(0.5 / alpha, x.dtype());
+                Self::select(x, |v| v.abs() < bound, &y, &y.detach())
+            }
             Self::Sigmoid { alpha } => x.scale(alpha)?.sigmoid(),
             Self::DSpike { alpha } => {
                 let u = x.clamp(-0.5, 0.5)?;
@@ -315,7 +385,7 @@ impl Surrogate {
                 .add_scalar(0.5),
             Self::PiecewiseQuadratic { alpha } => {
                 let u = x.scale(alpha)?.clamp(-1., 1.)?;
-                u.sub(&u.square()?.mul(&sign()?)?.scale(0.5)?)?
+                u.sub(&u.square()?.mul(&x.sign()?)?.scale(0.5)?)?
                     .add_scalar(0.5)
             }
             Self::SoftSign { alpha } => {
@@ -341,8 +411,9 @@ impl Surrogate {
                     .scale(0.5)?
                     .add_scalar(0.5)
             }
-            Self::Erf { alpha } => x.scale(alpha)?.erf()?.scale(0.5)?.add_scalar(0.5),
-            Self::PiecewiseLeakyRelu { width, leak } => {
+            Self::Erf { alpha } => xiyiml_cpu_ann::special::erfc(&x.scale(-alpha)?)?.scale(0.5),
+            Self::PiecewiseLeakyRelu { width, leak }
+            | Self::NormalizedPiecewiseLeakyRelu { width, leak } => {
                 let u = x.clamp(-width, width)?;
                 u.scale(0.5 / width)?
                     .add_scalar(0.5)?
@@ -356,7 +427,10 @@ impl Surrogate {
                 |v| v < 0.,
                 &x.scale(alpha)?.sigmoid()?,
                 &x.clamp(0., f64::INFINITY)?
-                    .log1p()?
+                    // SJ 2.1 adds epsilon only to the continuous logarithmic branch.
+                    .add_scalar(1.)?
+                    .add_scalar(1e-5)?
+                    .log()?
                     .scale(beta)?
                     .add_scalar(0.5)?,
             ),
@@ -391,7 +465,11 @@ impl Surrogate {
     }
 
     /// Return one for inputs greater than or equal to zero. The result preserves dtype.
-    pub fn spike(&self, input: &Tensor) -> Result<Tensor> {
+    pub fn spike<T: super::flex::FlexTensor>(&self, input: &T) -> Result<T> {
+        input.apply_spike(*self)
+    }
+
+    pub(super) fn spike_tensor(&self, input: &Tensor) -> Result<Tensor> {
         self.validate()?;
         if !input.dtype().is_floating() {
             return Err(Error::InvalidArgument(
@@ -404,6 +482,7 @@ impl Surrogate {
             return Tensor::new_with_dtype(output, input.shape(), input.dtype());
         }
         let surrogate = *self;
+        let dtype = input.dtype();
         let x = input.clone();
         Tensor::operation_with_graph(
             output,
@@ -413,7 +492,7 @@ impl Surrogate {
                 Ok(vec![
                     g.iter()
                         .zip(&values)
-                        .map(|(&g, &v)| g * surrogate.slope(v))
+                        .map(|(&g, &v)| g * surrogate.slope_for(v, dtype))
                         .collect(),
                 ])
             },

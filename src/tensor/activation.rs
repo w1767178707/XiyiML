@@ -156,7 +156,7 @@ impl Tensor {
         }
         let source = self.clone();
         let graph_source = self.clone();
-        Ok(out
+        let out = out
             .with_backward(vec![self.clone()], move |g| {
                 let storage = source.0.storage.data.borrow();
                 let dx = match &*storage {
@@ -181,7 +181,22 @@ impl Tensor {
                     graph_source.dtype(),
                 )?;
                 Ok(vec![g.mul(&mask)?])
-            }))
+            });
+        if self.dtype() != super::DType::F32 {
+            return Ok(out);
+        }
+        Ok(out.with_tensor_vjp(|parents, seed| {
+            let dx = Self::cpu_collect_f32(seed.shape(), |out| {
+                parents[0].0.with_f32_data(|values| {
+                    seed.with_f32_data(|g| {
+                        // Multiplication keeps inactive NaN, infinity and signed
+                        // zero seeds consistent with the wide backward rule.
+                        out.extend(values.iter().zip(g).map(|(&x, &v)| v * f32::from(x > 0.)));
+                    })
+                })
+            })?;
+            Ok(vec![Some(dx)])
+        }))
     }
 
     fn relu_vjp<T: Copy>(
@@ -208,6 +223,272 @@ impl Tensor {
                 .map(|(i, &g)| g * f64::from(active(values[self.physical_index(i)])))
                 .collect()
         }
+    }
+}
+
+// Central normal CDF: Phi(x) = 1/2 + x P(x²). Interpolate
+// erf(sqrt(t/2))/(2 sqrt(t)) on [0, 6.25] at the 16 Chebyshev nodes.
+// Coefficients in ascending powers of t. Differentiating x Phi(x)
+// multiplies coefficient i by 2i+2. Tails use the original erf series.
+const CDF: [f64; 16] = [
+    0.39894228040143265,
+    -0.06649038006690497,
+    0.009973557010029386,
+    -0.0011873282154457702,
+    0.00011543468751775447,
+    -9.444656090399606e-6,
+    6.659691604839962e-7,
+    -4.122652447981191e-8,
+    2.273445897197654e-9,
+    -1.1297730820322299e-10,
+    5.1020075375787936e-12,
+    -2.0983459051994958e-13,
+    7.746074198482044e-15,
+    -2.4316164965464783e-16,
+    5.685648139048188e-18,
+    -7.171405098191551e-20,
+];
+
+#[inline]
+fn gelu_poly<const SLOPE: bool>(x: f64) -> f64 {
+    let z = x * x;
+    let c = |i: usize| {
+        if SLOPE {
+            CDF[i] * (2 * i + 2) as f64
+        } else {
+            CDF[i]
+        }
+    };
+    // Independent low-degree chains reduce the dependence depth.
+    let q = z * z;
+    let group = |i| (c(i) + z * c(i + 1)) + q * (c(i + 2) + z * c(i + 3));
+    let r = q * q;
+    let p = (group(0) + r * group(4)) + r * r * (group(8) + r * group(12));
+    0.5 + x * p
+}
+
+// A shorter Chebyshev interpolation for the common |x| <= 1.25
+// interval. As above, the argument is x² and the coefficients are in
+// ascending order. Keep f64 intermediates even for the f32 output.
+#[inline]
+fn gelu_center<const SLOPE: bool>(x: f64) -> f64 {
+    const C: [f64; 11] = [
+        0.39894228040143265,
+        -0.06649038006690391,
+        0.009973557009996532,
+        -0.0011873282150872916,
+        0.00011543468559563177,
+        -9.444650191702358e-6,
+        6.659579641655996e-7,
+        -4.12128975206384e-8,
+        2.2627527671718223e-9,
+        -1.0770844069487526e-10,
+        3.5900529451291144e-12,
+    ];
+    let c = |i: usize| {
+        if SLOPE {
+            C[i] * (2 * i + 2) as f64
+        } else {
+            C[i]
+        }
+    };
+    let z = x * x;
+    let q = z * z;
+    let pair = |i| c(i) + z * c(i + 1);
+    let p = pair(0) + q * (pair(2) + q * (pair(4) + q * (pair(6) + q * (pair(8) + q * c(10)))));
+    0.5 + x * p
+}
+
+#[inline]
+fn near_midpoint(v: f64) -> bool {
+    // The low 29 fraction bits are discarded on a normal f32 write.
+    // Only these bits participate in the test, so use 32-bit arithmetic.
+    ((v.to_bits() as u32) & ((1 << 29) - 1)).wrapping_sub((1 << 28) - 8192) <= 16384
+}
+
+const GELU_C: f64 = 0.7978845608028654;
+#[inline]
+fn gelu_scalar<const TANH: bool, const GRAD: bool>(x: f64) -> (f64, f64) {
+    if TANH {
+        let t = (GELU_C * (x + 0.044715 * x.powi(3))).tanh();
+        let slope = if GRAD {
+            0.5 * (1. + t) + 0.5 * x * (1. - t * t) * GELU_C * (1. + 3. * 0.044715 * x * x)
+        } else {
+            0.
+        };
+        return (0.5 * x * (1. + t), slope);
+    }
+    let cdf = 0.5 * (1. + super::erf(x / std::f64::consts::SQRT_2));
+    let slope = if GRAD {
+        cdf + x * (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt()
+    } else {
+        0.
+    };
+    (x * cdf, slope)
+}
+
+fn gelu_rows<T: Copy + Into<f64>, const TANH: bool, const GRAD: bool, const N: usize>(
+    x: &[T],
+    out: &mut [T],
+    saved: &mut Vec<f64>,
+    cast: impl Fn(f64) -> T,
+) {
+    let (blocks, tail) = x.as_chunks::<N>();
+    let (dst, rest) = out.as_chunks_mut::<N>();
+    for (block, chunk) in blocks.iter().zip(dst) {
+        let a = block.map(Into::into);
+        if !TANH && a.iter().fold(true, |ok, v| ok & (v.abs() <= 2.5)) {
+            // Keep the eight-lane F64 path branch-free in the polynomial range.
+            let center = size_of::<T>() == 4 && a.iter().fold(true, |ok, v| ok & (v.abs() <= 1.25));
+            let y = if center {
+                a.map(|v| v * gelu_center::<false>(v))
+            } else {
+                a.map(|v| v * gelu_poly::<false>(v))
+            };
+            if size_of::<T>() == 8 || !y.iter().fold(false, |near, &v| near | near_midpoint(v)) {
+                *chunk = y.map(&cast);
+                if GRAD {
+                    saved.extend(if center {
+                        a.map(gelu_center::<true>)
+                    } else {
+                        a.map(gelu_poly::<true>)
+                    });
+                }
+                continue;
+            }
+        }
+        // Outliers should not force neighbouring values through the erf series.
+        for (&v, dst) in a.iter().zip(chunk) {
+            if size_of::<T>() == 4 && !TANH && v.abs() <= 2.5 {
+                let y = v * gelu_poly::<false>(v);
+                if size_of::<T>() == 8 || !near_midpoint(y) {
+                    *dst = cast(y);
+                    if GRAD {
+                        saved.push(gelu_poly::<true>(v));
+                    }
+                    continue;
+                }
+            }
+            let (y, slope) = gelu_scalar::<TANH, GRAD>(v);
+            *dst = cast(y);
+            if GRAD {
+                saved.push(slope);
+            }
+        }
+    }
+    for (&v, dst) in tail.iter().zip(rest) {
+        let (y, slope) = gelu_scalar::<TANH, GRAD>(v.into());
+        *dst = cast(y);
+        if GRAD {
+            saved.push(slope);
+        }
+    }
+}
+
+// Validate each tile independently. A single outlier must not force the rest
+// of a tensor through the short-block path. The polynomials share powers
+// of x. Publish the slopes only once rounding has been resolved.
+fn gelu_f32<const TANH: bool, const GRAD: bool>(x: &[f32], out: &mut [f32], saved: &mut Vec<f64>) {
+    const W: usize = 32;
+    if TANH {
+        return gelu_rows::<_, true, GRAD, 4>(x, out, saved, |y| y as f32);
+    }
+    let (blocks, tail) = x.as_chunks::<W>();
+    let (dst, rest) = out.as_chunks_mut::<W>();
+    for (block, chunk) in blocks.iter().zip(dst) {
+        if block.iter().fold(true, |ok, v| ok & (v.abs() <= 1.25)) {
+            let mut slopes = [0.; W];
+            let mut retry = false;
+            for i in 0..W {
+                let v = f64::from(block[i]);
+                let y = v * gelu_center::<false>(v);
+                chunk[i] = y as f32;
+                retry |= near_midpoint(y);
+                if GRAD {
+                    slopes[i] = gelu_center::<true>(v);
+                }
+            }
+            if !retry {
+                if GRAD {
+                    saved.extend_from_slice(&slopes);
+                }
+                continue;
+            }
+        }
+        gelu_rows::<_, false, GRAD, 4>(block, chunk, saved, |y| y as f32);
+    }
+    gelu_rows::<_, false, GRAD, 4>(tail, rest, saved, |y| y as f32);
+}
+
+impl Tensor {
+    pub(super) fn gelu_values<const TANH: bool>(&self) -> Result<Self> {
+        let name = if TANH {
+            "tensor::gelu_tanh"
+        } else {
+            "tensor::gelu"
+        };
+        if !matches!(self.dtype(), super::DType::F32 | super::DType::F64) {
+            return self.unary(
+                name,
+                |x| gelu_scalar::<TANH, false>(x).0,
+                |x, _| gelu_scalar::<TANH, true>(x).1,
+            );
+        }
+        let _profile = crate::profiler::record_operation(name, &[self]);
+        let track = is_grad_enabled() && self.requires_grad();
+        let mut slopes = Vec::with_capacity(if track { self.numel() } else { 0 });
+        let y = if self.dtype() == super::DType::F32 {
+            Self::cpu_f32_destination(self.shape(), |out| {
+                self.with_f32_data(|x| {
+                    if track {
+                        gelu_f32::<TANH, true>(x, out, &mut slopes)
+                    } else {
+                        gelu_f32::<TANH, false>(x, out, &mut slopes)
+                    }
+                })
+            })?
+        } else {
+            let mut out = vec![0.; self.numel()];
+            self.with_f64_data(|x| {
+                if track {
+                    gelu_rows::<_, TANH, true, 8>(x, &mut out, &mut slopes, std::convert::identity)
+                } else {
+                    gelu_rows::<_, TANH, false, 8>(x, &mut out, &mut slopes, std::convert::identity)
+                }
+            });
+            Self::new(out, self.shape())?
+        };
+        if !track {
+            return Ok(y);
+        }
+        // Share the exact derivatives with the slice rule used for leaf
+        // accumulation. A typed seed can be consumed in its original storage.
+        let slopes = std::rc::Rc::new(slopes);
+        let wide = slopes.clone();
+        let y = y.with_backward(vec![self.clone()], move |seed| {
+            let values = seed.iter().zip(wide.iter()).map(|(v, d)| v * d);
+            let grad = if super::REUSE_BYTES.contains(&std::mem::size_of_val(seed)) {
+                Self::collect_gradient(values)
+            } else {
+                values.collect()
+            };
+            Ok(vec![grad])
+        });
+        if self.dtype() != super::DType::F32 {
+            return Ok(y);
+        }
+        Ok(y.with_tensor_vjp(move |_, seed| {
+            let dx = Self::cpu_collect_f32(seed.shape(), |out| {
+                seed.with_f32_data(|g| {
+                    out.extend(
+                        g.iter()
+                            .zip(slopes.iter())
+                            .map(|(&v, &d)| (f64::from(v) * d) as f32),
+                    );
+                });
+            })?;
+            Ok(vec![Some(dx)])
+        }))
     }
 }
 

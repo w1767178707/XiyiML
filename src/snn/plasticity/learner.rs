@@ -130,6 +130,8 @@ impl StdpLearner {
     }
     /// Consume recorded pairs in order. With on_grad, subtract the scaled update
     /// from the existing gradient. Otherwise return the scaled update.
+    /// A recorded zero-length STDP sequence contributes zero without
+    /// initializing or advancing traces.
     pub fn step(
         &mut self,
         reward: Option<&Tensor>,
@@ -157,9 +159,29 @@ impl StdpLearner {
         for (input, output) in self.input.records().into_iter().zip(self.output.records()) {
             let pre = self.sequence(input.input.ok_or_else(|| invalid("missing input"))?)?;
             let post = self.sequence(output.output.ok_or_else(|| invalid("missing output"))?)?;
-            let (delta, next) =
-                self.rule
-                    .multi_step_with_state(&pre, &post, reward, carry.as_ref())?;
+            let delta = if self.mode != StepMode::Single
+                && self.rule.config.rule == LearningRule::Stdp
+                && pre.shape().first() == Some(&0)
+            {
+                let w = self.rule.weight();
+                if reward.is_some()
+                    || !pre.dtype().is_floating()
+                    || !post.dtype().is_floating()
+                    || !self
+                        .rule
+                        .layout
+                        .matching_axes(&w.shape(), &pre.shape(), &post.shape())
+                {
+                    return Err(invalid("invalid empty STDP sequence"));
+                }
+                Tensor::full(&w.shape(), 0., w.dtype())?
+            } else {
+                let (delta, next) =
+                    self.rule
+                        .multi_step_with_state(&pre, &post, reward, carry.as_ref())?;
+                carry = Some(next);
+                delta
+            };
             let delta = if scale == 1. {
                 delta
             } else {
@@ -170,7 +192,6 @@ impl StdpLearner {
             } else {
                 delta
             });
-            carry = Some(next);
         }
         let total = total.ok_or_else(|| invalid("missing spike pair"))?;
         if on_grad {

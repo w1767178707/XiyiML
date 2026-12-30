@@ -54,7 +54,10 @@ fn layers() -> Result<[Linear; 3]> {
 #[test]
 #[ignore = "requires hardware Vulkan compute"]
 fn f32_forward_backward_and_sgd() -> Result<()> {
-    let gpu = Gpu::new()?;
+    check_training(Gpu::new()?)
+}
+
+fn check_training(gpu: Gpu) -> Result<()> {
     cpu::with_linear_precision(cpu::LinearPrecision::Float32, || {
         for classification in [false, true] {
             let cpu = layers()?;
@@ -245,4 +248,53 @@ fn resident_label_validation_and_aligned_steps() -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "requires every enumerated Vulkan GPU to be usable"]
+fn all_adapters_run_the_same_ann_and_spike_gradients() -> Result<()> {
+    let adapters = Gpu::adapter_profiles()?;
+    assert!(!adapters.is_empty());
+    assert!(Gpu::select_adapter(|_| false).is_err());
+    let x = tensor(&[9, 3, 47])?;
+    x.set_requires_grad(true)?;
+    let seed = tensor(&x.shape())?;
+    let cell = Neuron::lif(
+        2.,
+        true,
+        NeuronConfig {
+            threshold: 0.375,
+            reset: Reset::Soft,
+            ..Default::default()
+        },
+    )?;
+    let (spikes, voltage) = cell.multi_step_with_state(&x, None)?;
+    let gradients = spikes
+        .mul(&seed)?
+        .sum()?
+        .gradients(std::slice::from_ref(&x), None, false)?;
+    for (index, card) in adapters.iter().enumerate() {
+        println!("Vulkan adapter {index}: {card:?}");
+        let gpu = Gpu::at_index(index)?;
+        assert_eq!(gpu.name(), card.name);
+        assert!(card.compute_limit_error.is_none());
+        assert_eq!(gpu.supports_f16(), card.shader_f16);
+        assert_eq!(gpu.supports_f64(), card.shader_f64);
+        let neuron = xiyiml_gpu::GpuNeuron::from_cpu(&gpu, &cell)?;
+        let input = gpu.upload(&x)?;
+        let (y, v) = neuron.multi_step_with_state(&input, None)?;
+        close(&y.to_cpu()?, &spikes, 0.);
+        close(&v.to_cpu()?, &voltage, 1e-6);
+        let backward = neuron.spikes_vjp(&input, None, &gpu.upload(&seed)?, None)?;
+        close(&backward.grad_input.to_cpu()?, &gradients[0], 2e-5);
+        check_training(gpu)?;
+        println!(
+            "F32 MLP forward/SGD and LIF forward/VJP passed on {}",
+            card.name
+        );
+    }
+    if adapters.iter().any(|p| p.shader_f64) {
+        assert!(Gpu::select_adapter(|p| p.shader_f64)?.supports_f64());
+    }
+    Ok(())
 }

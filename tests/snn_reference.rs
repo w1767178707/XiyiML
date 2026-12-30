@@ -118,10 +118,9 @@ fn fixed_lif_charge_at_one_ulp_uses_spikingjelly_training_order() -> Result<()> 
                     assert_eq!(spikes.data(), row[4], "{key} spikes");
                     assert_eq!(voltage.data(), row[5], "{key} voltage");
                 }
-                // At this boundary SpikingJelly eval uses v - v / tau for a hard zero reset;
-                // training uses v * (1 - 1 / tau). XiyiML uses the training order in both paths.
-                assert_eq!(row[4] != row[8], kind == "zero" && !decay, "{key}");
-                assert_eq!(row[5] != row[9], kind == "zero" && !decay, "{key}");
+                // SpikingJelly 2.1 uses the same leak equation in both modes.
+                assert_eq!(row[4], row[8], "{key} train/eval spikes");
+                assert_eq!(row[5], row[9], "{key} train/eval voltage");
             }
         }
     }

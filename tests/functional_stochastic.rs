@@ -123,6 +123,23 @@ fn functionals_match_native_pytorch_outputs_gradients_and_hvps_with_the_same_mas
                 "feature_alpha_dropout" => f::feature_alpha_dropout(&x, 0.5, true, &mut rng)?,
                 _ => f::rrelu(&x, 0.2, 0.2, true, &mut rng)?,
             };
+            let seed = fixture[format!("{name}.{suffix}.output").as_str()].0;
+            let layer = match name {
+                "dropout1d" => Some(xiyiml::nn::Dropout1d::new(0.5, seed)?.forward(&x)?),
+                "dropout2d" => Some(xiyiml::nn::Dropout2d::new(0.5, seed)?.forward(&x)?),
+                "dropout3d" => Some(xiyiml::nn::Dropout3d::new(0.5, seed)?.forward(&x)?),
+                _ => None,
+            };
+            if let Some(layer) = layer {
+                assert_eq!(layer.data(), y.data());
+                assert_eq!(
+                    layer
+                        .sum()?
+                        .gradients(std::slice::from_ref(&x), None, false)?[0]
+                        .data(),
+                    y.sum()?.gradients(std::slice::from_ref(&x), None, false)?[0].data()
+                );
+            }
             let grad = y
                 .square()?
                 .sum()?

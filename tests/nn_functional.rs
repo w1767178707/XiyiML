@@ -595,3 +595,39 @@ fn native_infinity_distance_ties_preserve_full_gradients_zero_rows_and_broadcast
     );
     Ok(())
 }
+
+#[test]
+fn fused_distances_preserve_aliases_scaling_and_strided_inputs() -> Result<()> {
+    let tied = parameter(&[0., 0., 3., 4.], &[2, 2])?;
+    let out = f::cdist(&tied, &tied, 2.)?.sum()?;
+    let grads = |graph| out.gradients(std::slice::from_ref(&tied), None, graph);
+    let direct = grads(false)?[0].data();
+    for ((dx, ad), want) in direct
+        .iter()
+        .zip(grads(true)?[0].data())
+        .zip([-1.2, -1.6, 1.2, 1.6])
+    {
+        assert!((dx - want).abs() < 1e-12 && (dx - ad).abs() < 1e-12);
+    }
+    for v in [1e-300, 1e200] {
+        let a = parameter(&[0., 3. * v, 0., 4. * v], &[2, 2])?;
+        let d = f::pdist(&a.transpose_dim(0, 1)?, 2.)?;
+        assert!((d.item()? / v - 5.).abs() < 1e-12);
+        d.backward()?;
+        for (actual, expected) in a.grad().unwrap().into_iter().zip([-0.6, 0.6, -0.8, 0.8]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+    }
+    let x = parameter(&[3.; 12], &[2, 1, 2, 3])?;
+    let y = Tensor::full(&[1, 3, 1, 3], 1., xiyiml::DType::F64)?;
+    let z = f::cdist(&x, &y, 2.)?;
+    assert_eq!(z.shape(), [2, 3, 2, 1]);
+    let loss = z.sum()?;
+    for graph in [true, false] {
+        let dx = loss.gradients(std::slice::from_ref(&x), None, graph)?;
+        assert!(dx[0].data().iter().all(|v| (v - 3f64.sqrt()).abs() < 1e-12));
+    }
+    y.assign(&[2.; 9])?;
+    assert!(loss.backward().is_err());
+    Ok(())
+}

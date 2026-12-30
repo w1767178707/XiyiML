@@ -1,10 +1,11 @@
 use super::*;
 use std::{any::TypeId, collections::HashMap, fmt};
+pub(super) mod flex;
 
 /// GPU implementation for a user module. Build device expressions only:
 /// compiled plans can replay commands without calling these methods again.
 /// Parameters and their gradients follow Module::parameters order.
-pub trait GpuOperator: fmt::Debug + Send + Sync + 'static {
+pub trait GpuOperator: fmt::Debug + Send + Sync + Any {
     fn forward(&self, input: &GpuTensor, parameters: &[GpuTensor]) -> Result<GpuTensor>;
     fn backward(
         &self,
@@ -13,6 +14,20 @@ pub trait GpuOperator: fmt::Debug + Send + Sync + 'static {
         gradient: &GpuTensor,
         parameters: &[GpuTensor],
     ) -> Result<(GpuTensor, Vec<GpuTensor>)>;
+
+    /// Allow a bound model to switch between training and evaluation.
+    /// Opt in only when this operator has identical behavior in both modes.
+    fn mode_independent(&self) -> bool {
+        false
+    }
+
+    /// Opt in to checkpoint replay inside a spike trainer. Only return true
+    /// for deterministic, side-effect-free kernels that operate independently
+    /// on each frame and preserve the leading batch/time dimensions. Both
+    /// forward and backward must be independent of the chunk length.
+    fn frame_local(&self) -> bool {
+        false
+    }
 
     /// Optional forward directional derivative for graph Hessian products.
     /// Return J(input, parameters) * (input_direction, parameter_directions).
@@ -180,6 +195,18 @@ pub(super) struct Registered {
 }
 
 impl Registered {
+    pub(super) fn mode_independent(&self) -> bool {
+        self.op.mode_independent()
+    }
+
+    pub(super) fn recurrence(&self) -> Option<&flex::Recurrence> {
+        (self.op.as_ref() as &dyn Any).downcast_ref()
+    }
+
+    pub(super) fn frame_local(&self) -> bool {
+        self.op.frame_local()
+    }
+
     // A callback may return a view of a weight. Keep predictions, input
     // derivatives and upstream seeds stable across later in-place updates.
     fn snapshot_alias(&self, value: &mut GpuTensor) -> Result<()> {

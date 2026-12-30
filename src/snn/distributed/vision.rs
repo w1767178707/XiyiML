@@ -1,5 +1,5 @@
 use super::super::functional::{multi_step_forward, reset_net};
-use super::{CpuProcessGroup, Result, Tensor, agree, invalid};
+use super::{Result, Tensor, invalid, synchronized};
 use crate::{
     loss::cross_entropy_with_accuracy,
     nn::{Module, StepMode},
@@ -34,13 +34,6 @@ pub fn classification_logits(output: &Tensor) -> Result<Tensor> {
         2 => Ok(output.clone()),
         3 => output.mean_dim(0, false),
         _ => Err(invalid("expected [N,C] or [T,N,C] logits")),
-    }
-}
-
-fn synchronized<T>(group: Option<&CpuProcessGroup>, tag: &str, r: Result<T>) -> Result<T> {
-    match group {
-        Some(g) => agree(g, tag, r),
-        None => r,
     }
 }
 

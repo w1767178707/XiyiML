@@ -47,8 +47,8 @@ impl ResNetDepth {
 }
 
 #[derive(Debug)]
-struct Block {
-    layers: Sequential,
+pub(super) struct Block {
+    pub(super) layers: Sequential,
     connection: Connection,
     bottleneck: bool,
 }

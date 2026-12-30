@@ -140,6 +140,41 @@ fn encoder_pre_and_post_norm() -> Result<()> {
 
 #[test]
 #[ignore = "requires hardware Vulkan compute"]
+fn bias_free_encoder_and_unsupported_eager_options() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let mut rng = Rng::new(51);
+    let layer = TransformerEncoderLayer::new(config(true).with_bias(false), &mut rng)?;
+    predict(&gpu, &layer)?;
+    let mut graph = ForwardGraph::new();
+    let output = graph.encoder_layer(graph.input(), &layer, false)?;
+    graph.mean_dim(output, 1, false)?;
+    train(&gpu, &graph)?;
+
+    let attention = MultiheadAttention::with_extras(
+        MultiheadAttentionConfig::new(8, 2),
+        xiyiml::nn::AttentionExtras {
+            add_bias_kv: true,
+            add_zero_attn: true,
+        },
+        &mut rng,
+    )?;
+    attention.to_dtype(DType::F32)?;
+    predict(&gpu, &attention)?;
+    let mut graph = ForwardGraph::new();
+    let x = graph.input();
+    let y = graph.multihead_attention(x, x, x, &attention, true)?;
+    graph.mean_dim(y, 1, false)?;
+    train(&gpu, &graph)?;
+    let mut options = config(false);
+    options.activation = TransformerActivation::Custom(Tensor::silu);
+    let custom = TransformerEncoderLayer::new(options, &mut rng)?;
+    custom.to_dtype(DType::F32)?;
+    assert!(custom.accelerate(&gpu).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
 fn causal_decoder_with_projected_memory() -> Result<()> {
     let gpu = Gpu::new()?;
     let mut rng = Rng::new(93);
@@ -166,7 +201,7 @@ fn causal_decoder_with_projected_memory() -> Result<()> {
 
 #[test]
 #[ignore = "requires hardware Vulkan compute"]
-fn dropout_requires_eval() -> Result<()> {
+fn dropout_train_and_eval() -> Result<()> {
     let gpu = Gpu::new()?;
     let mut rng = Rng::new(25);
     let config = TransformerConfig {
@@ -177,16 +212,48 @@ fn dropout_requires_eval() -> Result<()> {
     let mut layer = TransformerEncoderLayer::new(config.clone(), &mut rng)?;
     let mut encoder = TransformerEncoder::new(config.clone(), 2, false, &mut rng)?;
     let mut decoder = TransformerDecoder::new(config, 1, false, &mut rng)?;
-    assert!(attn.accelerate(&gpu).is_err());
-    assert!(layer.accelerate(&gpu).is_err());
-    assert!(encoder.accelerate(&gpu).is_err());
+    predict(&gpu, &attn)?;
+    predict(&gpu, &layer)?;
+    predict(&gpu, &encoder)?;
     {
-        let mut g = ForwardGraph::new();
-        let x = g.input();
-        assert!(g.multihead_attention(x, x, x, &attn, false).is_err());
-        assert!(g.encoder_layer(x, &layer, false).is_err());
-        assert!(g.decoder(x, x, &decoder, true).is_err());
-        assert!(g.operations().is_empty());
+        decoder.to_dtype(DType::F32)?;
+        let model = decoder.accelerate(&gpu)?;
+        let (target, memory) = (input(2, 4)?, input(2, 5)?);
+        target.set_requires_grad(true)?;
+        memory.set_requires_grad(true)?;
+        let out = decoder.forward_with_memory(&target, &memory, false)?;
+        let seed = input(2, 4)?;
+        out.backward_with_grad(&seed.data())?;
+        let (a, b, dy) = (
+            gpu.upload(&target)?,
+            gpu.upload(&memory)?,
+            gpu.upload(&seed)?,
+        );
+        let start = gpu.transfer_stats();
+        let results = model.vjp(&[&a, &b], &[&dy])?;
+        assert_eq!(gpu.transfer_stats().since(start).downloaded_bytes, 0);
+        close(&results.outputs[0].to_cpu()?, &out);
+        let check = |actual: &xiyiml_gpu::GpuTensor, expected: &Tensor| -> Result<()> {
+            close(
+                &actual.to_cpu()?,
+                &Tensor::new(expected.grad().unwrap(), expected.shape())?,
+            );
+            Ok(())
+        };
+        for (actual, expected) in results.inputs.iter().zip([&target, &memory]) {
+            check(actual.as_ref().unwrap(), expected)?;
+        }
+        for (id, actual) in model.parameter_ids().iter().zip(&results.parameters) {
+            let param = decoder
+                .parameters()
+                .into_iter()
+                .find(|p| p.id() == *id)
+                .unwrap();
+            check(actual.as_ref().unwrap(), &param)?;
+        }
+        let states = decoder.rng_states();
+        model.sync_to_cpu()?;
+        assert_eq!(decoder.rng_states(), states);
     }
     attn.eval();
     layer.eval();

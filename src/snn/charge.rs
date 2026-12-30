@@ -46,7 +46,6 @@ pub(super) enum Charge<F = Factor> {
     Integrate,
     ScaledInput(F),
     DecayInput(F),
-    Retain(F),
     Leak(F),
     Nonlinear(Nonlinear<F>),
 }
@@ -64,7 +63,6 @@ impl Charge {
             Self::Integrate => v.add(x),
             Self::ScaledInput(gain) => v.add(&gain.apply(x)?),
             Self::DecayInput(rate) => v.add(&rate.apply(&x.sub(&relative()?)?)?),
-            Self::Retain(rate) => rate.apply(v)?.add(x),
             Self::Leak(rate) => v.sub(&rate.apply(&relative()?)?)?.add(x),
             Self::Nonlinear(model) => model.apply(x, v),
         }
@@ -75,9 +73,7 @@ impl Charge {
             return false;
         }
         let learned_grad = match self {
-            Self::ScaledInput(f) | Self::DecayInput(f) | Self::Retain(f) | Self::Leak(f) => {
-                f.tracks_grad()
-            }
+            Self::ScaledInput(f) | Self::DecayInput(f) | Self::Leak(f) => f.tracks_grad(),
             Self::Integrate | Self::Nonlinear(_) => false,
         };
         !is_grad_enabled()
@@ -99,7 +95,6 @@ impl Charge {
                 }
                 factor => factor,
             }),
-            Self::Retain(f) => Charge::Retain(f.value()?),
             Self::Leak(f) => Charge::Leak(f.value()?),
             Self::Nonlinear(model) => Charge::Nonlinear(model.values()?),
         })
@@ -307,14 +302,6 @@ impl Charge<Factor<f64>> {
             Self::DecayInput(Factor::Divide(tau)) => {
                 let tau = R::from_f64(*tau);
                 scan!(|x, v| round(v + round(round(x - round(v - rest)) / tau)))
-            }
-            Self::Retain(Factor::Multiply(k)) => {
-                let k = R::from_f64(*k);
-                scan!(|x, v| round(round(v * k) + x))
-            }
-            Self::Retain(Factor::Divide(tau)) => {
-                let tau = R::from_f64(*tau);
-                scan!(|x, v| round(round(v / tau) + x))
             }
             Self::Leak(Factor::Multiply(k)) => {
                 let k = R::from_f64(*k);

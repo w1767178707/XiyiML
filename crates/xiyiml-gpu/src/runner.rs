@@ -1,7 +1,11 @@
 use super::*;
-use crate::cable::Model64;
+use crate::cable::{Model64, Prediction64};
+mod amp;
 mod autograd;
+mod control_flow;
+mod grouped;
 mod higher;
+pub(crate) mod resume;
 pub use xiyiml::autograd::ModelDirection;
 mod edit;
 pub use edit::{GpuHhModelTrainer, ModelHhAdamSnapshot};
@@ -11,6 +15,33 @@ use xiyiml::{
     no_grad,
     optim::{Adam, AdamConfig, Optimizer, Sgd},
 };
+
+/// An independent prediction snapshot from [ModelRunner::predict_async].
+/// CPU execution finishes before return. GPU execution may still be in flight.
+#[derive(Debug)]
+#[must_use = "call wait() to obtain the predicted tensor"]
+pub enum Prediction {
+    Ready(Tensor),
+    Pending(GpuReadback),
+}
+
+impl Prediction {
+    /// Check the request once without waiting for the device.
+    pub fn is_ready(&mut self) -> Result<bool> {
+        match self {
+            Self::Ready(_) => Ok(true),
+            Self::Pending(ticket) => ticket.is_ready(),
+        }
+    }
+
+    /// Get the detached result, waiting for this readback if necessary.
+    pub fn wait(self) -> Result<Tensor> {
+        match self {
+            Self::Ready(y) => Ok(y),
+            Self::Pending(ticket) => ticket.wait(),
+        }
+    }
+}
 
 /// Explicit placement. GPU selection never silently falls back to the host.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +64,34 @@ fn uses_f64(model: &dyn Module) -> bool {
 }
 
 impl Gpu {
+    /// Bind an F64 RNN, GRU, LSTM or cell at a fixed input shape. Supply
+    /// `[input, h0]` or `[input, h0, c0]` to [ModelRunner::forward_multi] and [ModelRunner::vjp].
+    /// Sequences return `[output, hn]` or `[output, hn, cn]`. Cells return
+    /// `[hn]` or `[hn, cn]`. Sequence states are `[layers * directions, batch,
+    /// width]`, omitting the batch axis for unbatched inputs. Cell states
+    /// omit the layer axis. In projected LSTMs only h uses the projected width.
+    pub fn bind_recurrent_f64<'m, M: Module + 'static>(
+        &self,
+        layer: &'m M,
+        input_shape: &[usize],
+    ) -> Result<ModelRunner<'m>> {
+        Ok(ModelRunner(Backend::Double(Box::new(
+            Model64::bind_recurrent(self, layer, input_shape)?,
+        ))))
+    }
+
+    /// Bind a double-precision bilinear layer with separate left and right
+    /// inputs. Use `forward_multi`, `vjp` or `step_with_loss_f64` on the runner.
+    /// The ordinary single-input binding applies the layer to (x, x).
+    pub fn bind_bilinear_f64<'m>(
+        &self,
+        layer: &'m xiyiml::nn::Bilinear,
+    ) -> Result<ModelRunner<'m>> {
+        Ok(ModelRunner(Backend::Double(Box::new(
+            Model64::bind_bilinear(self, layer)?,
+        ))))
+    }
+
     /// Bind an F64 step graph once. Every call infers time from the leading
     /// axis of the streams. State inputs and outputs come last. Use the
     /// regular runner and its Adam session across different sequence lengths.
@@ -183,11 +242,25 @@ impl Device<'_> {
 }
 
 impl<'a> ModelRunner<'a> {
+    /// Run SGD on resident F64 inputs. The closure records GPU operations
+    /// returning a scalar loss and one seed per output, in graph order.
+    /// Only the final loss and the numerical validity flag are read back.
+    pub fn step_with_loss_f64(
+        &mut self,
+        inputs: &[&GpuTensor64],
+        lr: f64,
+        objective: impl FnOnce(&[GpuTensor64]) -> Result<losses::double::Objective>,
+    ) -> Result<f64> {
+        let Backend::Double(model) = &mut self.0 else {
+            return Err(invalid("expected a double precision GPU binding"));
+        };
+        model.step_with_loss(inputs, lr, None, objective)
+    }
     /// Start a fresh Adam, AdamW or AMSGrad session. Set requires_grad before binding.
     pub fn adam(&mut self, config: AdamConfig) -> Result<ModelAdam<'_, 'a>> {
         Ok(ModelAdam(match &mut self.0 {
             Backend::Cpu(m, _) => {
-                AdamBackend::Cpu(*m, Box::new(Adam::with_config(trainable(*m), config)?), 0)
+                AdamBackend::Cpu(*m, Box::new(Adam::with_config(trainable(*m), config)?))
             }
             Backend::Double(m) => {
                 let optimizer = m.adam(config)?;
@@ -208,6 +281,17 @@ impl<'a> ModelRunner<'a> {
     /// Whether the GPU runner keeps inputs, weights, activations and optimizer state in F64.
     pub fn is_gpu_f64(&self) -> bool {
         matches!(self.0, Backend::Double(_))
+    }
+    // Keep the caller's precision until a device ABI explicitly requires F32.
+    fn sgd_rate(&self, lr: impl Into<f64>) -> Result<f64> {
+        let lr = lr.into();
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(invalid("expected a finite positive learning rate"));
+        }
+        if matches!(self.0, Backend::Gpu(_)) {
+            mlp::Update::sgd(lr as f32)?;
+        }
+        Ok(lr)
     }
     /// The generic F32 accelerator. Use [Self::hh_f64] for double HH layers.
     pub fn accelerated(&mut self) -> Option<&mut Accelerated<'a>> {
@@ -231,6 +315,75 @@ impl<'a> ModelRunner<'a> {
         }
     }
 
+    /// Submit an independent prediction. The input may be changed immediately
+    /// and snapshots can be collected out of order. No CPU worker is spawned.
+    pub fn predict_async(&self, x: &Tensor) -> Result<Prediction> {
+        match &self.0 {
+            Backend::Cpu(m, _) => no_grad(|| Ok(Prediction::Ready(m.forward(x)?.copy()))),
+            Backend::Double(m) => m.predict_async(x).map(Prediction::Pending),
+            Backend::Gpu(m) => m.predict_async(x).map(Prediction::Pending),
+        }
+    }
+
+    /// Predict differently shaped batches in input order. At most
+    /// `max_in_flight` independent snapshots are pending at a time.
+    /// Completed outputs are kept on the host. Uses [Self::predict_async],
+    /// so all GPU layers must support device execution. If a later request
+    /// fails, previously submitted work is not rolled back.
+    pub fn predict_pipelined(
+        &self,
+        batches: &[Tensor],
+        max_in_flight: usize,
+    ) -> Result<Vec<Tensor>> {
+        let mut outputs = Vec::new();
+        self.try_for_each_prediction(batches, max_in_flight, |output| {
+            outputs.push(output);
+            Ok(())
+        })?;
+        Ok(outputs)
+    }
+
+    /// Stream predictions in order without collecting all inputs or outputs.
+    /// Accepts owned tensors or references, including lazy iterators. At most
+    /// `max_in_flight` snapshots are pending. A zero limit is rejected before
+    /// reading the iterator. Errors stop submission and discard pending results.
+    /// Already submitted work and completed callbacks are not rolled back.
+    pub fn try_for_each_prediction<T: std::borrow::Borrow<Tensor>>(
+        &self,
+        batches: impl IntoIterator<Item = T>,
+        max_in_flight: usize,
+        mut consume: impl FnMut(Tensor) -> Result<()>,
+    ) -> Result<()> {
+        if max_in_flight == 0 {
+            return Err(invalid("max_in_flight must be positive"));
+        }
+        let mut pending = std::collections::VecDeque::new();
+        for x in batches {
+            pending.push_back(self.predict_async(x.borrow())?);
+            if pending.len() == max_in_flight {
+                consume(pending.pop_front().unwrap().wait()?)?;
+            }
+        }
+        for ticket in pending {
+            consume(ticket.wait()?)?;
+        }
+        Ok(())
+    }
+
+    /// Evaluate a nonempty set of equal-shaped inputs independently, stacking
+    /// outputs on a new leading axis. Reductions keep their original batch axis.
+    /// For repeated groups, keep the stream returned by [Self::bind_inference].
+    pub fn predict_many(&self, batches: &[Tensor]) -> Result<Tensor> {
+        if batches.is_empty() {
+            return Err(invalid("expected at least one batch"));
+        }
+        match &self.0 {
+            Backend::Gpu(m) => m.predict_many(batches),
+            Backend::Double(m) => m.predict_many(batches),
+            Backend::Cpu(m, _) => predict_cpu_many(*m, batches),
+        }
+    }
+
     pub fn predict_classes(&self, x: &Tensor) -> Result<Vec<usize>> {
         match &self.0 {
             Backend::Cpu(..) | Backend::Double(..) => classes(self.predict(x)?),
@@ -239,11 +392,11 @@ impl<'a> ModelRunner<'a> {
     }
 
     /// One mean cross-entropy SGD step. Keeps CPU optimizer state between batches.
-    pub fn train_batch(&mut self, x: &Tensor, labels: &[usize], lr: f32) -> Result<f64> {
-        mlp::Update::sgd(lr)?;
+    pub fn train_batch(&mut self, x: &Tensor, labels: &[usize], lr: impl Into<f64>) -> Result<f64> {
+        let lr = self.sgd_rate(lr)?;
         match &mut self.0 {
-            Backend::Double(m) => train_classes64(m, x, labels, lr as f64, None),
-            Backend::Gpu(m) => m.train_batch(x, labels, lr),
+            Backend::Double(m) => train_classes64(m, x, labels, lr, None),
+            Backend::Gpu(m) => m.train_batch(x, labels, lr as f32),
             Backend::Cpu(m, opt) => {
                 Ok(cpu_train(*m, opt, x, CpuTarget::Classes(labels), lr, 1)?[0])
             }
@@ -274,10 +427,9 @@ impl<'a> ModelRunner<'a> {
     pub fn prepare_mse(&self, x: &Tensor, target: &Tensor) -> Result<PreparedBatch> {
         Ok(PreparedBatch(match &self.0 {
             Backend::Cpu(..) => no_grad(|| Batch::Cpu(x.copy(), CpuLabels::Mse(target.copy()))),
-            Backend::Double(m) => Batch::Double(
-                m.gpu().upload_cable_f64(x)?,
-                m.gpu().upload_cable_f64(target)?,
-            ),
+            Backend::Double(m) => {
+                Batch::Double(m.upload_input(x)?, m.gpu().upload_cable_f64(target)?)
+            }
             Backend::Gpu(m) => Batch::Gpu(
                 m.upload_input(x)?,
                 DeviceLabels::Mse(m.gpu().upload(target)?),
@@ -285,16 +437,22 @@ impl<'a> ModelRunner<'a> {
         }))
     }
 
-    pub fn train_mse_batch(&mut self, x: &Tensor, target: &Tensor, lr: f32) -> Result<f64> {
-        mlp::Update::sgd(lr)?;
+    pub fn train_mse_batch(
+        &mut self,
+        x: &Tensor,
+        target: &Tensor,
+        lr: impl Into<f64>,
+    ) -> Result<f64> {
+        let lr = self.sgd_rate(lr)?;
         match &mut self.0 {
             Backend::Cpu(m, opt) => Ok(cpu_train(*m, opt, x, CpuTarget::Mse(target), lr, 1)?[0]),
-            Backend::Double(m) => train_mse64(m, x, target, lr as f64, None),
+            Backend::Double(m) => train_mse64(m, x, target, lr, None),
             Backend::Gpu(m) => {
                 let x = m.upload_input(x)?;
                 let t = m.gpu().upload(target)?;
                 let gpu = m.gpu().clone();
-                gpu.compute_host(|| m.step(&x, Target::Mse(&t), lr))?.item()
+                gpu.compute_host(|| m.step(&x, Target::Mse(&t), lr as f32))?
+                    .item()
             }
         }
     }
@@ -303,25 +461,27 @@ impl<'a> ModelRunner<'a> {
     pub fn train_prepared(
         &mut self,
         batch: &PreparedBatch,
-        lr: f32,
+        lr: impl Into<f64>,
         steps: usize,
     ) -> Result<Vec<f64>> {
-        mlp::Update::sgd(lr)?;
+        let lr = self.sgd_rate(lr)?;
         validate_steps(steps)?;
         match (&mut self.0, &batch.0) {
             (Backend::Cpu(m, opt), Batch::Cpu(x, y)) => {
                 cpu_train(*m, opt, x, y.target(), lr, steps)
             }
             (Backend::Double(m), Batch::Classes64(x, y, max)) => (0..steps)
-                .map(|_| m.train_classes(x, y, *max, lr as f64, None))
+                .map(|_| m.train_classes(x, y, *max, lr, None))
                 .collect(),
-            (Backend::Double(m), Batch::Double(x, y)) => (0..steps)
-                .map(|_| m.train_mse(x, y, lr as f64, None))
-                .collect(),
+            (Backend::Double(m), Batch::Double(x, y)) => {
+                (0..steps).map(|_| m.train_mse(x, y, lr, None)).collect()
+            }
             (Backend::Gpu(m), Batch::Gpu(x, y)) => {
                 let t = y.target();
                 let gpu = m.gpu().clone();
-                Ok(gpu.compute_host(|| m.step_many(x, t, lr, steps))?.data())
+                Ok(gpu
+                    .compute_host(|| m.step_many(x, t, lr as f32, steps))?
+                    .data())
             }
             _ => Err(invalid("prepare the batch on the model device")),
         }
@@ -331,7 +491,7 @@ impl<'a> ModelRunner<'a> {
     pub fn bind_inference(&self, x: &Tensor) -> Result<InferenceStream<'_>> {
         Ok(InferenceStream(match &self.0 {
             Backend::Cpu(m, _) => Stream::Cpu(*m, no_grad(|| x.copy())),
-            Backend::Double(m) => Stream::Double(m, m.gpu().upload_cable_f64(x)?),
+            Backend::Double(m) => Stream::Double(Box::new(Prediction64::bind(m, x)?)),
             Backend::Gpu(m) => Stream::Gpu(Box::new(m.bind_host(x)?)),
         }))
     }
@@ -402,11 +562,7 @@ fn prepare_classes64(
         .max()
         .ok_or_else(|| invalid("expected at least one label"))?;
     let t = Tensor::new(labels.iter().map(|&n| n as f64).collect(), [labels.len()])?;
-    Ok((
-        m.gpu().upload_cable_f64(x)?,
-        m.gpu().upload_cable_f64(&t)?,
-        max,
-    ))
+    Ok((m.upload_input(x)?, m.gpu().upload_cable_f64(&t)?, max))
 }
 fn train_classes64(
     m: &mut Model64<'_>,
@@ -425,7 +581,7 @@ fn train_mse64(
     lr: f64,
     adam: Option<&mut GpuCableAdam64>,
 ) -> Result<f64> {
-    let input = m.gpu().upload_cable_f64(x)?;
+    let input = m.upload_input(x)?;
     let target = m.gpu().upload_cable_f64(target)?;
     m.train_mse(&input, &target, lr, adam)
 }
@@ -435,14 +591,14 @@ fn cpu_train(
     opt: &mut Option<Box<Sgd>>,
     x: &Tensor,
     target: CpuTarget<'_>,
-    lr: f32,
+    lr: f64,
     steps: usize,
 ) -> Result<Vec<f64>> {
     let sgd = sgd_for(m, opt, lr)?;
-    enable_grad(|| cpu_steps(m, sgd, x, target, steps, &mut 0))
+    enable_grad(|| cpu_steps(m, sgd, x, target, steps))
 }
 
-fn sgd_for<'a>(m: &dyn Module, opt: &'a mut Option<Box<Sgd>>, lr: f32) -> Result<&'a mut Sgd> {
+fn sgd_for<'a>(m: &dyn Module, opt: &'a mut Option<Box<Sgd>>, lr: f64) -> Result<&'a mut Sgd> {
     let params = trainable(m);
     if !opt.as_ref().is_some_and(|prev| {
         prev.parameters()
@@ -450,10 +606,10 @@ fn sgd_for<'a>(m: &dyn Module, opt: &'a mut Option<Box<Sgd>>, lr: f32) -> Result
             .map(Tensor::id)
             .eq(params.iter().map(Tensor::id))
     }) {
-        *opt = Some(Box::new(Sgd::new(params, lr as f64)?));
+        *opt = Some(Box::new(Sgd::new(params, lr)?));
     }
     let sgd = opt.as_mut().expect("SGD initialized above");
-    sgd.set_learning_rate(lr as f64)?;
+    sgd.set_learning_rate(lr)?;
     Ok(sgd.as_mut())
 }
 
@@ -492,8 +648,10 @@ fn cpu_steps(
     x: &Tensor,
     target: CpuTarget<'_>,
     steps: usize,
-    done: &mut u64,
 ) -> Result<Vec<f64>> {
+    // Inputs stay fixed across the inner steps. The cache checks the
+    // tensor identity and storage version on each use.
+    let _input_cache = (steps > 1).then(|| xiyiml::cpu::cache_online_input(x));
     (0..steps)
         .map(|_| {
             opt.zero_grad();
@@ -505,7 +663,6 @@ fn cpu_steps(
             let value = objective.item()?;
             objective.backward()?;
             opt.step()?;
-            *done += 1;
             Ok(value)
         })
         .collect()
@@ -515,22 +672,33 @@ fn cpu_steps(
 pub struct ModelAdam<'net, 'model>(AdamBackend<'net, 'model>);
 #[derive(Debug)]
 enum AdamBackend<'net, 'model> {
-    Cpu(&'model dyn Module, Box<Adam>, u64),
+    Cpu(&'model dyn Module, Box<Adam>),
     Gpu(Box<AcceleratedAdam<'net, 'model>>),
     Double(&'net mut Model64<'model>, Box<GpuCableAdam64>),
 }
 
 impl ModelAdam<'_, '_> {
+    /// Adam-family update using a resident F64 objective. See [ModelRunner::step_with_loss_f64].
+    pub fn step_with_loss_f64(
+        &mut self,
+        inputs: &[&GpuTensor64],
+        objective: impl FnOnce(&[GpuTensor64]) -> Result<losses::double::Objective>,
+    ) -> Result<f64> {
+        let AdamBackend::Double(model, optimizer) = &mut self.0 else {
+            return Err(invalid("expected a double precision GPU binding"));
+        };
+        model.step_with_loss(inputs, 0., Some(optimizer), objective)
+    }
     pub fn steps(&self) -> u64 {
         match &self.0 {
-            AdamBackend::Cpu(_, _, steps) => *steps,
+            AdamBackend::Cpu(_, opt) => opt.steps(),
             AdamBackend::Double(_, opt) => opt.steps(),
             AdamBackend::Gpu(opt) => opt.steps(),
         }
     }
     pub fn set_learning_rate(&mut self, lr: f64) -> Result<()> {
         match &mut self.0 {
-            AdamBackend::Cpu(_, opt, _) => opt.set_learning_rate(lr),
+            AdamBackend::Cpu(_, opt) => opt.set_learning_rate(lr),
             AdamBackend::Double(_, opt) => opt.set_learning_rate(lr),
             AdamBackend::Gpu(opt) => opt.set_learning_rate(lr),
         }
@@ -544,8 +712,8 @@ impl ModelAdam<'_, '_> {
     }
     pub fn train_batch(&mut self, x: &Tensor, labels: &[usize]) -> Result<f64> {
         match &mut self.0 {
-            AdamBackend::Cpu(m, opt, done) => {
-                Ok(Self::cpu(*m, opt, done, x, CpuTarget::Classes(labels), 1)?[0])
+            AdamBackend::Cpu(m, opt) => {
+                Ok(Self::cpu(*m, opt, x, CpuTarget::Classes(labels), 1)?[0])
             }
             AdamBackend::Double(m, opt) => train_classes64(m, x, labels, 0., Some(opt)),
             AdamBackend::Gpu(opt) => opt.train_batch(x, labels),
@@ -553,9 +721,7 @@ impl ModelAdam<'_, '_> {
     }
     pub fn train_mse_batch(&mut self, x: &Tensor, target: &Tensor) -> Result<f64> {
         match &mut self.0 {
-            AdamBackend::Cpu(m, opt, done) => {
-                Ok(Self::cpu(*m, opt, done, x, CpuTarget::Mse(target), 1)?[0])
-            }
+            AdamBackend::Cpu(m, opt) => Ok(Self::cpu(*m, opt, x, CpuTarget::Mse(target), 1)?[0]),
             AdamBackend::Double(m, opt) => train_mse64(m, x, target, 0., Some(opt)),
             AdamBackend::Gpu(opt) => {
                 let gpu = opt.model().gpu().clone();
@@ -569,8 +735,8 @@ impl ModelAdam<'_, '_> {
     pub fn train_prepared(&mut self, batch: &PreparedBatch, steps: usize) -> Result<Vec<f64>> {
         validate_steps(steps)?;
         match (&mut self.0, &batch.0) {
-            (AdamBackend::Cpu(m, opt, done), Batch::Cpu(x, y)) => {
-                Self::cpu(*m, opt, done, x, y.target(), steps)
+            (AdamBackend::Cpu(m, opt), Batch::Cpu(x, y)) => {
+                Self::cpu(*m, opt, x, y.target(), steps)
             }
             (AdamBackend::Double(m, opt), Batch::Classes64(x, y, max)) => (0..steps)
                 .map(|_| m.train_classes(x, y, *max, 0., Some(opt)))
@@ -590,13 +756,12 @@ impl ModelAdam<'_, '_> {
     fn cpu(
         m: &dyn Module,
         opt: &mut Adam,
-        done: &mut u64,
         x: &Tensor,
         y: CpuTarget<'_>,
         steps: usize,
     ) -> Result<Vec<f64>> {
         Self::check_cpu(m, opt)?;
-        enable_grad(|| cpu_steps(m, opt, x, y, steps, done))
+        enable_grad(|| cpu_steps(m, opt, x, y, steps))
     }
     fn check_cpu(m: &dyn Module, opt: &Adam) -> Result<()> {
         if !trainable(m)
@@ -618,32 +783,44 @@ pub struct InferenceStream<'a>(Stream<'a>);
 enum Stream<'a> {
     Cpu(&'a dyn Module, Tensor),
     Gpu(Box<BoundInference<'a>>),
-    Double(&'a Model64<'a>, GpuCableTensor64),
+    Double(Box<Prediction64<'a>>),
 }
+fn predict_cpu_many(m: &dyn Module, batches: &[Tensor]) -> Result<Tensor> {
+    let first = &batches[0];
+    let shape = first.shape_ref();
+    if batches
+        .iter()
+        .any(|x| x.shape_ref() != shape || x.dtype() != first.dtype())
+    {
+        return Err(invalid("expected batches of matching shape and dtype"));
+    }
+    no_grad(|| {
+        let ys = batches
+            .iter()
+            .map(|x| m.forward(x))
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::stack(&ys, 0)
+    })
+}
+
 impl InferenceStream<'_> {
     pub fn write_input(&mut self, x: &Tensor) -> Result<()> {
         match &mut self.0 {
             Stream::Cpu(_, slot) => {
-                if x.shape() != slot.shape() || x.dtype() != slot.dtype() {
+                if x.shape_ref() != slot.shape_ref() || x.dtype() != slot.dtype() {
                     return Err(invalid("expected bound input shape and dtype"));
                 }
                 *slot = no_grad(|| x.copy());
                 Ok(())
             }
-            Stream::Double(m, slot) => {
-                if slot.shape() != x.shape() {
-                    return Err(invalid("expected bound input shape and dtype"));
-                }
-                *slot = m.gpu().upload_cable_f64(x)?;
-                Ok(())
-            }
+            Stream::Double(plan) => plan.write_input(x),
             Stream::Gpu(plan) => plan.write_input(x),
         }
     }
     pub fn predict(&mut self) -> Result<Tensor> {
         match &mut self.0 {
             Stream::Cpu(m, x) => no_grad(|| m.forward(x)),
-            Stream::Double(m, x) => m.predict_prepared(x),
+            Stream::Double(plan) => plan.predict(),
             Stream::Gpu(plan) => plan.predict(),
         }
     }
@@ -654,41 +831,24 @@ impl InferenceStream<'_> {
         }
     }
     /// Run independent same-shaped requests, stacking the outputs on a new leading axis.
+    /// The last request remains bound for [Self::predict]. Replayable F64
+    /// graphs can share one transfer when both stacks fit on the GPU. Dynamic
+    /// scans, token inputs and host-stateful layers run individually in order.
     pub fn predict_many(&mut self, batches: &[Tensor]) -> Result<Tensor> {
         if batches.is_empty() {
             return Err(invalid("expected at least one batch"));
         }
         match &mut self.0 {
-            Stream::Cpu(m, slot) => no_grad(|| {
-                if batches
-                    .iter()
-                    .any(|x| x.shape() != slot.shape() || x.dtype() != slot.dtype())
+            Stream::Cpu(m, slot) => {
+                if batches[0].shape_ref() != slot.shape_ref() || batches[0].dtype() != slot.dtype()
                 {
                     return Err(invalid("expected bound input shape and dtype"));
                 }
-                let ys = batches
-                    .iter()
-                    .map(|x| m.forward(x))
-                    .collect::<Result<Vec<_>>>()?;
-                let result = Tensor::stack(&ys, 0)?;
-                *slot = batches[batches.len() - 1].copy();
+                let result = predict_cpu_many(*m, batches)?;
+                *slot = no_grad(|| batches[batches.len() - 1].copy());
                 Ok(result)
-            }),
-            Stream::Double(m, slot) => {
-                if batches
-                    .iter()
-                    .any(|x| x.shape() != slot.shape() || x.dtype() != DType::F64)
-                {
-                    return Err(invalid("expected bound input shape and dtype"));
-                }
-                let mut outputs = Vec::with_capacity(batches.len());
-                for x in batches {
-                    let next = m.gpu().upload_cable_f64(x)?;
-                    outputs.push(m.predict_prepared(&next)?);
-                    *slot = next;
-                }
-                Tensor::stack(&outputs, 0)
             }
+            Stream::Double(plan) => plan.predict_many(batches),
             Stream::Gpu(plan) => plan.predict_many(batches),
         }
     }

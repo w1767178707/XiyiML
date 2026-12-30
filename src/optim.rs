@@ -1281,6 +1281,10 @@ pub struct Adam {
     inner: Engine,
 }
 impl Adam {
+    /// Number of completed optimizer steps, including those restored from a checkpoint.
+    pub fn steps(&self) -> u64 {
+        self.inner.state.step
+    }
     pub fn new(p: Vec<Tensor>, lr: f64) -> Result<Self> {
         Self::with_config(
             p,

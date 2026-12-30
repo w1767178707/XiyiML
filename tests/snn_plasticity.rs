@@ -309,3 +309,29 @@ fn invalid_streams_and_overflow_leave_history_and_parameters_intact() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn tensor_modulation_broadcasts_channels_and_rejects_invalid_outputs() -> Result<()> {
+    let weights = Tensor::parameter(vec![0.25, 0.5, 0.75, 1.], [2, 2])?;
+    let x = Tensor::new(vec![1., 0., 0., 1.], [2, 1, 2])?;
+    let y = Tensor::new(vec![0., 1., 1., 0.], [2, 1, 2])?;
+    let mut local = Stdp::linear(&weights, StdpConfig::default())?
+        .with_modulation(|w| Ok((w.square()?, w.mean_dim(1, true)?)));
+    let delta = local.multi_step(&x, &y, None)?;
+    assert!(!delta.requires_grad());
+    let mut expected = Stdp::linear(
+        &weights,
+        StdpConfig {
+            f_pre: |v| v * v,
+            f_post: |v| if v <= 0.5 { 0.375 } else { 0.875 },
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(delta.data(), expected.multi_step(&x, &y, None)?.data());
+    let mut bad = Stdp::linear(&weights, StdpConfig::default())?
+        .with_modulation(|w| Ok((w.clone(), Tensor::zeros(&[3])?)));
+    assert!(bad.train_sequence(&x, &y, None, 0.1).is_err());
+    assert!(bad.state().is_none());
+    assert_eq!(weights.data(), [0.25, 0.5, 0.75, 1.]);
+    Ok(())
+}

@@ -1,3 +1,5 @@
+#[path = "sequence.rs"]
+mod sequence;
 use super::*;
 use xiyiml_gpu::{ModelDirection, ModelGradients};
 
@@ -484,5 +486,151 @@ fn batched_products_broadcast_heads_and_vectors_in_both_reverse_sweeps() -> Resu
             .forward_multi(&[&input(&[2, 4, 14], 8)?, &y])
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan shaderFloat64"]
+fn flex64_graph_preserves_sub_f32_signal_and_joint_derivatives() -> Result<()> {
+    use xiyiml::snn::flex::FlexSn;
+    let gpu = Gpu::new()?;
+    assert!(gpu.supports_cable_f64());
+    let gain = Tensor::new(vec![1. + 2e-11, 0.75], [2])?;
+    gain.set_requires_grad(true)?;
+    let base = Tensor::full(&[], 0.25 + 1e-11, DType::F64)?;
+    let cell = FlexSn::portable(
+        [0.5 + 3e-11],
+        [("base", base), ("gain", gain)],
+        |x, [v], [b, g]| {
+            let u = (x * g + v * b).tanh();
+            (u.square() + u.sigmoid(), [u])
+        },
+    )?;
+    let net = ForwardGraph::build(|g, x| {
+        let a = g.apply(x, &cell)?;
+        let b = g.apply(a, &cell)?;
+        g.add(a, b)
+    })?;
+    let x = input(&[2, 4, 2], 1)?;
+    let target = input(&[2, 4, 2], 5)?;
+    verify(&gpu, &net, &[&x], &target, 2e-11)?;
+    let model = Device::Gpu(&gpu).bind_f64(&cell)?;
+    let a = Tensor::new(vec![0.3, 0.3, 0.3 + 2e-10, 0.3], [2, 1, 2])?;
+    let y = model
+        .forward_resident_f64(&[&gpu.upload_f64(&a)?])?
+        .remove(0)
+        .to_cpu()?;
+    close(&y, &cell.forward(&a)?, 3e-14);
+    assert!((y.data()[0] - y.data()[2]).abs() > 1e-11);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan shaderFloat64"]
+fn flex64_hard_spike_rate_and_standard_plif() -> Result<()> {
+    use xiyiml::nn::StepMode;
+    use xiyiml::snn::{Neuron, SpikingLayer, Surrogate, flex::FlexSn};
+    let gpu = Gpu::new()?;
+    let gain = Tensor::full(&[], 0.75 + 4e-11, DType::F64)?;
+    gain.set_requires_grad(true)?;
+    let cell = FlexSn::portable([0.125], [("gain", gain)], |x, [v], [w]| {
+        let h = v * 0.5 + x * w;
+        let y = (h - 0.37).spike(Surrogate::ATan { alpha: 1.4 + 1e-10 });
+        (y, [h - y * 0.37])
+    })?;
+    let mut layer = SpikingLayer::rate(cell);
+    layer.set_step_mode(StepMode::TimeLast);
+    let x = input(&[2, 3, 5], 4)?;
+    let target = input(&[2, 3], 9)?;
+    verify(
+        &gpu,
+        &ForwardGraph::build(|g, x| g.apply(x, &layer))?,
+        &[&x],
+        &target,
+        2e-11,
+    )?;
+    let mut plif = SpikingLayer::rate(Neuron::parametric_lif(
+        2.35,
+        false,
+        Default::default(),
+        DType::F64,
+    )?);
+    plif.set_step_mode(StepMode::TimeLast);
+    verify(
+        &gpu,
+        &ForwardGraph::build(|g, x| g.apply(x, &plif))?,
+        &[&x],
+        &target,
+        2e-11,
+    )
+}
+
+#[test]
+#[ignore = "requires Vulkan shaderFloat64"]
+fn flex64_callback_branches_loop_and_linear_projection() -> Result<()> {
+    use xiyiml::snn::flex::{FlexSn, flex_if, flex_repeat};
+    let gpu = Gpu::new()?;
+    let gain = Tensor::new(vec![0.25, 0.5, 0.75 + 1e-10], [3])?;
+    gain.set_requires_grad(true)?;
+    let cell = FlexSn::callback_core([0.125], [("gain", gain)], |[x, n], [v], [w]| {
+        let start = flex_if(&x.gt(v)?, [v.add(x)?], [v.sub(x)?])?;
+        let [u] = flex_repeat(start, n, 3, |_, [a]| Ok([a.mul(w)?.add(x)?.tanh()?]))?;
+        Ok(([u.clone()], [u]))
+    })?;
+    let l = Linear::new(3, 2, true, &mut Rng::new(72))?;
+    l.to_dtype(DType::F64)?;
+    let net = ForwardGraph::build(|g, x| {
+        let y = g.apply(x, &cell)?;
+        g.apply(y, &l)
+    })?;
+    let x = Tensor::new(
+        (0..24)
+            .flat_map(|i| [(i as f64 * 0.2).sin(), (i % 4) as f64])
+            .collect(),
+        [2, 4, 3, 2],
+    )?;
+    verify(&gpu, &net, &[&x], &input(&[2, 4, 2], 4)?, 4e-11)
+}
+
+#[test]
+#[ignore = "requires Vulkan shaderFloat64"]
+fn flex64_checkpoint_checks_equation_constants_and_recovers_adam() -> Result<()> {
+    use xiyiml::snn::flex::FlexSn;
+    let gpu = Gpu::new()?;
+    let make = |decay: f64, gain: f64| {
+        let w = Tensor::full(&[], gain, DType::F64)?;
+        w.set_requires_grad(true)?;
+        let d = Tensor::full(&[], decay, DType::F64)?;
+        FlexSn::portable([0.0], [("gain", w), ("decay", d)], |x, [v], [w, d]| {
+            let h = (x * w + v * d).sin();
+            (h.atan(), [h])
+        })
+    };
+    let cell = make(0.5, 0.4)?;
+    let x = input(&[2, 4, 3], 4)?;
+    let target = input(&x.shape(), 7)?;
+    let mut net = Device::Gpu(&gpu).bind_f64(&cell)?;
+    close(&net.predict(&x)?, &cell.forward(&x)?, 5e-13);
+    let mut opt = net.adam(Default::default())?;
+    opt.train_mse_batch(&x, &target)?;
+    let path = std::env::temp_dir().join(format!("xiyi-flex64-{}.safetensors", std::process::id()));
+    opt.save_checkpoint(&path, &Default::default())?;
+    let bad = make(0.5 + 1e-11, 0.1)?;
+    let mut wrong = Device::Gpu(&gpu).bind_f64(&bad)?;
+    assert!(
+        wrong
+            .adam(Default::default())?
+            .load_checkpoint(&path)
+            .is_err()
+    );
+    let replacement = make(0.5, -0.2)?;
+    let mut rebound = Device::Gpu(&gpu).bind_f64(&replacement)?;
+    let mut restored = rebound.adam(Default::default())?;
+    let _state = restored.load_checkpoint(&path)?;
+    std::fs::remove_file(path)?;
+    assert_eq!(opt.steps(), restored.steps());
+    opt.train_mse_batch(&x, &target)?;
+    restored.train_mse_batch(&x, &target)?;
+    close(&opt.predict(&x)?, &restored.predict(&x)?, 0.);
     Ok(())
 }

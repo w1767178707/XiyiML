@@ -168,3 +168,27 @@ fn empty_rows_higher_order_frozen_and_dtype_fallback() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn borrowed_f32_data_keeps_order_bits_and_live_storage() -> Result<()> {
+    let mut values = vec![0_f32; 65536];
+    values[..3].copy_from_slice(&[-0., f32::from_bits(0x7fc0_1543), 5.]);
+    let first = Tensor::from_f32_slice(&values, &[128, 512])?;
+    let held = first.transpose(0, 1)?;
+    drop(first);
+    values.fill(1.);
+    let second = Tensor::from_f32_slice(&values, &[256, 256])?;
+    assert_eq!(second.shape_ref(), &[256, 256]);
+    assert_eq!(held.shape_ref(), &[512, 128]);
+    held.cpu_read(
+        |v| {
+            assert_eq!(v[0].to_bits(), (-0_f32).to_bits());
+            assert_eq!(v[128].to_bits(), 0x7fc0_1543);
+            assert_eq!(v[256], 5.);
+        },
+        |_| unreachable!(),
+    )?;
+    assert!(Tensor::from_f32_slice(&values, &[1]).is_err());
+    assert!(Tensor::from_f32_slice(&[1.], &[usize::MAX, 2]).is_err());
+    Ok(())
+}

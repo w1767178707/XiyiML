@@ -54,6 +54,43 @@ fn check<M: Module + 'static>(gpu: &Gpu, mut layer: M, shape: &[usize]) -> Resul
 
 #[test]
 #[ignore = "requires hardware Vulkan compute"]
+fn host_and_resident_replays_share_the_random_stream_with_gradients() -> Result<()> {
+    fn check_draws<M: Module + 'static>(gpu: &Gpu, layer: M) -> Result<()> {
+        let net = gpu.accelerate(&layer)?;
+        let x = input(&[7, 11])?;
+        let view = input(&[11, 7])?.transpose(0, 1)?;
+        let gx = gpu.upload(&x)?;
+        let held = net.forward(&gx)?;
+        let first = layer.forward(&x)?;
+        for batch in [&x, &view, &input(&[3, 5])?, &view, &x] {
+            let before = gpu.transfer_stats();
+            close(&net.predict(batch)?, &layer.forward(batch)?);
+            let cost = gpu.transfer_stats().since(before);
+            assert_eq!((cost.submissions, cost.waits), (1, 1));
+            close(
+                &net.forward_multi(&[&gx])?[0].to_cpu()?,
+                &layer.forward(&x)?,
+            );
+        }
+        // With the input itself as seed, both piecewise linear operators
+        // must reproduce their exact forward draw in the input gradient.
+        let grad = net.vjp(&[&gx], &[&gx])?;
+        let expected = layer.forward(&x)?;
+        close(&grad.outputs[0].to_cpu()?, &expected);
+        close(&grad.inputs[0].as_ref().unwrap().to_cpu()?, &expected);
+        close(&held.to_cpu()?, &first);
+        let states = layer.rng_states();
+        net.sync_to_cpu()?;
+        assert_eq!(states, layer.rng_states());
+        Ok(())
+    }
+    let gpu = Gpu::new()?;
+    check_draws(&gpu, nn::Dropout::new(0.4, 443)?)?;
+    check_draws(&gpu, nn::RRelu::new(0.1, 0.3, 665)?)
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
 fn splitmix_matches_cpu_across_shapes_and_stream_replays() -> Result<()> {
     let gpu = Gpu::new()?;
     let shape = &[3, 7, 5, 11];
@@ -63,6 +100,9 @@ fn splitmix_matches_cpu_across_shapes_and_stream_replays() -> Result<()> {
         check(&gpu, nn::AlphaDropout::new(prob, 875)?, shape)?;
         check(&gpu, nn::FeatureAlphaDropout::new(prob, 1032)?, shape)?;
     }
+    check(&gpu, nn::Dropout1d::new(0.42, 321)?, &[7, 11])?;
+    check(&gpu, nn::Dropout2d::new(0.42, 321)?, &[3, 7, 11])?;
+    check(&gpu, nn::Dropout3d::new(0.42, 321)?, &[3, 7, 5, 11])?;
     for mode in [
         StepMode::TimeMajor,
         StepMode::BatchFirst,
@@ -109,6 +149,9 @@ fn gradients<M: Module + 'static>(gpu: &Gpu, dropout: M) -> Result<()> {
         close(&actual.to_cpu()?, &objective);
         objective.backward()?;
         opt.step()?;
+        // A previously encoded prediction must see updated parameters and
+        // advance the same stream used by the next training pass.
+        close(&net.predict(&x)?, &graph.forward(&x)?);
     }
     let expected = graph
         .parameters()

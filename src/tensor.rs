@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     rc::{Rc, Weak},
+    sync::Arc,
 };
 mod activation;
 pub(crate) use activation::{gate_block, positive_part, positive_part_f32};
@@ -38,6 +39,7 @@ mod research_ops;
 mod search_hist;
 mod selection;
 mod shape_utils;
+mod softmax;
 mod statistics;
 mod update;
 pub use calculus::GradientSpacing;
@@ -74,7 +76,24 @@ pub fn set_grad_enabled<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
 
 type Backward = dyn Fn(&[f64]) -> Result<Vec<Vec<f64>>>;
 type GraphBackward = dyn Fn(&Tensor) -> Result<Vec<Tensor>>;
-type OptionalBackward = dyn Fn(&[f64]) -> Result<Vec<Option<Vec<f64>>>>;
+type Contributions = Result<Vec<Option<Vec<f64>>>>;
+type BorrowedBackward = dyn Fn(&[f64]) -> Contributions;
+type SharedBackward = dyn Fn(&[f64], Option<&Arc<Vec<f64>>>) -> Contributions;
+
+#[derive(Clone)]
+enum OptionalBackward {
+    Borrowed(Rc<BorrowedBackward>),
+    Shared(Rc<SharedBackward>),
+}
+impl OptionalBackward {
+    fn apply(&self, seed: &[f64]) -> Contributions {
+        match self {
+            Self::Borrowed(rule) => rule(seed),
+            Self::Shared(rule) => rule(seed, None),
+        }
+    }
+}
+type TensorVjp = dyn Fn(&[(Tensor, u64)], &Tensor) -> Result<Vec<Option<Tensor>>>;
 type OptionalGraphBackward = dyn Fn(&Tensor) -> Result<Vec<Option<Tensor>>>;
 type PostHook = Rc<dyn Fn()>;
 
@@ -105,8 +124,51 @@ impl Buffer {
         {
             return (None, false);
         }
-        let buffer = CPU_DESTINATION.try_with(Cell::take).ok().flatten();
+        let bytes = count * dtype.element_size();
+        let buffer = CPU_DESTINATIONS
+            .try_with(|cache| {
+                let mut cache = cache.borrow_mut();
+                let index = cache
+                    .iter()
+                    .rposition(|v| v.dtype() == dtype && v.byte_len() == bytes)?;
+                Some(cache.remove(index))
+            })
+            .ok()
+            .flatten();
         (buffer, true)
+    }
+
+    fn recycle(self) {
+        // Keep the working set bounded even for changing batch sizes. Only
+        // exact-capacity buffers are admitted so the byte budget is physical.
+        let bytes = self.byte_len();
+        if !REUSE_BYTES.contains(&bytes)
+            || !match &self {
+                Self::F32(v) => v.len() == v.capacity(),
+                Self::F64(v) => v.len() == v.capacity(),
+                _ => false,
+            }
+        {
+            return;
+        }
+        let _ = CPU_DESTINATIONS.try_with(|cache| {
+            let mut cache = cache.borrow_mut();
+            while cache.len() >= 3
+                || cache.iter().map(Self::byte_len).sum::<usize>() + bytes > *REUSE_BYTES.end()
+            {
+                cache.remove(0);
+            }
+            cache.push(self);
+        });
+    }
+    fn empty_f32(count: usize) -> (Vec<f32>, bool) {
+        let (cached, recycle) = Self::destination(DType::F32, count);
+        let mut values = match cached {
+            Some(Self::F32(v)) => v,
+            _ => Vec::new(),
+        };
+        values.clear();
+        (values, recycle)
     }
     fn byte_len(&self) -> usize {
         let n = match self {
@@ -165,9 +227,10 @@ struct Storage {
     recycle: bool,
 }
 
-// Reuse one large destination per thread, only after the last view has gone.
+// A forward output, temporary F32 seed and F64 adjoint can coexist in
+// the original 8 MiB per-thread budget. Views must release storage first.
 thread_local! {
-    static CPU_DESTINATION: Cell<Option<Buffer>> = const { Cell::new(None) };
+    static CPU_DESTINATIONS: RefCell<Vec<Buffer>> = const { RefCell::new(Vec::new()) };
     static JOIN_GRADS: RefCell<JoinGradients> = const { RefCell::new(JoinGradients {
         width: 0, limit: 0, buffers: Vec::new(),
     }) };
@@ -191,6 +254,8 @@ impl JoinGradients {
         Self::weight_prefix(width, width)
     }
 
+    // All weight callers overwrite every output, so reused entries can keep
+    // their length and skip a redundant zero fill before the contraction.
     // The caller appends complete worker blocks. Reserve the whole gradient
     // once, but initialize only the part computed on this thread.
     pub(crate) fn weight_prefix(width: usize, len: usize) -> Vec<f64> {
@@ -234,17 +299,18 @@ impl JoinGradients {
                 std::mem::take(&mut pool.buffers)
             })
             .unwrap_or_default();
+        // Concatenation appends to each buffer instead of overwriting it.
+        rows.iter_mut().for_each(Vec::clear);
         rows.resize_with(count, || Vec::with_capacity(width));
         rows
     }
-    fn release(mut values: Vec<f64>) {
+    fn release(values: Vec<f64>) {
         if !(Self::MIN..=Self::MAX).contains(&values.capacity()) {
             return;
         }
         let _ = JOIN_GRADS.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.width == values.capacity() && pool.buffers.len() < pool.limit {
-                values.clear();
                 pool.buffers.push(values);
             }
         });
@@ -256,17 +322,7 @@ impl Drop for Storage {
         if !self.recycle {
             return;
         }
-        let data = self.data.get_mut();
-        let capacity = match data {
-            Buffer::F64(v) => v.capacity() * 8,
-            Buffer::F32(v) => v.capacity() * 4,
-            _ => return,
-        };
-        if REUSE_BYTES.contains(&capacity) {
-            let _ = CPU_DESTINATION.try_with(|slot| {
-                slot.set(Some(std::mem::replace(data, Buffer::F64(Vec::new()))));
-            });
-        }
+        std::mem::replace(self.data.get_mut(), Buffer::F64(Vec::new())).recycle();
     }
 }
 struct Node {
@@ -281,7 +337,8 @@ struct Node {
     saved_output_version: Option<u64>,
     backward: Option<Rc<Backward>>,
     graph_backward: Option<Rc<GraphBackward>>,
-    optional_backward: Option<Rc<OptionalBackward>>,
+    optional_backward: Option<OptionalBackward>,
+    tensor_vjp: Option<Rc<TensorVjp>>,
     optional_graph_backward: Option<Rc<OptionalGraphBackward>>,
     retain_gradient: Cell<bool>,
     post_hooks: RefCell<Vec<Option<PostHook>>>,
@@ -482,6 +539,8 @@ pub(crate) fn softmax_row(input: &[f64], out: &mut [f64], log: bool, masked: boo
         for (y, &x) in out.iter_mut().zip(input) {
             *y = (x - max) - z;
         }
+    } else if input.len() >= 32 && !masked {
+        softmax::probabilities_f64(input, out, max);
     } else {
         for (y, &x) in out.iter_mut().zip(input) {
             *y = (x - max).exp();
@@ -538,7 +597,7 @@ fn erf(x: f64) -> f64 {
     (2.0 / std::f64::consts::PI.sqrt() * x * (-z).exp() * sum).clamp(-1.0, 1.0)
 }
 
-fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
+pub(crate) fn broadcast_shape(a: &[usize], b: &[usize]) -> Result<Vec<usize>> {
     let rank = a.len().max(b.len());
     let mut out = vec![1; rank];
     for (i, d) in out.iter_mut().enumerate() {
@@ -605,7 +664,7 @@ impl BinaryIndices {
     }
 }
 
-fn broadcast_map(out: &[usize], input: &[usize]) -> Vec<usize> {
+pub(crate) fn broadcast_map(out: &[usize], input: &[usize]) -> Vec<usize> {
     let os = strides(out);
     let ins = strides(input);
     let shift = out.len() - input.len();
@@ -668,10 +727,15 @@ impl Tensor {
             backward: None,
             graph_backward: None,
             optional_backward: None,
+            tensor_vjp: None,
             optional_graph_backward: None,
             retain_gradient: Cell::new(false),
             post_hooks: RefCell::new(Vec::new()),
         })))
+    }
+    /// Import 32-bit indices losslessly into the native I64 index representation.
+    pub fn from_i32(data: Vec<i32>, shape: impl Into<Vec<usize>>) -> Result<Self> {
+        Self::from_i64(data.into_iter().map(i64::from).collect(), shape)
     }
     pub fn from_i64(data: Vec<i64>, shape: impl Into<Vec<usize>>) -> Result<Self> {
         let shape = shape.into();
@@ -784,7 +848,9 @@ impl Tensor {
     pub fn shape(&self) -> Vec<usize> {
         self.0.shape.clone()
     }
-    pub(crate) fn shape_ref(&self) -> &[usize] {
+    /// Borrow this tensor's logical dimensions without allocating. Use
+    /// [Self::shape] when the dimensions must outlive the tensor.
+    pub fn shape_ref(&self) -> &[usize] {
         &self.0.shape
     }
     pub fn ndim(&self) -> usize {
@@ -902,6 +968,30 @@ impl Tensor {
         };
         Self::from_owned_buffer(output, self.shape(), recycle)
     }
+    pub(crate) fn collect_gradient(values: impl ExactSizeIterator<Item = f64>) -> Vec<f64> {
+        let count = values.len();
+        let mut out = match Buffer::destination(DType::F64, count).0 {
+            Some(Buffer::F64(v)) => v,
+            _ => Vec::with_capacity(count),
+        };
+        out.clear();
+        out.extend(values);
+        out
+    }
+
+    // First-order backward supplies F64 gradients. Share the existing bounded
+    // destination slot for their temporary F32 conversion, without retaining
+    // a second large allocation per thread or exposing stale values.
+    pub(crate) fn with_f32_seed<R>(seed: &[f64], run: impl FnOnce(&[f32]) -> R) -> R {
+        let (mut data, recycle) = Buffer::empty_f32(seed.len());
+        data.reserve_exact(seed.len());
+        data.extend(seed.iter().map(|&v| v as f32));
+        let result = run(&data);
+        if recycle {
+            Buffer::F32(data).recycle();
+        }
+        result
+    }
     // The kernel writes every element of a detached output, including borders.
     pub(crate) fn cpu_f32_destination(
         shape: Vec<usize>,
@@ -920,14 +1010,7 @@ impl Tensor {
     #[doc(hidden)]
     pub fn cpu_collect_f32(shape: Vec<usize>, fill: impl FnOnce(&mut Vec<f32>)) -> Result<Self> {
         let count = elements(&shape)?;
-        let (cached, recycle) = Buffer::destination(DType::F32, count);
-        let mut values = match cached {
-            Some(Buffer::F32(mut v)) => {
-                v.clear();
-                v
-            }
-            _ => Vec::new(),
-        };
+        let (mut values, recycle) = Buffer::empty_f32(count);
         values
             .try_reserve_exact(count)
             .map_err(|_| Error::InvalidShape("F32 output too large".into()))?;
@@ -937,6 +1020,17 @@ impl Tensor {
         }
         Self::from_owned_buffer(Buffer::F32(values), shape, recycle)
     }
+    /// Copy a borrowed F32 slice into an independent, contiguous CPU tensor.
+    /// For an already owned vector, [Self::from_f32_values] avoids the copy.
+    pub fn from_f32_slice(data: &[f32], shape: &[usize]) -> Result<Self> {
+        if elements(shape)? != data.len() {
+            return Err(Error::InvalidShape("F32 shape mismatch".into()));
+        }
+        let (mut values, recycle) = Buffer::empty_f32(data.len());
+        values.extend_from_slice(data);
+        Self::from_owned_buffer(Buffer::F32(values), shape.to_vec(), recycle)
+    }
+
     /// Construct a contiguous F32 tensor without converting through F64.
     pub fn from_f32_values(data: Vec<f32>, shape: Vec<usize>) -> Result<Self> {
         if elements(&shape)? != data.len() {
@@ -1277,7 +1371,11 @@ impl Tensor {
     /// A fresh port is a new leaf. Set its initial tracking flag before it
     /// escapes, without invalidating graphs that reference the same storage.
     pub(crate) fn input_leaf(&self) -> Self {
-        self.detached_on(self.0.storage.clone(), self.dtype().is_floating())
+        // The port has its own autograd identity, but the same storage,
+        // layout and version. Reuse packing across repeated module VJPs.
+        let leaf = self.detached_on(self.0.storage.clone(), self.dtype().is_floating());
+        leaf.0.cache_identity.set(self.cache_identity());
+        leaf
     }
     /// Project aliased checkpoint targets onto one independent, bit-exact storage.
     pub(crate) fn preview_storage_views(views: &[&Self]) -> Vec<Self> {
@@ -1308,6 +1406,7 @@ impl Tensor {
             backward: None,
             graph_backward: None,
             optional_backward: None,
+            tensor_vjp: None,
             optional_graph_backward: None,
             retain_gradient: Cell::new(false),
             post_hooks: RefCell::new(Vec::new()),
@@ -1538,15 +1637,55 @@ impl Tensor {
         backward: impl Fn(&[f64]) -> Result<Vec<Option<Vec<f64>>>> + 'static,
         graph_backward: impl Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + 'static,
     ) -> Self {
+        self.register_optional_vjp(
+            parents,
+            OptionalBackward::Borrowed(Rc::new(backward)),
+            graph_backward,
+        )
+    }
+
+    /// Let a worker-backed VJP share a consumed intermediate without
+    /// copying it. Root seeds and retained gradients remain borrowed.
+    pub(crate) fn with_shared_vjp(
+        self,
+        parents: Vec<Tensor>,
+        backward: impl Fn(&[f64], Option<&Arc<Vec<f64>>>) -> Contributions + 'static,
+        graph_backward: impl Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + 'static,
+    ) -> Self {
+        self.register_optional_vjp(
+            parents,
+            OptionalBackward::Shared(Rc::new(backward)),
+            graph_backward,
+        )
+    }
+
+    fn register_optional_vjp(
+        self,
+        parents: Vec<Tensor>,
+        backward: OptionalBackward,
+        graph_backward: impl Fn(&Tensor) -> Result<Vec<Option<Tensor>>> + 'static,
+    ) -> Self {
         let mut out = self.with_backward(parents, |_| {
             Err(Error::Autograd("optional VJP dispatch required".into()))
         });
         if out.requires_grad() {
             let node = Rc::get_mut(&mut out.0).expect("new unshared tensor");
-            node.optional_backward = Some(Rc::new(backward));
+            node.optional_backward = Some(backward);
             node.optional_graph_backward = Some(Rc::new(graph_backward));
         }
         out
+    }
+
+    /// Register a first-order kernel that can consume a typed tensor seed.
+    /// A transient wide cotangent continues through the slice-based rule.
+    pub(crate) fn with_tensor_vjp(
+        mut self,
+        rule: impl Fn(&[(Tensor, u64)], &Tensor) -> Result<Vec<Option<Tensor>>> + 'static,
+    ) -> Self {
+        Rc::get_mut(&mut self.0)
+            .expect("new unshared tensor")
+            .tensor_vjp = Some(Rc::new(rule));
+        self
     }
 
     /// Backpropagate a scalar output; leaf gradients accumulate across calls.
@@ -1610,13 +1749,27 @@ impl Tensor {
                 } else {
                     continue;
                 };
-                let contributions = if let Some(rule) = &t.0.optional_backward {
-                    rule(g)?
+                let contributions = if let Some(OptionalBackward::Shared(rule)) =
+                    &t.0.optional_backward
+                    && slot != 0
+                    && !t.0.retain_gradient.get()
+                    && g.len() >= 16_384
+                {
+                    let shared = Arc::new(grads[slot].take().expect("intermediate gradient"));
+                    let result = rule(&shared, Some(&shared))?;
+                    if let Some(used) = Arc::into_inner(shared) {
+                        Buffer::F64(used).recycle();
+                    }
+                    result
+                } else if let Some(rule) = &t.0.optional_backward {
+                    rule.apply(g)?
                 } else {
                     back(g)?.into_iter().map(Some).collect()
                 };
-                if !t.0.retain_gradient.get() {
-                    grads[slot] = None;
+                if !t.0.retain_gradient.get()
+                    && let Some(used) = grads[slot].take()
+                {
+                    Buffer::F64(used).recycle();
                 }
                 if contributions.len() != t.0.parents.len() {
                     return Err(Error::Autograd(
@@ -1722,9 +1875,16 @@ impl Tensor {
             && matches!(am, BinaryIndices::Linear)
             && matches!(
                 bm,
-                BinaryIndices::Linear | BinaryIndices::Tile(_) | BinaryIndices::Scalar
+                BinaryIndices::Linear
+                    | BinaryIndices::Tile(_)
+                    | BinaryIndices::Scalar
+                    | BinaryIndices::RepeatRows { width: 1, .. }
             ) {
-            self.dense_binary(other, shape, kind)
+            let repeat = match bm {
+                BinaryIndices::RepeatRows { span, .. } => Some(span),
+                _ => None,
+            };
+            self.dense_binary(other, shape, kind, repeat)
         } else {
             let a = self.data();
             let b = other.data();
@@ -1971,15 +2131,7 @@ impl Tensor {
     pub fn gelu_tanh(&self) -> Result<Self> {
         const C: f64 = 0.7978845608028654;
         let x = self.clone();
-        self.unary(
-            "tensor::gelu_tanh",
-            |x| 0.5 * x * (1.0 + (C * (x + 0.044715 * x.powi(3))).tanh()),
-            |x, _| {
-                let t = (C * (x + 0.044715 * x.powi(3))).tanh();
-                0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * C * (1.0 + 3.0 * 0.044715 * x * x)
-            },
-        )
-        .map(|out| {
+        self.gelu_values::<true>().map(|out| {
             out.with_graph_backward(move |g| {
                 let t = x.add(&x.powf(3.0)?.scale(0.044715)?)?.scale(C)?.tanh()?;
                 let derivative = t.add_scalar(1.0)?.scale(0.5)?.add(
@@ -1994,18 +2146,10 @@ impl Tensor {
     pub fn silu(&self) -> Result<Self> {
         self.mul(&self.sigmoid()?)
     }
-    /// GELU using the erf definition, evaluated with a cancellation-free series.
+    /// GELU using the standard normal cumulative distribution function.
     pub fn gelu(&self) -> Result<Self> {
         let x = self.clone();
-        self.unary(
-            "tensor::gelu",
-            |x| 0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2)),
-            |x, _| {
-                0.5 * (1.0 + erf(x / std::f64::consts::SQRT_2))
-                    + x * (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt()
-            },
-        )
-        .map(|out| {
+        self.gelu_values::<false>().map(|out| {
             out.with_graph_backward(move |g| {
                 let derivative = x
                     .scale(1.0 / std::f64::consts::SQRT_2)?
@@ -2116,6 +2260,7 @@ impl Tensor {
             },
             graph_backward: None,
             optional_backward: None,
+            tensor_vjp: None,
             optional_graph_backward: None,
             retain_gradient: Cell::new(false),
             post_hooks: RefCell::new(Vec::new()),
@@ -2446,14 +2591,24 @@ impl Tensor {
         let lengths = [self.numel(), other.numel()];
         let (a, b) = (self.clone(), other.clone());
         let (needs_a, needs_b) = (other.requires_grad(), self.requires_grad());
+        let single_vjp = f32_panels && kernel.use_single_vjp();
         // Parent storage versions are checked by autograd before dispatch.
-        Ok(result.with_optional_vjp(
+        let result = result.with_optional_vjp(
             vec![self.clone(), other.clone()],
             move |g| {
                 let dx = if f32_panels {
                     a.with_f32_data(|x| {
                         b.with_f32_data(|y| {
-                            kernel.backward(needs_a.then_some(x), needs_b.then_some(y), g, lengths)
+                            let (lhs, rhs) = (needs_a.then_some(x), needs_b.then_some(y));
+                            if single_vjp {
+                                return crate::cpu::linear::matmul_vjp(
+                                    lhs,
+                                    rhs.map(|v| (&b, v)),
+                                    g,
+                                    [m, k, n],
+                                );
+                            }
+                            kernel.backward(lhs, rhs, g, lengths)
                         })
                     })
                 } else {
@@ -2486,7 +2641,12 @@ impl Tensor {
                 };
                 Ok(vec![da, db])
             },
-        ))
+        );
+        Ok(if single_vjp {
+            result.with_tensor_vjp(crate::cpu::linear::tensor_vjp::<true>)
+        } else {
+            result
+        })
     }
     pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
         let mut shape = self.shape();
@@ -2807,104 +2967,6 @@ impl Tensor {
                     })
                     .collect()
             }))
-    }
-    fn softmax_impl(&self, axis: usize, log: bool) -> Result<Self> {
-        if !self.dtype().is_floating() {
-            return Err(Error::InvalidArgument(
-                "softmax requires floating dtype".into(),
-            ));
-        }
-        let input = self.clone();
-        let shape = self.shape();
-        let Some(&dim) = shape.get(axis) else {
-            return Err(Error::InvalidShape("softmax axis out of range".into()));
-        };
-        let empty = self.numel() == 0;
-        let outer: usize = if empty {
-            0
-        } else {
-            shape[..axis].iter().product()
-        };
-        let inner: usize = if empty {
-            0
-        } else {
-            shape[axis + 1..].iter().product()
-        };
-        let mut out = vec![0.0; self.numel()];
-        self.with_f64_data(|data| {
-            if inner == 1 {
-                for (row, output) in data.chunks_exact(dim).zip(out.chunks_exact_mut(dim)) {
-                    softmax_row(row, output, log, false);
-                }
-                return;
-            }
-            for o in 0..outer {
-                for j in 0..inner {
-                    let max = (0..dim)
-                        .map(|d| data[(o * dim + d) * inner + j])
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    let z: f64 = (0..dim)
-                        .map(|d| {
-                            let i = (o * dim + d) * inner + j;
-                            let centered = data[i] - max;
-                            let exp = centered.exp();
-                            out[i] = if log { centered } else { exp };
-                            exp
-                        })
-                        .sum();
-                    let normalizer = if log { z.ln() } else { z };
-                    for d in 0..dim {
-                        let i = (o * dim + d) * inner + j;
-                        out[i] = if log {
-                            out[i] - normalizer
-                        } else {
-                            out[i] / normalizer
-                        };
-                    }
-                }
-            }
-        });
-        if !is_grad_enabled() || !self.requires_grad() {
-            return Self::new_with_dtype(out, shape, self.dtype());
-        }
-        let saved = out.clone();
-        Self::operation(out, shape, vec![self.clone()], move |g| {
-            let mut dx = vec![0.0; saved.len()];
-            for o in 0..outer {
-                for j in 0..inner {
-                    let s: f64 = (0..dim)
-                        .map(|d| {
-                            let i = (o * dim + d) * inner + j;
-                            if log { g[i] } else { g[i] * saved[i] }
-                        })
-                        .sum();
-                    for d in 0..dim {
-                        let i = (o * dim + d) * inner + j;
-                        dx[i] = if log {
-                            g[i] - saved[i].exp() * s
-                        } else {
-                            saved[i] * (g[i] - s)
-                        };
-                    }
-                }
-            }
-            Ok(vec![dx])
-        })
-        .map(|out| {
-            out.with_graph_backward(move |g| {
-                if empty {
-                    return Ok(vec![g.mul(&input)?]);
-                }
-                let y = input.softmax(axis)?;
-                let dx = if log {
-                    g.sub(&y.mul(&g.sum_axis(axis, true)?)?)?
-                } else {
-                    let weighted = g.mul(&y)?;
-                    weighted.sub(&y.mul(&weighted.sum_axis(axis, true)?)?)?
-                };
-                Ok(vec![dx])
-            })
-        })
     }
     pub fn softmax(&self, axis: usize) -> Result<Self> {
         let _profile = crate::profiler::record_operation("tensor::softmax", &[self]);

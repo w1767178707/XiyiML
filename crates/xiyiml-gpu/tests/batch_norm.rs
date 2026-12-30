@@ -31,7 +31,9 @@ fn check(gpu: &Gpu, layer: impl Module + 'static, shape: &[usize]) -> Result<()>
     layer.to_dtype(DType::F32)?;
     let fast = layer.accelerate(gpu)?;
     let x = data(shape)?;
-    close(&fast.predict(&x)?, &layer.forward(&x)?);
+    for batch in [&x, &Tensor::full(shape, 0.25, DType::F32)?, &x] {
+        close(&fast.predict(batch)?, &layer.forward(batch)?);
+    }
     let states = layer.named_buffers();
     let expected = states.iter().map(|(_, v)| v.copy()).collect::<Vec<_>>();
     fast.sync_to_cpu()?;
@@ -170,4 +172,57 @@ fn reused_counter_carries_and_validates() -> Result<()> {
         assert!(gpu.accelerate_graph(&graph).is_err());
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires two Vulkan contexts"]
+fn sync_batch_norm_reduces_across_unequal_ranks() -> Result<()> {
+    use std::{net::TcpListener, time::Duration};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let timeout = Duration::from_secs(60);
+    let run = move |rank: usize, group: nn::CpuProcessGroup| -> Result<()> {
+        let gpu = Gpu::new()?;
+        let mut reference = nn::SyncBatchNorm::new(2, 1e-5, None, group.clone())?;
+        let mut model = nn::SyncBatchNorm::new(2, 1e-5, None, group)?;
+        for m in [&model, &reference] {
+            m.to_dtype(DType::F32)?;
+            m.local_norm().weight.assign(&[1.5, -0.5])?;
+            m.local_norm().bias.assign(&[2., -1.])?;
+        }
+        assert!(model.accelerate(&gpu).is_err());
+        let shape = [1 + rank, 2, 3];
+        let x = data(&shape)?.add_scalar(rank as f64)?;
+        let dy = data(&shape)?;
+        let input = gpu.upload(&x)?;
+        x.set_requires_grad(true)?;
+        let cpu = reference.forward(&x)?;
+        let batch = input.sync_batch_norm(&model)?;
+        close(&cpu, &batch.output().to_cpu()?);
+        cpu.backward_with_grad(&dy.data())?;
+        let grads = batch.vjp(&gpu.upload(&dy)?)?;
+        let compare = |t: &Tensor, d: &xiyiml_gpu::GpuTensor| -> Result<()> {
+            let expected = Tensor::new_with_dtype(t.grad().unwrap(), t.shape(), DType::F32)?;
+            close(&expected, &d.to_cpu()?);
+            Ok(())
+        };
+        compare(&x, &grads.input)?;
+        let (dw, db) = grads.affine.unwrap();
+        compare(&reference.local_norm().weight, &dw)?;
+        compare(&reference.local_norm().bias, &db)?;
+        for ((_, a), (_, b)) in reference.named_buffers().iter().zip(model.named_buffers()) {
+            close(a, &b);
+        }
+        model.eval();
+        reference.eval();
+        close(
+            &reference.forward(&x)?,
+            &input.sync_batch_norm(&model)?.output().to_cpu()?,
+        );
+        Ok(())
+    };
+    let worker =
+        std::thread::spawn(move || run(1, nn::CpuProcessGroup::connect(addr, 1, 2, timeout)?));
+    run(0, nn::CpuProcessGroup::from_listener(listener, 2, timeout)?)?;
+    worker.join().unwrap()
 }

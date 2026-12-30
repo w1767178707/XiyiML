@@ -140,22 +140,23 @@ fn evaluate(chunk: &[f32], ops: &Program, tiles: &mut Tiles) {
     }
 }
 
-fn run(input: &[f32], ops: &Program) -> Vec<f32> {
-    let mut out = Vec::with_capacity(input.len());
+fn run(input: &[f32], ops: &Program, out: &mut [f32]) {
     let mut tiles = [[0.; TILE]; LIMIT + 1];
-    for chunk in input.chunks(TILE) {
+    for (chunk, result) in input.chunks(TILE).zip(out.chunks_mut(TILE)) {
         evaluate(chunk, ops, &mut tiles);
-        out.extend_from_slice(&tiles[ops.len()][..chunk.len()]);
+        result.copy_from_slice(&tiles[ops.len()][..chunk.len()]);
     }
-    out
 }
 
 // Recompute one tile at a time. No intermediate activation tape survives
 // forward, and reused inputs receive contributions from every outgoing edge.
-fn reverse(input: &[f32], seed: &[f64], ops: &Program) -> Vec<f64> {
-    let mut out = Vec::with_capacity(input.len());
+fn reverse(input: &[f32], seed: &[f64], ops: &Program, out: &mut [f64]) {
     let mut tiles = [[0.; TILE]; LIMIT + 1];
-    for (chunk, dy) in input.chunks(TILE).zip(seed.chunks(TILE)) {
+    for ((chunk, dy), result) in input
+        .chunks(TILE)
+        .zip(seed.chunks(TILE))
+        .zip(out.chunks_mut(TILE))
+    {
         evaluate(chunk, ops, &mut tiles);
         let mut grads = [[0.; TILE]; LIMIT + 1];
         grads[ops.len()][..chunk.len()].copy_from_slice(dy);
@@ -167,9 +168,8 @@ fn reverse(input: &[f32], seed: &[f64], ops: &Program) -> Vec<f64> {
                 grads[b][i] += db;
             }
         }
-        out.extend_from_slice(&grads[0][..chunk.len()]);
+        result.copy_from_slice(&grads[0][..chunk.len()]);
     }
-    out
 }
 
 impl ForwardGraph<'_> {
@@ -229,12 +229,14 @@ impl ForwardGraph<'_> {
         let steps = std::sync::Arc::new(steps);
         let values = x.with_f32_data(|xs| {
             if team < 2 {
-                run(xs, &steps)
+                let mut out = vec![0.; xs.len()];
+                run(xs, &steps, &mut out);
+                out
             } else {
                 let owned = xs.to_vec();
                 let steps = steps.clone();
-                cpu::linear::workers::collect(n, 1, TILE, team, move |range| {
-                    run(&owned[range], &steps)
+                cpu::linear::workers::SINGLE.collect(n, 1, TILE, team, move |range, out| {
+                    run(&owned[range], &steps, out)
                 })
             }
         });
@@ -247,11 +249,13 @@ impl ForwardGraph<'_> {
             let backward = move |seed: &[f64]| {
                 let dx = source.with_f32_data(|xs| {
                     if team < 2 {
-                        return reverse(xs, seed, &program);
+                        let mut out = vec![0.; xs.len()];
+                        reverse(xs, seed, &program, &mut out);
+                        return out;
                     }
                     let (owned, seed, program) = (xs.to_vec(), seed.to_vec(), program.clone());
-                    cpu::linear::workers::collect(n, 1, TILE, team, move |range| {
-                        reverse(&owned[range.clone()], &seed[range], &program)
+                    cpu::linear::workers::WIDE.collect(n, 1, TILE, team, move |range, out| {
+                        reverse(&owned[range.clone()], &seed[range], &program, out)
                     })
                 });
                 Ok(vec![Some(dx)])

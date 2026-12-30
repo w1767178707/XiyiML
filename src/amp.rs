@@ -87,8 +87,9 @@ pub(crate) fn promote_precision(inputs: &[&Tensor]) -> bool {
             .any(|x| matches!(x.dtype(), DType::F16 | DType::BF16))
 }
 pub(crate) fn norm_input(input: &Tensor, parameters: &[&Tensor]) -> bool {
-    is_autocast_enabled()
-        && matches!(input.dtype(), DType::F16 | DType::BF16)
+    // Native mixed normalization accepts F32 state with half inputs, even
+    // outside autocast. Keep running-statistic updates in the state dtype.
+    matches!(input.dtype(), DType::F16 | DType::BF16)
         && parameters.iter().all(|p| p.dtype() == DType::F32)
 }
 

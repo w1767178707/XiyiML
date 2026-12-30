@@ -48,9 +48,12 @@ pub fn celu(input: &Tensor, alpha: f64) -> Result<Tensor> {
     let values = input.data();
     let coefficients = values
         .iter()
-        .map(|&v| if v <= 0. { (v / alpha).exp() } else { 1. })
+        .map(|&v| if v > 0. { 1. } else { (v / alpha).exp() })
         .collect::<Vec<_>>();
-    let negative = Tensor::from_bool(values.iter().map(|&v| v < 0.).collect(), input.shape())?;
+    let negative = Tensor::from_bool(
+        values.iter().map(|&v| v < 0. || v.is_nan()).collect(),
+        input.shape(),
+    )?;
     let saved = input.clone();
     Tensor::operation_with_dtype(
         values
@@ -124,8 +127,8 @@ pub fn threshold(input: &Tensor, threshold: f64, value: f64) -> Result<Tensor> {
     Tensor::where_cond(&replaced, &Tensor::full(&[], value, input.dtype())?, input)
 }
 
-/// Soft shrinkage; equality with +/-lambda has a zero derivative. Interior
-/// negative values retain a negative zero, matching the CPU sign convention.
+/// Soft shrinkage. The closed interval maps to positive zero. The derivative
+/// vanishes at both endpoints and on NaN inputs.
 /// Lambda is represented in the input storage dtype before comparison.
 pub fn softshrink(input: &Tensor, lambda: f64) -> Result<Tensor> {
     let _profile = crate::profiler::record_operation("nn::softshrink", &[input]);
@@ -142,7 +145,7 @@ pub fn softshrink(input: &Tensor, lambda: f64) -> Result<Tensor> {
     let values = input.data();
     let inactive = values
         .iter()
-        .map(|&x| x >= -lambda && x <= lambda)
+        .map(|&x| x.is_nan() || (x >= -lambda && x <= lambda))
         .collect::<Vec<_>>();
     let mask = Tensor::from_bool(inactive.clone(), input.shape())?;
     Tensor::operation_with_dtype(
@@ -156,7 +159,7 @@ pub fn softshrink(input: &Tensor, lambda: f64) -> Result<Tensor> {
                 } else if x.is_nan() {
                     x
                 } else {
-                    0_f64.copysign(x)
+                    0.
                 }
             })
             .collect(),
@@ -178,7 +181,7 @@ pub fn softshrink(input: &Tensor, lambda: f64) -> Result<Tensor> {
 }
 
 /// Keep values strictly outside [-lambda,lambda], replacing the closed interval
-/// with positive zero. NaNs follow the retained branch and its derivative.
+/// with positive zero. Preserve NaN payloads while blocking their gradient.
 /// Lambda is represented in the input storage dtype before comparison.
 pub fn hardshrink(input: &Tensor, lambda: f64) -> Result<Tensor> {
     let _profile = crate::profiler::record_operation("nn::hardshrink", &[input]);
@@ -190,15 +193,20 @@ pub fn hardshrink(input: &Tensor, lambda: f64) -> Result<Tensor> {
         ));
     }
     let lambda = Tensor::full(&[], lambda, input.dtype())?.item()?;
+    let values = input.data();
     let inactive = Tensor::from_bool(
-        input
-            .data()
+        values
             .iter()
             .map(|&x| x >= -lambda && x <= lambda)
             .collect(),
         input.shape(),
     )?;
-    Tensor::where_cond(&inactive, &input.zeros_like()?, input)
+    let result = Tensor::where_cond(&inactive, &input.zeros_like()?, input)?;
+    if result.requires_grad() && values.iter().any(|x| x.is_nan()) {
+        let nan = Tensor::from_bool(values.iter().map(|x| x.is_nan()).collect(), input.shape())?;
+        return Tensor::where_cond(&nan, &input.detach(), &result);
+    }
+    Ok(result)
 }
 
 /// Continuous ELU with a fixed positive alpha.

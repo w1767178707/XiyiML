@@ -1,6 +1,6 @@
 //! Differentiable plasticity steps. Inputs, traces and weights remain connected to autograd.
 use super::{invalid, shape};
-use crate::{Result, Tensor};
+use crate::{Result, Tensor, amp};
 
 #[derive(Debug, Clone, Copy)]
 pub struct TraceRule {
@@ -33,6 +33,20 @@ fn decay(t: &Tensor, spike: &Tensor, tau: f64, exponential: bool) -> Result<Tens
     };
     decayed.add(spike)
 }
+
+// Matrix multiplication implements a sum of element-wise spike/trace
+// products. Preserve the promoted dtype of those products even inside AMP.
+fn sum_pairs(left: &Tensor, right: &Tensor) -> Result<Tensor> {
+    let dtype = left.dtype().promote(right.dtype());
+    amp::autocast(
+        amp::AutocastConfig {
+            enabled: false,
+            ..amp::autocast_config()
+        },
+        || left.to_dtype(dtype)?.matmul(&right.to_dtype(dtype)?),
+    )
+}
+
 impl TraceRule {
     fn traces(
         &self,
@@ -55,22 +69,19 @@ impl TraceRule {
             || (rank > 1 && a[0] != b[0])
             || trace.0.shape() != a
             || trace.1.shape() != b
-            || a.contains(&0)
-            || b.contains(&0)
+            || a[c..].contains(&0)
+            || b[c..].contains(&0)
             || dims.contains(&0)
         {
             return Err(shape(
                 "spikes, traces and synaptic weight shapes must agree",
             ));
         }
-        if !w.dtype().is_floating()
-            || [x, y, trace.0, trace.1]
-                .iter()
-                .any(|t| t.dtype() != w.dtype())
+        if [w, x, y, trace.0, trace.1]
+            .iter()
+            .any(|t| !t.dtype().is_floating())
         {
-            return Err(invalid(
-                "spikes, traces and weights require matching floating dtypes",
-            ));
+            return Err(invalid("spikes, traces and weights must be floating"));
         }
         Ok((
             decay(trace.0, x, self.tau_pre, exp)?,
@@ -81,8 +92,8 @@ impl TraceRule {
         let dw = (self.f_post)(w)?
             .mul(plus)?
             .sub(&(self.f_pre)(w)?.mul(minus)?)?;
-        if dw.shape() != plus.shape() || dw.dtype() != w.dtype() {
-            return Err(shape("weight function changed update shape or dtype"));
+        if dw.shape() != plus.shape() {
+            return Err(shape("weight function changed update shape"));
         }
         Ok(dw)
     }
@@ -99,8 +110,8 @@ pub fn stdp_linear_step(
     let (p, q) = rule.traces(x, y, trace, w, 2, false)?;
     let dw = rule.combine(
         w,
-        &y.transpose(0, 1)?.matmul(&p)?,
-        &q.transpose(0, 1)?.matmul(x)?,
+        &sum_pairs(&y.transpose(0, 1)?, &p)?,
+        &sum_pairs(&q.transpose(0, 1)?, x)?,
     )?;
     Ok((dw, (p, q)))
 }
@@ -214,11 +225,15 @@ pub fn stdp_conv_step<const D: usize>(
             u = slice(&u)?;
             v = slice(&v)?;
         }
-        let plus = spikes.matmul(&matrix(&v)?.transpose(0, 1)?)?;
-        let minus = traces.matmul(&matrix(&u)?.transpose(0, 1)?)?;
+        let plus = sum_pairs(&spikes, &matrix(&v)?.transpose(0, 1)?)?;
+        let minus = sum_pairs(&traces, &matrix(&u)?.transpose(0, 1)?)?;
         updates.push(rule.combine(&weight.select(2, tap as isize)?, &plus, &minus)?);
     }
-    Ok((Tensor::stack(&updates, 2)?.reshape(&dims)?, (p, q)))
+    // Convolution assigns each tap to a zeros_like(weight) destination.
+    let update = Tensor::stack(&updates, 2)?
+        .reshape(&dims)?
+        .to_dtype(w.dtype())?;
+    Ok((update, (p, q)))
 }
 
 pub fn stdp_conv1d_step(

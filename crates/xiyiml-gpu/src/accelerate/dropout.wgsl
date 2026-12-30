@@ -18,8 +18,17 @@ fn reserve() {
 fn dropout(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x + id.y * 65535u * 256u;
     if i >= arrayLength(&x) { return; }
-    let frame = i / (p.stride * p.extent) * p.stride + i % p.stride;
-    let r = random_bits(advance(seed[0], frame / p.spatial + 1u));
+    var index: u32;
+    if p.spatial == 0u {
+        // [time, batch, channels] physically, [batch, time, channels] in the RNG stream.
+        let row = i / p.stride;
+        let steps = p.count / p.stride / p.extent;
+        index = ((row % p.extent) * steps + row / p.extent) * p.stride + i % p.stride;
+    } else {
+        let frame = i / (p.stride * p.extent) * p.stride + i % p.stride;
+        index = frame / p.spatial;
+    }
+    let r = random_bits(advance(seed[0], index + 1u));
     // Compare the same 53 bits as Rng::uniform, including probabilities near a boundary.
     let keep = r.y < p.cutoff.y || (r.y == p.cutoff.y && (r.x >> 11u) < p.cutoff.x);
     // Mode 2 writes the Jacobian diagonal for reuse in both HVP sweeps.

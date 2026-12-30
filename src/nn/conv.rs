@@ -330,23 +330,19 @@ pub(super) fn forward_rows(
     Ok(output.with_optional_vjp(
         parents,
         move |gradient| {
-            let mut gx = needs[0].then(|| vec![0.0; x.len()]);
-            let mut gw = needs[1].then(|| vec![0.0; weights.len()]);
-            let mut dx = gx.as_deref_mut();
-            let mut dw = gw.as_deref_mut();
-            if let Some(layout) = plan {
-                if let Some(buf) = dx.as_deref_mut()
-                    && layout.grad_input(gradient, &weights, buf)
-                {
-                    dx = None;
-                }
-                if let Some(buf) = dw.as_deref_mut()
-                    && layout.grad_weight(&x, gradient, buf)
-                {
-                    dw = None;
-                }
+            let mut gx = plan
+                .filter(|_| needs[0])
+                .and_then(|p| p.grad_input(gradient, &weights));
+            let mut gw = plan
+                .filter(|_| needs[1])
+                .and_then(|p| p.grad_weight(&x, gradient));
+            let dx =
+                (needs[0] && gx.is_none()).then(|| gx.insert(vec![0.; x.len()]).as_mut_slice());
+            let dw = (needs[1] && gw.is_none())
+                .then(|| gw.insert(vec![0.; weights.len()]).as_mut_slice());
+            if dx.is_some() || dw.is_some() {
+                kernel.backward(&x, &weights, gradient, dx, dw);
             }
-            kernel.backward(&x, &weights, gradient, dx, dw);
             let mut result = vec![gx, gw];
             if has_bias {
                 result.push(needs[2].then(|| {
@@ -528,9 +524,9 @@ impl PoolWindows {
     ) -> Result<Self> {
         let mut shape = input.shape();
         let rank = shape.len();
-        if !(3..=4).contains(&rank) {
+        if !(3..=4).contains(&rank) || shape[rank - 3..].contains(&0) {
             return Err(Error::InvalidShape(
-                "pooling expects CHW or NCHW input".into(),
+                "pooling expects CHW or NCHW input with positive C, H and W".into(),
             ));
         }
         let height = shape[rank - 2];

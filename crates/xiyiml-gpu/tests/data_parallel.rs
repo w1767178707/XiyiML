@@ -27,6 +27,16 @@ fn resident_mse(devices: &[Gpu; 2]) -> Result<()> {
     let y = a.upload(&column(&[1., 2., 3.])?)?;
     let z = b.upload(&column(&[4.])?)?;
     let t = b.upload(&column(&[0.])?)?;
+    let before = devices.each_ref().map(Gpu::transfer_stats);
+    assert!(model.forward_shards(&[&x]).is_err());
+    assert!(model.forward_shards(&[&x, &x]).is_err());
+    let ys = model.forward_shards(&[&x, &z])?;
+    for (device, old) in devices.iter().zip(before) {
+        let stats = device.transfer_stats().since(old);
+        assert_eq!((stats.submissions, stats.downloaded_bytes), (1, 0));
+    }
+    assert_eq!(ys[0].to_cpu()?.data(), [2., 4., 6.]);
+    assert_eq!(ys[1].to_cpu()?.item()?, 8.);
     let shards = [(&x, Target::Mse(&y)), (&z, Target::Mse(&t))];
     assert!(model.step(&shards[..1], 0.05).is_err());
     assert!(model.step(&shards, f32::NAN).is_err());
@@ -142,7 +152,15 @@ fn classification_matches_global_batch(devices: &[Gpu; 2]) -> Result<()> {
 #[ignore = "requires two Vulkan hardware adapters"]
 fn synchronous_training_on_two_adapters() -> Result<()> {
     assert!(Gpu::at_index(usize::MAX).is_err());
-    let devices = [Gpu::at_index(0)?, Gpu::at_index(1)?];
+    assert!(Gpu::matching_group("", 0).is_err());
+    assert!(Gpu::matching_group("", usize::MAX).is_err());
+    let devices = if let Ok(pattern) = std::env::var("XIYIML_SAME_GPU") {
+        let pair = Gpu::matching_group(&pattern, 2)?;
+        assert_eq!(pair[0].name(), pair[1].name());
+        pair.try_into().unwrap()
+    } else {
+        [Gpu::at_index(0)?, Gpu::at_index(1)?]
+    };
     eprintln!(
         "Vulkan replicas: {} and {}",
         devices[0].name(),

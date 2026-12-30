@@ -60,7 +60,7 @@ impl Drop for Temp {
 }
 
 #[test]
-fn cpu_torch_cast_bits_include_ties_subnormals_overflow_and_double_rounding() -> Result<()> {
+fn cpu_torch_cast_bits_include_ties_subnormals_overflow_and_direct_rounding() -> Result<()> {
     let f = fixtures();
     for (name, dtype) in [("f16", DType::F16), ("bf16", DType::BF16)] {
         let t =
@@ -81,7 +81,7 @@ fn cpu_torch_cast_bits_include_ties_subnormals_overflow_and_double_rounding() ->
             DType::F16
         )?
         .data_f16_bits()?,
-        [0x3c00]
+        [0x3c01]
     );
     Ok(())
 }

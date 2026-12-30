@@ -108,10 +108,34 @@ pub fn grid_sample(
     let mut shape = s[..2].to_vec();
     shape.extend(&gs[1..d + 1]);
     checked_elements(&shape)?;
-    let mut values = Vec::with_capacity(grid.numel());
-    let mut slopes = Vec::with_capacity(grid.numel());
-    for (i, &raw) in grid.data().iter().enumerate() {
-        let n = s[2 + d - 1 - i % d];
+    let config = Grid {
+        mode,
+        padding,
+        align_corners,
+    };
+    if mode != GridSampleMode::Bicubic
+        && matches!(input.dtype(), crate::DType::F32 | crate::DType::F64)
+    {
+        return config.direct(input, grid, shape);
+    }
+    config.graph(input, grid, shape)
+}
+
+#[derive(Clone, Copy)]
+struct Grid {
+    mode: GridSampleMode,
+    padding: GridPaddingMode,
+    align_corners: bool,
+}
+mod direct;
+impl Grid {
+    #[inline]
+    fn coordinate(self, raw: f64, n: usize) -> Result<(f64, f64)> {
+        let Self {
+            mode,
+            padding,
+            align_corners,
+        } = self;
         let scale = if align_corners {
             (n - 1) as f64 / 2.0
         } else {
@@ -133,143 +157,198 @@ pub fn grid_sample(
         } else {
             padded(location, n, padding, align_corners)
         };
-        values.push(location);
-        slopes.push(if raw.is_nan() {
-            0.0
-        } else {
-            scale * multiplier
-        });
+        Ok((
+            location,
+            if raw.is_nan() {
+                0.0
+            } else {
+                scale * multiplier
+            },
+        ))
     }
-    let graph_slopes = Tensor::new_with_dtype(slopes.clone(), gs.clone(), grid.dtype())?;
-    let location = Tensor::operation_with_dtype(
-        values.clone(),
-        gs,
-        grid.dtype(),
-        vec![grid.clone()],
-        move |g| Ok(vec![g.iter().zip(&slopes).map(|(a, b)| a * b).collect()]),
-    )?
-    .with_graph_backward(move |g| Ok(vec![g.mul(&graph_slopes)?]));
-    let output_spatial = checked_elements(&shape[2..])?;
-    let input_spatial = checked_elements(&s[2..])?;
-    let mut sources = Vec::new();
-    let mut targets = Vec::new();
-    let mut grid_indices = vec![Vec::new(); d];
-    let mut shifts = vec![Vec::new(); d];
-    let mut directions = vec![Vec::new(); d];
-    let mut coefficients = vec![vec![Vec::<f64>::new(); 4]; d];
-    let choices = if mode == GridSampleMode::Bicubic {
-        4usize
-    } else if mode == GridSampleMode::Nearest {
-        1
-    } else {
-        2
-    };
-    let combinations = choices.pow(d as u32);
-    for batch in 0..s[0] {
-        for out in 0..output_spatial {
-            let pos =
-                &values[(batch * output_spatial + out) * d..(batch * output_spatial + out + 1) * d];
-            for combination in 0..combinations {
-                let mut which = combination;
-                let mut point = vec![0; d];
-                let mut polynomials = vec![[0.0; 4]; d];
-                let mut offsets = vec![0.0; d];
-                let mut signs = vec![1.0; d];
-                let mut valid = true;
-                for a in 0..d {
-                    let choice = which % choices;
-                    which /= choices;
-                    let coordinate = pos[a];
-                    let neighbor = if mode == GridSampleMode::Nearest {
-                        coordinate.round_ties_even() as i64
-                    } else {
-                        coordinate.floor() as i64 + choice as i64
-                            - if mode == GridSampleMode::Bicubic {
-                                1
-                            } else {
-                                0
-                            }
-                    };
-                    let Some(source) =
-                        integer_source(neighbor, s[2 + d - 1 - a], padding, align_corners)
-                    else {
-                        valid = false;
-                        break;
-                    };
-                    point[d - 1 - a] = source;
-                    offsets[a] = -(neighbor as f64);
-                    polynomials[a] = match mode {
-                        GridSampleMode::Nearest => [1.0, 0.0, 0.0, 0.0],
-                        GridSampleMode::Bilinear => {
-                            if choice == 0 {
-                                [1.0, -1.0, 0.0, 0.0]
-                            } else {
-                                [1.0, 1.0, 0.0, 0.0]
-                            }
-                        }
-                        GridSampleMode::Bicubic => {
-                            signs[a] = if coordinate - (neighbor as f64) < 0.0 {
-                                -1.0
-                            } else {
-                                1.0
-                            };
-                            let a = -0.75;
-                            if (coordinate - neighbor as f64).abs() <= 1.0 {
-                                [1.0, 0.0, -(a + 3.0), a + 2.0]
-                            } else {
-                                [-4.0 * a, 8.0 * a, -5.0 * a, a]
-                            }
-                        }
-                    };
-                }
-                if !valid {
-                    continue;
-                }
-                for channel in 0..s[1] {
-                    sources
-                        .push((batch * s[1] + channel) * input_spatial + flatten(&point, &s[2..]));
-                    targets.push((batch * s[1] + channel) * output_spatial + out);
+    // Round normalized positions before selecting a cell in the F32
+    // image kernel. The derivative graph must choose exactly the same cell,
+    // including at a rounded integer coordinate.
+    #[inline]
+    fn image_coordinate(self, raw: f32, n: usize) -> Result<(f64, f64)> {
+        let scale = if self.align_corners {
+            (n - 1) as f32 * 0.5
+        } else {
+            n as f32 * 0.5
+        };
+        let v = if raw.is_nan() { -1. } else { raw };
+        let location = (v + 1.) * scale - if self.align_corners { 0. } else { 0.5 };
+        if !location.is_finite() || location.abs() > 4_503_599_627_370_496. {
+            return Err(Error::InvalidArgument(
+                "grid coordinate exceeds representable sampling range".into(),
+            ));
+        }
+        let (loc, slope) = padded(f64::from(location), n, self.padding, self.align_corners);
+        Ok((
+            loc,
+            if raw.is_nan() {
+                0.
+            } else {
+                f64::from(scale) * slope
+            },
+        ))
+    }
+    fn graph(self, input: &Tensor, grid: &Tensor, shape: Vec<usize>) -> Result<Tensor> {
+        let Self {
+            mode,
+            padding,
+            align_corners,
+        } = self;
+        let s = input.shape_ref();
+        let gs = grid.shape();
+        let d = gs.len() - 2;
+        let mut values = Vec::with_capacity(grid.numel());
+        let mut slopes = Vec::with_capacity(grid.numel());
+        for (i, &raw) in grid.data().iter().enumerate() {
+            let n = s[2 + d - 1 - i % d];
+            let (value, slope) = if d == 2
+                && mode == GridSampleMode::Bilinear
+                && grid.dtype() == crate::DType::F32
+            {
+                self.image_coordinate(raw as f32, n)?
+            } else {
+                self.coordinate(raw, n)?
+            };
+            values.push(value);
+            slopes.push(slope);
+        }
+        let graph_slopes = Tensor::new_with_dtype(slopes.clone(), gs.clone(), grid.dtype())?;
+        let location = Tensor::operation_with_dtype(
+            values.clone(),
+            gs,
+            grid.dtype(),
+            vec![grid.clone()],
+            move |g| Ok(vec![g.iter().zip(&slopes).map(|(a, b)| a * b).collect()]),
+        )?
+        .with_graph_backward(move |g| Ok(vec![g.mul(&graph_slopes)?]));
+        let output_spatial = checked_elements(&shape[2..])?;
+        let input_spatial = checked_elements(&s[2..])?;
+        let mut sources = Vec::new();
+        let mut targets = Vec::new();
+        let mut grid_indices = vec![Vec::new(); d];
+        let mut shifts = vec![Vec::new(); d];
+        let mut directions = vec![Vec::new(); d];
+        let mut coefficients = vec![vec![Vec::<f64>::new(); 4]; d];
+        let choices = if mode == GridSampleMode::Bicubic {
+            4usize
+        } else if mode == GridSampleMode::Nearest {
+            1
+        } else {
+            2
+        };
+        let combinations = choices.pow(d as u32);
+        for batch in 0..s[0] {
+            for out in 0..output_spatial {
+                let pos = &values
+                    [(batch * output_spatial + out) * d..(batch * output_spatial + out + 1) * d];
+                for combination in 0..combinations {
+                    let mut which = combination;
+                    let mut point = [0; 3];
+                    let mut polynomials = [[0.0; 4]; 3];
+                    let mut offsets = [0.0; 3];
+                    let mut signs = [1.0; 3];
+                    let mut valid = true;
                     for a in 0..d {
-                        grid_indices[a].push((batch * output_spatial + out) * d + a);
-                        shifts[a].push(offsets[a]);
-                        directions[a].push(signs[a]);
-                        for k in 0..4 {
-                            coefficients[a][k].push(polynomials[a][k]);
+                        let choice = which % choices;
+                        which /= choices;
+                        let coordinate = pos[a];
+                        let neighbor = if mode == GridSampleMode::Nearest {
+                            coordinate.round_ties_even() as i64
+                        } else {
+                            coordinate.floor() as i64 + choice as i64
+                                - if mode == GridSampleMode::Bicubic {
+                                    1
+                                } else {
+                                    0
+                                }
+                        };
+                        let Some(source) =
+                            integer_source(neighbor, s[2 + d - 1 - a], padding, align_corners)
+                        else {
+                            valid = false;
+                            break;
+                        };
+                        point[d - 1 - a] = source;
+                        offsets[a] = -(neighbor as f64);
+                        polynomials[a] = match mode {
+                            GridSampleMode::Nearest => [1.0, 0.0, 0.0, 0.0],
+                            GridSampleMode::Bilinear => {
+                                if choice == 0 {
+                                    [1.0, -1.0, 0.0, 0.0]
+                                } else {
+                                    [1.0, 1.0, 0.0, 0.0]
+                                }
+                            }
+                            GridSampleMode::Bicubic => {
+                                signs[a] = if coordinate - (neighbor as f64) < 0.0 {
+                                    -1.0
+                                } else {
+                                    1.0
+                                };
+                                let a = -0.75;
+                                if (coordinate - neighbor as f64).abs() <= 1.0 {
+                                    [1.0, 0.0, -(a + 3.0), a + 2.0]
+                                } else {
+                                    [-4.0 * a, 8.0 * a, -5.0 * a, a]
+                                }
+                            }
+                        };
+                    }
+                    if !valid {
+                        continue;
+                    }
+                    for channel in 0..s[1] {
+                        sources.push(
+                            (batch * s[1] + channel) * input_spatial + flatten(&point, &s[2..]),
+                        );
+                        targets.push((batch * s[1] + channel) * output_spatial + out);
+                        for a in 0..d {
+                            grid_indices[a].push((batch * output_spatial + out) * d + a);
+                            shifts[a].push(offsets[a]);
+                            directions[a].push(signs[a]);
+                            for k in 0..4 {
+                                coefficients[a][k].push(polynomials[a][k]);
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    let count = sources.len();
-    let mut weight = Tensor::full(&[count], 1.0, input.dtype())?;
-    let locations = location.flatten()?;
-    for a in 0..d {
-        let x = locations
-            .index_select(0, &grid_indices[a])?
-            .add(&Tensor::new_with_dtype(
-                shifts[a].clone(),
-                vec![count],
-                input.dtype(),
-            )?)?
-            .mul(&Tensor::new_with_dtype(
-                directions[a].clone(),
-                vec![count],
-                input.dtype(),
-            )?)?;
-        let mut polynomial =
-            Tensor::new_with_dtype(coefficients[a][3].clone(), vec![count], input.dtype())?;
-        for k in (0..3).rev() {
-            polynomial = polynomial.mul(&x)?.add(&Tensor::new_with_dtype(
-                coefficients[a][k].clone(),
-                vec![count],
-                input.dtype(),
-            )?)?;
+        let count = sources.len();
+        let mut weight = Tensor::full(&[count], 1.0, input.dtype())?;
+        let locations = location.flatten()?;
+        for a in 0..d {
+            let x = locations
+                .index_select(0, &grid_indices[a])?
+                .add(&Tensor::new_with_dtype(
+                    shifts[a].clone(),
+                    vec![count],
+                    input.dtype(),
+                )?)?
+                .mul(&Tensor::new_with_dtype(
+                    directions[a].clone(),
+                    vec![count],
+                    input.dtype(),
+                )?)?;
+            let mut polynomial =
+                Tensor::new_with_dtype(coefficients[a][3].clone(), vec![count], input.dtype())?;
+            for k in (0..3).rev() {
+                polynomial = polynomial.mul(&x)?.add(&Tensor::new_with_dtype(
+                    coefficients[a][k].clone(),
+                    vec![count],
+                    input.dtype(),
+                )?)?;
+            }
+            weight = weight.mul(&polynomial)?;
         }
-        weight = weight.mul(&polynomial)?;
+        let gathered = input.flatten()?.index_select(0, &sources)?;
+        scatter_sum(&gathered.mul(&weight)?, &targets, &shape)
     }
-    let gathered = input.flatten()?.index_select(0, &sources)?;
-    scatter_sum(&gathered.mul(&weight)?, &targets, &shape)
 }
 
 /// Generate XY(Z) sampling coordinates from batched 2x3 or 3x4 affine matrices.
@@ -362,46 +441,39 @@ impl MaxUnpoolNd {
         indices: &[usize],
         output_size: Option<&[usize]>,
     ) -> Result<Tensor> {
+        self.plan(&input.shape(), indices, output_size)?
+            .forward(input)
+    }
+    /// Bind fixed per-plane indices once, for use as a layer or in a compiled graph.
+    pub fn plan(
+        &self,
+        s: &[usize],
+        indices: &[usize],
+        output_size: Option<&[usize]>,
+    ) -> Result<MaxUnpoolPlan> {
         let d = self.config.kernel_size.len();
-        let s = input.shape();
-        if s.len() == d + 1 {
-            let spatial = match output_size {
-                Some(size) if size.len() == d + 1 && size[0] == s[0] => Some(&size[1..]),
-                None => None,
-                Some(size) if size.len() == d => Some(size),
-                _ => {
-                    return Err(Error::InvalidShape(
-                        "unbatched unpool output size must be spatial or matching C-spatial".into(),
-                    ));
-                }
-            };
-            return self
-                .forward(&input.unsqueeze(0)?, indices, spatial)?
-                .squeeze(Some(0));
-        }
-        if s.len() != d + 2 || indices.len() != input.numel() || !input.dtype().is_floating() {
+        if ![d + 1, d + 2].contains(&s.len()) || checked_elements(s)? != indices.len() {
             return Err(Error::InvalidShape(
-                "max unpool needs matching NC-spatial input and indices".into(),
+                "max unpool needs matching C-spatial or NC-spatial input and indices".into(),
             ));
         }
-        let mut shape = s[..2].to_vec();
+        let first = s.len() - d;
+        if let Some(size) = output_size
+            && size.len() != d
+            && (size.len() != s.len() || size[..first] != s[..first])
+        {
+            return Err(Error::InvalidShape(
+                "unpool output size must be spatial or full with matching batch/channels".into(),
+            ));
+        }
+        let mut shape = s[..first].to_vec();
         for a in 0..d {
-            let natural = (s[a + 2] as i128 - 1)
+            let natural = (s[first + a] as i128 - 1)
                 .checked_mul(self.config.stride[a] as i128)
                 .and_then(|n| n.checked_add(self.config.kernel_size[a] as i128))
                 .and_then(|n| n.checked_sub(2 * self.config.padding[a] as i128))
                 .ok_or_else(|| Error::InvalidShape("unpool output size overflow".into()))?;
             let given = if let Some(size) = output_size {
-                if size.len() != d && size.len() != d + 2 {
-                    return Err(Error::InvalidShape(
-                        "unpool output size must be spatial or full NC-spatial".into(),
-                    ));
-                }
-                if size.len() == d + 2 && size[..2] != s[..2] {
-                    return Err(Error::InvalidShape(
-                        "unpool output batch/channels differ".into(),
-                    ));
-                }
                 size[size.len() - d + a] as i128
             } else {
                 natural
@@ -419,8 +491,8 @@ impl MaxUnpoolNd {
             shape.push(given as usize);
         }
         checked_elements(&shape)?;
-        let spatial = checked_elements(&shape[2..])?;
-        let per_plane = checked_elements(&s[2..])?;
+        let spatial = checked_elements(&shape[first..])?;
+        let per_plane = checked_elements(&s[first..])?;
         let mut destinations = Vec::with_capacity(indices.len());
         let mut seen = HashSet::new();
         for (i, &index) in indices.iter().enumerate() {
@@ -437,7 +509,51 @@ impl MaxUnpoolNd {
             }
             destinations.push(target);
         }
-        scatter_sum(&input.flatten()?, &destinations, &shape)
+        Ok(MaxUnpoolPlan {
+            input_shape: s.to_vec(),
+            shape,
+            destinations,
+        })
+    }
+}
+
+/// A reusable max-unpool layer with fixed, unique spatial destinations.
+#[derive(Clone, Debug)]
+pub struct MaxUnpoolPlan {
+    input_shape: Vec<usize>,
+    shape: Vec<usize>,
+    destinations: Vec<usize>,
+}
+impl MaxUnpoolPlan {
+    pub fn input_shape(&self) -> &[usize] {
+        &self.input_shape
+    }
+    pub fn output_shape(&self) -> &[usize] {
+        &self.shape
+    }
+    /// Flattened absolute indices into the destination tensor.
+    pub fn destinations(&self) -> &[usize] {
+        &self.destinations
+    }
+}
+impl Module for MaxUnpoolPlan {
+    fn parameters(&self) -> Vec<Tensor> {
+        Vec::new()
+    }
+    fn forward_with_state(
+        &self,
+        input: &Tensor,
+        _: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.forward(input)
+    }
+    fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        if input.shape() != self.input_shape || !input.dtype().is_floating() {
+            return Err(Error::InvalidShape(
+                "max unpool needs floating input matching its plan".into(),
+            ));
+        }
+        scatter_sum(&input.flatten()?, &self.destinations, &self.shape)
     }
 }
 macro_rules! unpool {
@@ -458,6 +574,14 @@ macro_rules! unpool {
                 output_size: Option<&[usize]>,
             ) -> Result<Tensor> {
                 self.0.forward(input, indices, output_size)
+            }
+            pub fn plan(
+                &self,
+                input_shape: &[usize],
+                indices: &[usize],
+                output_size: Option<&[usize]>,
+            ) -> Result<MaxUnpoolPlan> {
+                self.0.plan(input_shape, indices, output_size)
             }
             /// Accept I64 indices from a tensor-returning max pool.
             pub fn forward_with_index_tensor(
@@ -519,9 +643,19 @@ impl Module for LpPoolNd {
         if s.len() == d + 1 {
             return self.forward(&input.unsqueeze(0)?)?.squeeze(Some(0));
         }
-        if s.len() != d + 2 || !input.dtype().is_floating() {
+        if s.len() != d + 2 || !input.dtype().is_floating() || s[1..].contains(&0) {
             return Err(Error::InvalidShape(
                 "LpPool spatial rank/dtype mismatch".into(),
+            ));
+        }
+        if d == 3
+            && s[2..]
+                .iter()
+                .zip(&self.config.kernel_size)
+                .any(|(n, k)| n < k)
+        {
+            return Err(Error::InvalidShape(
+                "3-D Lp pool kernel exceeds input".into(),
             ));
         }
         let mut shape = s[..2].to_vec();
@@ -543,6 +677,24 @@ impl Module for LpPoolNd {
             }
             shape.push(out as usize);
         }
+        let count = checked_elements(&shape)?;
+        if count != 0 && matches!(input.dtype(), crate::DType::F32 | crate::DType::F64) {
+            let layer = self.clone();
+            let target = shape.clone();
+            return super::spatial::pooling::lp(input, shape, &self.config, self.p, move |x| {
+                layer.reference(x, target.clone())
+            });
+        }
+        self.reference(input, shape)
+    }
+    fn parameters(&self) -> Vec<Tensor> {
+        Vec::new()
+    }
+}
+impl LpPoolNd {
+    fn reference(&self, input: &Tensor, shape: Vec<usize>) -> Result<Tensor> {
+        let d = self.config.kernel_size.len();
+        let s = input.shape_ref();
         let count = checked_elements(&shape)?;
         let ni = checked_elements(&s[2..])?;
         let no = checked_elements(&shape[2..])?;
@@ -583,9 +735,6 @@ impl Module for LpPoolNd {
             &Tensor::full(&shape, 0.0, input.dtype())?,
             &safe_sum.powf(1.0 / self.p)?,
         )
-    }
-    fn parameters(&self) -> Vec<Tensor> {
-        Vec::new()
     }
 }
 macro_rules! lp_pool {

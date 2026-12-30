@@ -189,6 +189,10 @@ fn all_surrogates_match_cpu_at_boundaries() -> Result<()> {
             width: 0.5,
             leak: -0.125,
         },
+        NormalizedPiecewiseLeakyRelu {
+            width: 0.5,
+            leak: -0.125,
+        },
         SquarewaveFourier {
             terms: 4,
             period: 4.,
@@ -366,5 +370,50 @@ fn validates_scalar_weights_and_device_context() -> Result<()> {
         )
         .is_err()
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn standalone_vjp_reuses_live_seeds_and_preserves_retained_siblings() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let x = gpu.upload(&values(&[32, 5, 31], 9)?)?;
+    let mut seed = gpu.upload(&values(x.shape(), 21)?)?;
+    let config = NeuronConfig {
+        reset: Reset::Soft,
+        ..Default::default()
+    };
+    let lif = GpuNeuron::lif(&gpu, 2., true, config)?;
+    let run = || lif.spikes_vjp(&x, None, &seed, None);
+    let first = run()?;
+    let expected = first.grad_input.to_cpu()?;
+    drop(first);
+    let keep = run()?.grad_input;
+    let zero = gpu.upload(&Tensor::full(x.shape(), 0., DType::F32)?)?;
+    seed.copy_(&zero)?;
+    for _ in 0..2 {
+        let fresh = lif.spikes_vjp(&x, None, &seed, None)?;
+        assert!(fresh.grad_input.to_cpu()?.data().iter().all(|&v| v == 0.));
+        assert!(fresh.grad_initial.to_cpu()?.data().iter().all(|&v| v == 0.));
+    }
+    assert!(expected.data().iter().any(|&v| v != 0.));
+    check(&keep.to_cpu()?, &expected.data());
+    drop(keep);
+    seed.copy_(&gpu.upload(&values(x.shape(), 21)?)?)?;
+    let alt = GpuNeuron::lif(
+        &gpu,
+        2.,
+        true,
+        NeuronConfig {
+            surrogate: Surrogate::ATan { alpha: 2. },
+            ..config
+        },
+    )?;
+    let other = alt.spikes_vjp(&x, None, &seed, None)?;
+    assert_ne!(other.grad_input.to_cpu()?.data(), expected.data());
+    let r = lif.spikes_vjp(&x, None, &seed, None)?;
+    check(&r.grad_input.to_cpu()?, &expected.data());
+    let bad = seed.reshape(&[32, 31, 5])?;
+    assert!(lif.spikes_vjp(&x, None, &bad, None).is_err());
     Ok(())
 }

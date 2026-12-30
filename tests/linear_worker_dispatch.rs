@@ -81,3 +81,29 @@ fn medium_batched_forward_matches_one_thread_after_an_aliased_update() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn wide_worker_inputs_follow_strides_and_alias_versions() -> Result<()> {
+    let (m, k, n) = (128, 160, 128);
+    let layer = Linear::new(k, n, false, &mut Rng::new(26))?;
+    layer.to_dtype(DType::F64)?;
+    let x = Tensor::full(&[m, k], 0., DType::F64)?;
+    let storage = Tensor::full(&[k, m], 0., DType::F64)?;
+    let view = storage.transpose(0, 1)?;
+    let threads = cpu::num_threads();
+    for sign in [1., -1.] {
+        let values: Vec<_> = (0..m * k)
+            .map(|i| sign * ((i % 79) as f64 - 37.) / 32.)
+            .collect();
+        storage.detach().assign(&values)?;
+        x.detach().assign(&view.data())?;
+        cpu::set_num_threads(1)?;
+        let expected = no_grad(|| layer.forward(&x))?.data();
+        cpu::set_num_threads(4)?;
+        for input in [&x, &view, &x] {
+            assert_eq!(no_grad(|| layer.forward(input))?.data(), expected);
+        }
+    }
+    cpu::set_num_threads(threads)?;
+    Ok(())
+}

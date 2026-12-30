@@ -6,7 +6,7 @@ pub use super::functional_layers::*;
 pub use super::mamba3::{
     heavy_tail_activation, mamba3_angles, mamba3_coefficients, mamba3_rotary, mamba3_scan,
 };
-pub use super::parallel::data_parallel;
+pub use super::parallel::{data_parallel, data_parallel_higher};
 pub use crate::loss::{
     binary_cross_entropy, binary_cross_entropy_with_logits, cosine_embedding_loss, cross_entropy,
     ctc_loss, gaussian_nll_loss, hinge_embedding_loss, huber_loss, kl_div, linear_cross_entropy,
@@ -16,22 +16,30 @@ pub use crate::loss::{
     triplet_margin_with_distance_loss,
 };
 use crate::{Error, Result, Tensor, linalg, random::Rng};
+mod convolution;
+mod distance;
+pub use convolution::*;
 mod grouped;
 mod inplace;
 mod operators;
+mod quantize;
 mod rotary;
 mod scaled;
 mod stochastic;
-pub use super::embedding_bag::{EmbeddingBagOptions, embedding_bag};
+pub use super::embedding_bag::{EmbeddingBagOptions, embedding_bag, embedding_bag_with_max_norm};
 pub use super::extra::prelu;
 pub use super::norm::{ChannelNormOptions, batch_norm, instance_norm};
 pub use super::research_layers::bilinear;
 pub use super::{
-    affine_grid, grid_sample, interpolate, interpolate_antialias, pad, scaled_dot_product_attention,
+    InterpolationOptions, affine_grid, grid_sample, interpolate, interpolate_antialias,
+    interpolate_with_options, pad, scaled_dot_product_attention,
 };
 pub use grouped::grouped_mm;
-pub use inplace::{elu_, hardtanh_, leaky_relu_, relu_, rrelu_, threshold_};
+pub use inplace::{celu_, elu_, hardtanh_, leaky_relu_, relu_, rrelu_, selu_, threshold_};
 pub use operators::*;
+pub use quantize::{
+    QuantizeOptions, QuantizedTensor, ScalingAlgorithm, quantize_tensor, quantize_tensor_dual,
+};
 pub use rotary::{RotaryLayout, rotary_embedding};
 pub use scaled::{
     LowPrecisionFormat, Scale, ScaleValues, ScaledOperand, ScalingType, SwizzleType, scaled_addmm,
@@ -109,7 +117,7 @@ pub fn pairwise_distance(
     }
     linalg::vector_norm(&x.sub(y)?.add_scalar(eps)?, p, -1, keepdim)
 }
-/// Pairwise row distances. The reference path materializes P*R*M differences.
+/// Pairwise row distances with broadcasting over leading batch axes.
 pub fn cdist(x: &Tensor, y: &Tensor, p: f64) -> Result<Tensor> {
     if x.ndim() < 2
         || y.ndim() < 2
@@ -124,6 +132,12 @@ pub fn cdist(x: &Tensor, y: &Tensor, p: f64) -> Result<Tensor> {
                 .into(),
         ));
     }
+    if distance::supported(x, p) {
+        return distance::cdist(x, y, p);
+    }
+    cdist_graph(x, y, p)
+}
+fn cdist_graph(x: &Tensor, y: &Tensor, p: f64) -> Result<Tensor> {
     let difference = x.unsqueeze(-2)?.sub(&y.unsqueeze(-3)?)?;
     if x.shape()[x.ndim() - 1] == 0 {
         return difference.sum_dim(-1, false);
@@ -142,6 +156,13 @@ pub fn pdist(input: &Tensor, p: f64) -> Result<Tensor> {
         .map(|v| v / 2)
         .filter(|&v| v <= isize::MAX as usize / size_of::<f64>())
         .ok_or_else(|| Error::InvalidShape("pdist output size overflow".into()))?;
+    if distance::supported(input, p) {
+        return distance::pdist(input, count, p);
+    }
+    pdist_graph(input, count, p)
+}
+fn pdist_graph(input: &Tensor, count: usize, p: f64) -> Result<Tensor> {
+    let n = input.shape()[0];
     let mut left = Vec::with_capacity(count);
     let mut right = Vec::with_capacity(count);
     for i in 0..n {

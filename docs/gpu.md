@@ -2,13 +2,13 @@
 
 本版本的多输入输出、自定义损失、循环状态、EMA、混合精度和多卡用法见[训练能力与边界](framework-readiness.md)。脉冲模型见[整图验证清单](snn-gpu-graphs.md)。
 
-按任务查阅[同一套代码切换 CPU 与 GPU](portable-training.md)、[保存和恢复训练](gpu-resume.md)、[分布式训练与内存管理](distributed-training.md)、[模型交换](graph-exchange.md)和[增量解码](gpu-decode.md)。
+按任务查阅[同一套代码切换 CPU 与 GPU](portable-training.md)、[混合精度图训练](gpu-precision.md)、[分组优化器与调度](gpu-optimizers.md)、[保存和恢复训练](gpu-resume.md)、[分布式训练与内存管理](distributed-training.md)、[模型交换](graph-exchange.md)和[增量解码](gpu-decode.md)。
 
 ## 从源码运行 · Run from source
 
-v0.1.6-alpha 完整源码中的 `crates/xiyiml-gpu` 是一个可选扩展，使用 Rust、wgpu 和 WGSL 计算着色器。需要带 Vulkan 计算支持的硬件和驱动。CPU 工程仍可独立编译。首次构建扩展时 Cargo 会下载依赖，无需 CUDA Toolkit 或 Python。当前 crates.io 的 CPU 包不含此扩展。
+v0.1.7-alpha 完整源码中的 `crates/xiyiml-gpu` 是一个可选扩展，使用 Rust、wgpu 和 WGSL 计算着色器。需要带 Vulkan 计算支持的硬件和驱动。CPU 工程仍可独立编译。首次构建扩展时 Cargo 会下载依赖，无需 CUDA Toolkit 或 Python。当前 crates.io 的 CPU 包不含此扩展。
 
-The v0.1.6-alpha source archive contains a separate `crates/xiyiml-gpu` extension using Rust, wgpu and WGSL compute shaders. It needs a hardware Vulkan device and driver. Cargo downloads dependencies on the first GPU build. CPU builds stay independent. The CPU crate on crates.io omits this extension. Neither CUDA Toolkit nor Python is required.
+The v0.1.7-alpha source archive contains a separate `crates/xiyiml-gpu` extension using Rust, wgpu and WGSL compute shaders. It needs a hardware Vulkan device and driver. Cargo downloads dependencies on the first GPU build. CPU builds stay independent. The CPU crate on crates.io omits this extension. Neither CUDA Toolkit nor Python is required.
 
 在仓库根目录执行以下命令。第二条命令训练随包的 SEMEION 数据，保存权重后用 CPU 重载并核对预测。输出路径必须尚不存在。
 
@@ -54,9 +54,9 @@ let outputs = stream.predict_many(&[x.clone(), next_x])?;
 let last_classes = stream.predict_classes()?;
 ```
 
-`prepare_classes` 和 `prepare_mse(&x, &targets)` 在选定设备上保存输入与目标的独立副本。`train_prepared` 在同一批数据上更新指定次数，按顺序返回各步更新前的损失。新样本要重新准备。单步回归用 `train_mse_batch`。GPU 训练图要求二维输出，MSE 目标须与输出形状相同。
+`prepare_classes` 和 `prepare_mse(&x, &targets)` 在选定设备上保存输入与目标的独立副本。`train_prepared` 在同一批数据上更新指定次数，按顺序返回各步更新前的损失。新样本要重新准备。单步回归用 `train_mse_batch`。直接训练接口的 MSE 目标须与输出形状相同。分类目标按类别轴之外的维度展开。
 
-`prepare_classes` and `prepare_mse(&x, &targets)` snapshot inputs and targets on the selected device. `train_prepared` repeats SGD on that batch and returns the pre-update losses in order. Prepare a new batch for new samples. Use `train_mse_batch` for one regression step. GPU training requires rank-two outputs and matching MSE targets.
+`prepare_classes` and `prepare_mse(&x, &targets)` snapshot inputs and targets on the selected device. `train_prepared` repeats SGD on that batch and returns the pre-update losses in order. Prepare a new batch for new samples. Use `train_mse_batch` for one regression step. In the direct GPU training API, MSE targets must match the output. Class labels flatten the axes other than the class axis.
 
 ### ScalarFlow
 
@@ -498,6 +498,31 @@ Trainable IF and PLIF graph nodes read device parameters directly. SGD fuses red
 
 `Gpu::available_devices()?` lists Vulkan hardware with discrete GPUs first, without compiling kernels. `Gpu::new()?` selects the first device that initializes successfully. `Gpu::matching("Radeon")?` restricts selection to a case-insensitive name match and returns an error if none can run. Check `gpu.name()` for the selected device.
 
+对于同一份 F32 模型，可在 NVIDIA、AMD、Intel 和 Arm Mali / Immortalis 等 Vulkan 硬件上使用相同的 Rust 接口。能否运行取决于操作系统、驱动和计算资源。Arm CPU 的指令集无法说明 GPU 的能力。移动平台还需要为目标系统编译并部署。当前只枚举 Vulkan 独显和集显，所选设备必须能运行框架的工作组配置。
+
+~~~rust
+use xiyiml::Result;
+use xiyiml_gpu::Gpu;
+
+fn main() -> Result<()> {
+    for p in Gpu::adapter_profiles()? {
+        println!("{p:?}");
+    }
+    // 需要双精度时按能力选卡。普通 F32 任务使用 Gpu::new() 即可。
+    let gpu = Gpu::select_adapter(|p| p.shader_f64)?;
+    println!("{} F64={}", gpu.name(), gpu.supports_f64());
+    Ok(())
+}
+~~~
+
+`compute_limit_error` 会指出首个不满足的计算上限。当前需要每工作组至少 256 个线程，X 和 Y 上限分别至少为 256 和 16，共享内存至少 16 KiB，每维至少 65,535 个工作组，每个着色阶段至少 8 个存储缓冲区绑定。`max_storage_binding_bytes` 是驱动对单次绑定的上限，实际设备请求可能更小。`shader_f16` 和 `shader_f64` 仅描述着色器算术。能存储 BF16 或 FP8 不代表支持原生矩阵指令。建议在目标机上先执行以下冒烟测试，它逐卡核对 F32 MLP 训练和 LIF 前向及梯度。此测试要求所有枚举到的 GPU 均通过。
+
+~~~sh
+cargo test --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --test device all_adapters_run_the_same_ann_and_spike_gradients -- --ignored --nocapture
+~~~
+
+Use `adapter_profiles` to inspect the driver before opening a device. `select_adapter` tries matching Vulkan hardware in order and returns an error if none can initialize. The F32 API is common across vendors. Workgroup limits, storage capacity, optional arithmetic and shader support vary by device. Run the smoke test on the deployment target before relying on a model or precision mode.
+
 ~~~rust
 use xiyiml::{Result, Tensor};
 use xiyiml_gpu::Gpu;
@@ -554,7 +579,7 @@ cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --exam
 
 | 能力 / Capability | GPU 支持 / GPU coverage |
 |---|---|
-| 模型训练 / Model training | 全设备可训练图和顺序网络支持 SGD、Adam、AdamW 和 AMSGrad。二维输出，平均交叉熵或 MSE / Device-only trainable graphs and sequential models support SGD, Adam, AdamW and AMSGrad with rank-two output and mean cross entropy or MSE. |
+| 模型训练 / Model training | 全设备可训练图和顺序网络支持 SGD、Adam、AdamW 和 AMSGrad。支持类别向量、分类矩阵和空间分类输出，MSE 要求同形状目标 / Device-only trainable graphs and sequential models support SGD, Adam, AdamW and AMSGrad with mean cross entropy for vectors, matrices or spatial logits, or MSE for equal shapes. |
 | 全连接 / Dense | `Linear`、`LinearRelu`、`Bilinear`、ReLU 融合。独立的 `GpuMlp` 也可使用 `GpuAdam` / Linear, LinearRelu, Bilinear and fused ReLU. Standalone GpuMlp models can also use GpuAdam. |
 | 特征图缩放 / Resizing | `Upsample`、`UpsamplingNearest2d`、`UpsamplingBilinear2d`、`interpolate`、`interpolate_antialias`，支持反向 / Forward and backward |
 | 卷积与池化 / Convolution and pooling | 1D、2D、3D 卷积和转置卷积，分组、深度、空洞卷积，1D 至 3D 最大、平均、自适应和 Lp 池化，支持反向 / 1D to 3D convolution and transposed convolution, grouped, depthwise and dilated kernels, 1D to 3D max, average, adaptive and Lp pooling with backward |
@@ -570,9 +595,13 @@ cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --exam
 | 张量 / Tensors | F32 逐元素运算、转置、排列、切片、拼接、归约、索引极值和广播。排列与异形广播最多八维 / F32 maps, transposes, permutations, slices, concatenation, reductions, argmin/argmax and broadcasting. Up to eight axes for permutations and mixed-shape broadcasting |
 | 注意力 / Attention | `scaled_dot_product_attention` 支持分组查询、因果偏移及 Q、K、V 梯度 / Grouped queries, causal offsets and Q, K, V gradients |
 
-使用 `GpuStatefulNeuron::from_cpu(&gpu, &cell)?` 复用求解器、子步和替代梯度。状态按 `[状态数, ...]` 排列，轨迹按 `[状态数, 时间, ...]` 排列。可用 `spikes_vjp`、`spike_rate_vjp` 和 `trajectory_vjp` 对序列、发放率或状态轨迹反传。GPU 使用 F32，长序列、发放阈值附近和 PIF 不应期可能出现舍入差异。设备端无效状态或负电导以 NaN 标记。可学习增益 IF 与带不应期的 PIF 是两种模型。可用 [ScalarFlow](#scalarflow) 定义逐元素方程。通用自动求导与用户提供的耦合方程仍需 CPU。
+使用 `GpuStatefulNeuron::from_cpu(&gpu, &cell)?` 复用求解器、子步和替代梯度。状态按 `[状态数, ...]` 排列，轨迹按 `[状态数, 时间, ...]` 排列。可用 `spikes_vjp`、`spike_rate_vjp` 和 `trajectory_vjp` 对序列、发放率或状态轨迹反传。GPU 使用 F32 存储状态和反传梯度，长序列、发放阈值附近和 PIF 不应期可能出现舍入差异。设备端无效状态或负电导以 NaN 标记。可学习增益 IF 与带不应期的 PIF 是两种模型。可用 [ScalarFlow](#scalarflow) 定义逐元素方程。通用自动求导与用户提供的耦合方程仍需 CPU。
 
 Use `GpuStatefulNeuron::from_cpu(&gpu, &cell)?` to retain the solver, substeps and surrogate gradient. State layout is `[states, ...]` and trajectories are `[states, time, ...]`. Use `spikes_vjp`, `spike_rate_vjp` and `trajectory_vjp` for explicit sequence, rate and trajectory gradients. GPU FP32 rounding can affect long sequences, near-threshold spikes and PIF refractory timing. Invalid device states and negative conductances produce NaNs. The refractory PIF differs from learned-gain IF. Use [ScalarFlow](#scalarflow) for custom elementwise dynamics. General autograd and user-defined coupled equations still require the CPU path.
+
+当 `gpu.supports_f64()` 为真时，连续时间 Izhikevich 模型在每个子步中用 F64 计算积分、阈值判断、重置和反向传播的状态梯度，以减少多次发放后的漂移。ATan 代理斜率也使用 F64，其他代理斜率沿用 F32。子步之间的状态、反传历史和输出张量仍为 F32。双精度吞吐量较低的设备可能需要更多时间。只支持 F32 的设备继续使用 F32 运算。长序列还可能出现梯度爆炸，训练前建议按实际序列长度和子步数核对末态、输入梯度和梯度范数。
+
+When `gpu.supports_f64()` is true, the continuous Izhikevich model integrates, tests the threshold, resets and propagates adjoints in FP64 to reduce drift after repeated spikes. The ATan slope uses FP64. Other surrogate slopes, states between substeps, stored history and output tensors remain FP32. Devices with limited double-precision throughput may take longer. Devices without FP64 retain FP32 arithmetic. Long traces can still produce exploding gradients. Check terminal states, input gradients and gradient norms at your sequence length and substep count before training.
 
 ## HH training
 
@@ -716,12 +745,49 @@ fn fit_double(gpu: &Gpu, input: &Tensor, labels: &[usize]) -> Result<Vec<f64>> {
 }
 ```
 
-- F64 组合模型支持固定拓扑 HH、Linear、LinearRelu、ReLU、Sigmoid、Tanh、SiLU、Flatten、仿射变换、平方、指数、平方根、广播四则、向量点积、批量矩阵乘、转置、变形、切片、拼接、求和、均值、MSE 和梯度截断。共享参数的梯度按使用次数累加。无参数的层和图可分别用 `bind_f64`、`bind_graph_f64` 显式选择精度。
+- F64 组合模型支持固定拓扑 HH、线性层、激活函数、归一化、池化、插值、网格采样、嵌入、RNN、GRU、LSTM、注意力和 Transformer 子图。计算图支持广播、批量矩阵乘、切片、拼接、归约、累积运算和回归损失。共享参数的梯度按使用次数累加。无参数的层和图可分别用 `bind_f64`、`bind_graph_f64` 显式选择精度。
+- 稠密循环层默认使用零初态。`gpu.bind_recurrent_f64(&layer, &x.shape())?` 支持传入非零初态，详情见[显式状态循环](#带显式状态的-f64-循环)。延迟层需先调用 `materialize`。`SyncBatchNorm` 的 F64 计算图训练限单成员进程组。跨进程训练使用 `GpuTensor64::sync_batch_norm` 显式同步统计量和输入梯度，仿射参数梯度须随模型参数梯度另行归约。参见[双进程实测](../crates/xiyiml-gpu/tests/sync_batch64.rs)。离散下标使用 `gpu.tokens_f64`，下标本身不求导。
 - 卷积包括 1D 到 3D 的普通、分组和转置卷积。`ConfiguredConv` 可用非对称零填充、反射、复制和循环填充。随机层支持 Dropout、ChannelDropout、AlphaDropout、FeatureAlphaDropout、多步 SNN Dropout 和 RReLU。反传复用前向抽样。训练步因非有限更新被拒绝时保留上一步的随机流。训练结束时调用 `sync_to_cpu()` 同步参数和随机状态。
-- 输入、权重、回归目标和外部梯度均须为 F64。支持 `step_objective`、`step_gradients`、`prepare_mse` 和 Adam 系列优化器。交叉熵接受单输入、单输出模型产生的二维 logits，形状为 `[batch, classes]`。预备训练每步一次同步，同时读回损失和更新检查标志。大尺寸 VJP 结果按设备缓冲区上限分组读回。
+- 浮点输入、权重、回归目标和外部梯度均须为 F64。支持 `step_objective`、`step_gradients`、`prepare_mse` 和 Adam 系列优化器。`train_batch` 分类快捷接口使用二维 logits，形状为 `[batch, classes]`。空间分类、软标签和带权损失可用 `losses::double`。预备训练每步一次同步，同时读回损失和更新检查标志。大尺寸 VJP 结果按设备缓冲区上限分组读回。
 - 设备须支持 `shaderFloat64`。混合 F32/F64 权重、未支持的节点会返回错误。候选树与门控树使用 F32 GPU 路径。F64 组合图可使用 `vjp`、`jvp`、`hessian_vector_product` 和 `mse_hessian_vector_product`。还支持形状断言、按参考张量恢复形状、展平维度区间、恢复帧、拆分和合并注意力头、轴重排和广播扩展。通用广播与重排内核最多处理八个轴。矩阵乘对最后两维进行运算，前导批次轴支持广播，向量输入自动升维和还原。比如 `[B,H,T,D]` 与 `[H,D,K]` 相乘得到 `[B,H,T,K]`。权重梯度会沿广播的批次轴求和。参见[实机组合测试](../crates/xiyiml-gpu/tests/graph64.rs)。
 
+#### 双输入与数据并行
+
+`let runner = gpu.bind_bilinear_f64(&layer)?;` 创建可训练的双输入双线性层。调用 `runner.forward_multi(&[&left, &right])?`，两个输入的末维可以不同，其余批次维必须匹配。常驻显存的输入也可以使用 `GpuTensor64::bilinear` 和 `bilinear_vjp`。参见[双输入测试](../crates/xiyiml-gpu/tests/bilinear64.rs)。
+
+`DataParallel64::new(&model, &devices)` 为每个不同的 Vulkan 上下文创建副本。`from_graph` 可接受多输入多输出图。数据按首维切分，各卡的前向、反向和 SGD 在 GPU 执行。主机按样本数加权归约 F64 梯度，跨进程可连接 `CpuProcessGroup`。当前要求样本之间独立，不允许使用会更改随机流或运行统计的层。该接口尚不支持 Adam 和分片优化器。参见[进程组示例和错误恢复](../crates/xiyiml-gpu/tests/parallel64.rs)。
+
+#### 自定义双精度损失
+
+先将浮点批次用 `gpu.upload_f64` 上传到模型所在的 GPU。`GpuTensor64` 与 `GpuCableTensor64` 共用存储。`step_with_loss_f64` 的闭包接收按模型输出顺序排列的设备张量，返回一个标量和每个输出对应的梯度。SGD 传入学习率，Adam 使用优化器配置。只有最终损失和更新状态需要读回。下面的模块输出与标签形状相同，数值为未经过 Sigmoid 的 logits。
+
+```rust
+use xiyiml::{DType, Result, Tensor, nn::{Linear, Module}, optim::AdamConfig};
+use xiyiml_gpu::{Device, Gpu, losses::double::{Reduction, binary_cross_entropy_with_logits}};
+
+fn train(gpu: &Gpu, model: &Linear, x: &Tensor, targets: &Tensor) -> Result<f64> {
+    model.to_dtype(DType::F64)?;
+    let mut runner = Device::Gpu(gpu).bind_f64(model)?;
+    let x = gpu.upload_f64(x)?;
+    let targets = gpu.upload_f64(targets)?;
+    let mut adam = runner.adam(AdamConfig::default())?;
+    let mut loss = 0.;
+    for _ in 0..4 {
+        loss = adam.step_with_loss_f64(&[&x], |out| {
+            binary_cross_entropy_with_logits(&out[0], &targets, None, None, Reduction::Mean)
+        })?;
+    }
+    drop(adam);
+    runner.sync_to_cpu()?;
+    Ok(loss)
+}
+```
+
+`losses::double` 还提供交叉熵、NLL、CTC、KL 散度、回归和距离损失。`Reduction::None` 产生的梯度对应未归约损失的和。自定义训练前可对损失调用 `sum()`，若要取均值，也要按元素数缩放梯度。损失函数返回的是显式梯度，通用高阶求导需要将目标建成支持的 `ForwardGraph` 节点。参见[损失与优化器测试](../crates/xiyiml-gpu/tests/losses.rs)。
+
 #### 带显式状态的 F64 循环
+
+对于已有的 RNN、GRU、LSTM 及其 Cell，用 `let runner = gpu.bind_recurrent_f64(&layer, &x.shape())?;` 按输入形状绑定。例如，LSTM 调用 `runner.forward_multi(&[&x, &h0, &c0])?` 返回序列输出、最终隐藏状态和最终细胞状态。RNN 和 GRU 省去细胞状态。Cell 只返回对应的终态。带批次的序列状态形状为 `[层数 × 方向数, 批量, 宽度]`，投影 LSTM 的隐藏状态宽度与细胞状态宽度可以不同。改变输入形状后需要重新绑定，当前接口使用稠密输入。参见[初态和终态梯度测试](../crates/xiyiml-gpu/tests/recurrent64.rs)。
 
 将单步图的输入按各路当前帧、各路旧状态排序，输出按读出、新状态排序。下面的共享线性层将 `[batch, 6]` 映射为 `[batch, 3]`。输入序列和读出种子为 `[time, batch, 3]`，初始状态和终态种子为 `[batch, 3]`。
 
@@ -839,9 +905,9 @@ let loss = training.train(|adam| adam.train_mse_batch(&x, &target))?;
 
 ## 真实数据对照 · Real-data comparison
 
-将[完整 Fashion-MNIST IDX](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-fashion-mnist-idx.zip) 解压到 `data/fashion`。每条命令分别用 CPU、逐批上传的 GPU 和数据常驻显存的 GPU 训练 784 → 512 → 10 网络。三者使用相同的初值和打乱顺序，训练 60,000 张图像，批量为 512，训练 3 轮，再评估全部 10,000 张测试图像。默认 SGD 学习率为 0.1，AdamW 使用学习率 0.001 和权重衰减 0.01。
+将[完整 Fashion-MNIST IDX](https://github.com/w1767178707/XiyiML/releases/download/v0.1.7-alpha/xiyiml-fashion-mnist-idx.zip) 解压到 `data/fashion`。每条命令分别用 CPU、逐批上传的 GPU 和数据常驻显存的 GPU 训练 784 → 512 → 10 网络。三者使用相同的初值和打乱顺序，训练 60,000 张图像，批量为 512，训练 3 轮，再评估全部 10,000 张测试图像。默认 SGD 学习率为 0.1，AdamW 使用学习率 0.001 和权重衰减 0.01。
 
-Extract the [full Fashion-MNIST IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.6-alpha/xiyiml-fashion-mnist-idx.zip) into `data/fashion`. Each command compares CPU, per-batch GPU uploads and a GPU-resident dataset. All three train a 784 → 512 → 10 network with identical initialization and shuffling over 60,000 training images for three epochs at batch size 512. Evaluation uses all 10,000 test images. The default is SGD at 0.1. AdamW uses a learning rate of 0.001 and weight decay of 0.01.
+Extract the [full Fashion-MNIST IDX archive](https://github.com/w1767178707/XiyiML/releases/download/v0.1.7-alpha/xiyiml-fashion-mnist-idx.zip) into `data/fashion`. Each command compares CPU, per-batch GPU uploads and a GPU-resident dataset. All three train a 784 → 512 → 10 network with identical initialization and shuffling over 60,000 training images for three epochs at batch size 512. Evaluation uses all 10,000 test images. The default is SGD at 0.1. AdamW uses a learning rate of 0.001 and weight decay of 0.01.
 
 ```sh
 cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --example fashion -- data/fashion
@@ -998,6 +1064,30 @@ fn main() -> Result<()> {
 
 `train_epoch` preserves duplicate indices and the final partial batch. It returns sample-weighted mean cross entropy. For plain SGD use `model.train_epoch(&data, &ids, 128, 0.1)?`. Configure weight decay and AMSGrad through `AdamConfig`. Use `set_learning_rate` to change the rate without resetting moments. `into_model()` discards optimizer state. `copy_to` transfers only model parameters.
 
+## GPU F32 自定义训练 · Custom GPU F32 training
+
+`losses` 中的目标函数返回损失张量和各模型输出的梯度。以带忽略标签和标签平滑的交叉熵为例，先上传标签，再将已绑定的模型和设备输入交给 `step_with_loss`。类别索引使用整数，切勿先转为概率。默认采用标量归约。
+
+Objectives in `losses` return the loss and gradients with respect to the model outputs. Upload integer labels once, then call `step_with_loss` on the bound model. This example uses the default scalar reduction.
+
+```rust,ignore
+use xiyiml_gpu::losses::{ClassOptions, ClassTargets, cross_entropy};
+
+let labels = ClassTargets::new(&gpu, &[4, -100, 1], 5, Some(-100))?;
+let options = ClassOptions { label_smoothing: 0.1, ..Default::default() };
+let loss = model.step_with_loss(&[&input], 0.01, |outputs| {
+    cross_entropy(&outputs[0], &labels, &options)
+})?;
+```
+
+`Reduction::None` 返回逐项损失，并按这些项的和给出梯度。若要使用不同的目标权重，请在反传前同步调整梯度。直接用 `Target::Mse` 时要求目标与预测同形状，旧路径会尝试恢复有限的均值。需要广播与 PyTorch 极值行为时可用 `losses::mse_with_reduction`。
+
+`Reduction::None` returns elementwise losses and the gradient of their sum. Adjust gradients consistently when changing objective weights. `Target::Mse` requires equal shapes and can recover a finite mean after intermediate overflow. Use `losses::mse_with_reduction` for broadcasting and PyTorch overflow behavior.
+
+延迟层先调用 `materialize(&sample)?` 再绑定 GPU。单进程同步批归一化可以直接绑定。多进程训练时，各进程按相同顺序调用 `input.sync_batch_norm(&layer)?`，再调用返回对象的 `vjp(&grad)?`。主机集合通信只交换通道统计量，仿射参数梯度由训练器和其他参数一起同步。详见[设备接口与复现步骤](gpu-coverage.md)。
+
+Materialize lazy layers before binding. Single-rank SyncBatchNorm binds directly. For multiple training ranks, call `input.sync_batch_norm(&layer)?` and the resulting sample’s `vjp(&grad)?` in the same order on all ranks. The host exchanges channel statistics. Synchronize the local affine gradients with the rest of the model. See [GPU APIs and reproduction](gpu-coverage.md).
+
 ## 词嵌入与序列分类 · Embeddings and sequence classification
 
 [词元分类示例](../crates/xiyiml-gpu/examples/token_classifier.rs)把 `Embedding`、Transformer 编码层、时间平均和线性分类头组成一张图。它用固定种子的合成数据验证训练、短尾批次和 SafeTensors 重载。指定一个尚不存在的文件。
@@ -1009,29 +1099,31 @@ cargo run --release --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --exam
 ```
 
 - 单批推理可直接传 `model.predict(&ids)?`。复用显存时，调用 `let x = gpu.tokens(&ids)?` 后用 `model.forward(&x)?`。每个索引须为 0 至 16,777,216 之间的整数，且小于词表大小。上传按每项 4 字节存储，保留索引上界以便检查词表。
-- 多轮训练使用二维 I64 输入和 `gpu.samples(&ids, &labels)?.batches(&order, batch_size)?`。普通嵌入保留原始轴并追加特征轴。`EmbeddingBag` 将每行归约为一个向量，忽略填充项，全填充行返回零。变长偏移量和逐样本权重需要 CPU。
+- 多轮训练使用二维 I64 输入和 `gpu.samples(&ids, &labels)?.batches(&order, batch_size)?`。普通嵌入保留原始轴并追加特征轴。`EmbeddingBag` 将每行归约为一个向量，忽略填充项，全填充行返回零。变长输入用 `GpuEmbedding::bag_offsets` 预传边界，再调用 `forward_bags` 和 `bag_grad`。求和模式支持逐样本权重。
 - For a single batch use `model.predict(&ids)?`. To reuse resident IDs, call `let x = gpu.tokens(&ids)?`, then `model.forward(&x)?`. IDs must be integers in 0 through 16,777,216 and below the vocabulary size. Upload uses four bytes per ID and retains the upper bound for table checks.
-- For multiple epochs use rank-two I64 inputs and `gpu.samples(&ids, &labels)?.batches(&order, batch_size)?`. Embedding appends a feature axis. EmbeddingBag reduces each row, excludes padding and returns zeros for all-padding rows. Variable offsets and per-sample weights require the CPU.
+- For multiple epochs use rank-two I64 inputs and `gpu.samples(&ids, &labels)?.batches(&order, batch_size)?`. Embedding appends a feature axis. EmbeddingBag reduces each row, excludes padding and returns zeros for all-padding rows. For packed input, prepare boundaries once with `GpuEmbedding::bag_offsets`, then call `forward_bags` and `bag_grad`. Sum bags accept per-sample weights.
 
 ## 批归一化与循环网络 · Batch normalization and recurrent networks
 
-- [批归一化](../crates/xiyiml-gpu/tests/batch_norm.rs)沿用创建加速模型时的模式。跟踪统计量时，训练模式下每次前向都会更新均值、方差和批次计数，包括 `predict`。切换到评估模式前先调用 `fast.sync_to_cpu()?`，释放 `fast`，再调用 `model.eval()` 并重新加速。关闭跟踪后，两种模式均使用当前批次统计量，每通道至少需要两个值。
-- [循环网络](../crates/xiyiml-gpu/tests/recurrent.rs)支持 `Rnn`、`Gru`、`Lstm` 及对应的 `Cell`。序列可用 `[T,I]`、`[B,T,I]` 或 `[T,B,I]`，批次轴由 `batch_first` 决定。多层训练须将层间 dropout 设为零。图中每次调用从零状态开始。对于批次在前的序列分类，可用 `graph.mean_dim(h, 1, false)?` 将输出归约为二维，再接分类层。
+- F32 `Accelerated` 初次绑定时沿用各层的 CPU 模式。调用 `fast.eval()?` 进行验证，再用 `fast.train()?` 继续训练。切换保留设备权重、运行统计和随机流。Adam 借用模型期间请使用 `opt.eval()?` 和 `opt.train()?`。参见[模式切换与自定义算子约定](snn-gpu-graphs.md#切换训练与评估)。
+- [批归一化](../crates/xiyiml-gpu/tests/batch_norm.rs)跟踪统计量时，训练模式下每次前向都会更新均值、方差和批次计数，包括 `predict`。评估时使用已保存的统计量。关闭跟踪后，两种模式均使用当前批次统计量，每通道至少需要两个值。
+- [循环网络](../crates/xiyiml-gpu/tests/recurrent.rs)支持 `Rnn`、`Gru`、`Lstm` 及对应的 `Cell`。序列可用 `[T,I]`、`[B,T,I]` 或 `[T,B,I]`，批次轴由 `batch_first` 决定。多层训练支持层间 dropout。显式状态和打包序列提供一阶反传，稠密零初态图还支持 JVP 和 HVP。图中每次调用从零状态开始。对于批次在前的序列分类，可用 `graph.mean_dim(h, 1, false)?` 将输出归约为二维，再接分类层。
 - 需要跨段传递状态时，用 `GpuRecurrent::from_cpu(&gpu, &layer)?` 加载参数。单向网络可将 `forward_with_state` 返回的状态作为下一段初态。反传时，将后一段的 `grad_initial` 传给前一段的 `vjp_with_state`。LSTM 的 `RecurrentState` 同时包含隐藏状态和记忆状态。
 
-- [Batch normalization](../crates/xiyiml-gpu/tests/batch_norm.rs) uses the mode selected at acceleration time. With tracking enabled, every training-mode forward updates the running mean, variance and batch count, including calls to `predict`. To switch to evaluation, call `fast.sync_to_cpu()?`, drop `fast`, call `model.eval()` and accelerate again. With tracking disabled, both modes use batch statistics and need at least two values per channel.
-- [Recurrent networks](../crates/xiyiml-gpu/tests/recurrent.rs) support `Rnn`, `Gru`, `Lstm` and their cell variants. Sequence inputs are `[T,I]`, `[B,T,I]` or `[T,B,I]`, depending on batching and `batch_first`. Set interlayer dropout to zero for stacked training. Graph calls start from zero state. For batch-first classification, reduce the output to rank two with `graph.mean_dim(h, 1, false)?` before the classifier.
+- An F32 `Accelerated` model inherits each layer’s CPU mode at binding. Call `fast.eval()?` for validation and `fast.train()?` to resume training. Device weights, running statistics and RNG streams survive the switch. While `AcceleratedAdam` borrows the model, use `opt.eval()?` and `opt.train()?`. See the [mode switch tests](../crates/xiyiml-gpu/tests/snn_modes_live.rs).
+- With tracking enabled, [batch normalization](../crates/xiyiml-gpu/tests/batch_norm.rs) updates the running mean, variance and batch count on every training-mode forward, including calls to `predict`. Evaluation uses the saved statistics. With tracking disabled, both modes use batch statistics and need at least two values per channel.
+- [Recurrent networks](../crates/xiyiml-gpu/tests/recurrent.rs) support `Rnn`, `Gru`, `Lstm` and their cell variants. Sequence inputs are `[T,I]`, `[B,T,I]` or `[T,B,I]`, depending on batching and `batch_first`. Stacked layers support interlayer dropout. Explicit and packed states support VJPs. Dense zero-state graphs also support JVPs and HVPs. Graph calls start from zero state. For batch-first classification, reduce the output to rank two with `graph.mean_dim(h, 1, false)?` before the classifier.
 - For explicit state, load the layer with `GpuRecurrent::from_cpu(&gpu, &layer)?`. In a unidirectional network, pass the state returned by `forward_with_state` to the next chunk. For backward, pass the next chunk’s `grad_initial` to the previous chunk’s `vjp_with_state`. LSTM uses both hidden and cell tensors in `RecurrentState`.
 
 ## 注意力与反向传播 · Attention and backpropagation
 
-[`MultiheadAttention`、`TransformerEncoderLayer` 和 `TransformerEncoder`](../crates/xiyiml-gpu/tests/transformer.rs) 可直接调用 `accelerate`。训练时将 dropout 设为零。已有非零 dropout 的模型先调用 `eval()` 再加速推理。自定义图可用 `graph.multihead_attention(q, k, v, &layer, causal)?` 接入交叉注意力或分组查询。用 `graph.decoder(target, memory, &decoder, true)?` 构建因果解码器，目标与编码器输出来自同一图的两个分支，序列长度可以不同。
+[`MultiheadAttention`、`TransformerEncoderLayer` 和 `TransformerEncoder`](../crates/xiyiml-gpu/tests/transformer.rs) 可直接调用 `accelerate`。训练时可启用 dropout，并需为注意力概率预留显存。仅用于推理时，可在绑定前调用 CPU 模型的 `eval()`。自定义图可用 `graph.multihead_attention(q, k, v, &layer, causal)?` 接入交叉注意力或分组查询。用 `graph.decoder(target, memory, &decoder, true)?` 构建因果解码器，目标与编码器输出来自同一图的两个分支，序列长度可以不同。
 
-Call `accelerate` directly on [`MultiheadAttention`, `TransformerEncoderLayer` or `TransformerEncoder`](../crates/xiyiml-gpu/tests/transformer.rs). Set dropout to zero for training. For inference with a model configured with nonzero dropout, call `eval()` before acceleration. In custom graphs, use `graph.multihead_attention(q, k, v, &layer, causal)?` for cross-attention or grouped queries. Build a causal decoder with `graph.decoder(target, memory, &decoder, true)?`. Target and encoder memory are branches of the same graph and can have different sequence lengths.
+Call `accelerate` directly on [`MultiheadAttention`, `TransformerEncoderLayer` or `TransformerEncoder`](../crates/xiyiml-gpu/tests/transformer.rs). Training supports dropout and retains attention probabilities. For an inference-only model, you can call `eval()` on the CPU model before binding. In custom graphs, use `graph.multihead_attention(q, k, v, &layer, causal)?` for cross-attention or grouped queries. Build a causal decoder with `graph.decoder(target, memory, &decoder, true)?`. Target and encoder memory are branches of the same graph and can have different sequence lengths.
 
-`gpu.scaled_dot_product_attention(&q, &k, &v, true)?` 使用因果遮罩。输入形状依次为 `[..., M, D]`、`[..., N, D]`、`[..., N, V]`，输出形状为 `[..., M, V]`。前导维度可广播。使用 `scaled_dot_product_attention_with_options` 和 `xiyiml::nn::AttentionOptions` 设置缩放、因果偏移或分组查询。分块计算在线更新 softmax，无需分配完整注意力矩阵。使用 `gpu.scaled_dot_product_attention_backward(&q, &k, &v, &dy, options)?` 在设备上计算 `grad_query`、`grad_key` 和 `grad_value`。请沿用前向的 `options`，并传入形状与输出相同的上游梯度 `dy`。注意力内部的 dropout 需关闭。
+`gpu.scaled_dot_product_attention(&q, &k, &v, true)?` 使用因果遮罩。输入形状依次为 `[..., M, D]`、`[..., N, D]`、`[..., N, V]`，输出形状为 `[..., M, V]`。前导维度可广播。使用 `scaled_dot_product_attention_with_options` 和 `xiyiml::nn::AttentionOptions` 设置缩放、因果偏移或分组查询。分块计算在线更新 softmax，无需分配完整注意力矩阵。使用 `gpu.scaled_dot_product_attention_backward(&q, &k, &v, &dy, options)?` 在设备上计算 `grad_query`、`grad_key` 和 `grad_value`。请沿用前向的 `options`，并传入形状与输出相同的上游梯度 `dy`。在训练图内用 `ForwardGraph::scaled_dot_product_attention_with_dropout` 传入显式随机层。
 
-`gpu.scaled_dot_product_attention(&q, &k, &v, true)?` applies a causal mask to inputs of shapes `[..., M, D]`, `[..., N, D]` and `[..., N, V]`. Leading dimensions broadcast and the result has shape `[..., M, V]`. Use `scaled_dot_product_attention_with_options` with `xiyiml::nn::AttentionOptions` for scaling, causal offsets or grouped queries. Tiled online softmax avoids a full score matrix. Use `gpu.scaled_dot_product_attention_backward(&q, &k, &v, &dy, options)?` to compute `grad_query`, `grad_key` and `grad_value` on the device. Reuse the forward options and pass an upstream gradient `dy` with the output shape. Disable dropout inside attention.
+`gpu.scaled_dot_product_attention(&q, &k, &v, true)?` applies a causal mask to inputs of shapes `[..., M, D]`, `[..., N, D]` and `[..., N, V]`. Leading dimensions broadcast and the result has shape `[..., M, V]`. Use `scaled_dot_product_attention_with_options` with `xiyiml::nn::AttentionOptions` for scaling, causal offsets or grouped queries. Tiled online softmax avoids a full score matrix. Use `gpu.scaled_dot_product_attention_backward(&q, &k, &v, &dy, options)?` to compute `grad_query`, `grad_key` and `grad_value` on the device. Reuse the forward options and pass an upstream gradient `dy` with the output shape. For training with dropout, pass a dropout layer to `ForwardGraph::scaled_dot_product_attention_with_dropout`.
 
 [外部掩码](../crates/xiyiml-gpu/tests/attention_mask.rs)可使用 Bool（true 保留）或 F32 加性偏置（负无穷屏蔽）。在自定义图调用 `graph.scaled_dot_product_attention_masked(q, k, v, &mask, options)?` 时复制常量掩码，编译时上传。掩码需能广播到注意力分数形状，完全屏蔽的行输出为零。独立设备接口可复用同一份掩码。
 
@@ -1059,6 +1151,8 @@ When three head splits feed only one attention operation with matching head coun
 
 - [完整层](../crates/xiyiml-gpu/tests/mamba_layer.rs)可用 `GpuMamba3::from_cpu(&gpu, &layer)?`，也可以直接加入训练图。支持 SISO、MIMO、分组、旋转编码和可选输出归一化。`step` 和 `forward_sequence` 传递显式状态。`vjp` 以检查点重算稠密序列的输入、参数和初态梯度。连续分段用 `forward_packed` 加偏移，时间优先的压缩批次用 `forward_packed_sequence`。分别用 `vjp_packed` 和 `vjp_packed_sequence` 反传，首末状态沿用原始样本顺序。
 - [Full layer](../crates/xiyiml-gpu/tests/mamba_layer.rs) via `GpuMamba3::from_cpu(&gpu, &layer)?` or a training graph. SISO, MIMO, groups, rotary encoding and optional output normalization are supported. Use `step` and `forward_sequence` for streaming and `vjp` for checkpointed dense input, parameter and initial state gradients. Use `forward_packed` and `vjp_packed` with contiguous offsets, or `forward_packed_sequence` and `vjp_packed_sequence` with compact time-major rows. State lists follow the original sample order.
+- 双精度变长训练使用 `GpuRecurrent64::from_cpu(&gpu, &layer)?` 和 `gpu.upload_packed_f64(&packed)?`。同一实例可切换批次及序列长度，`forward_packed` 与 `vjp_packed` 支持双向、多层和投影 LSTM。初末状态按原样本顺序，数据与其种子按打包顺序。独立实例持有参数快照。若 CPU 参数有变动，需要重新上传。固定形状的 `bind_recurrent_f64` 仍保留给需要显式图或高阶导数的场景。参见[动态序列与梯度](../crates/xiyiml-gpu/tests/packed_recurrent64.rs)。
+- For F64 variable-length batches, pair `GpuRecurrent64` with `upload_packed_f64`. The explicit state API accepts changing batch and time dimensions. Recreate the device snapshot after replacing CPU weights.
 - [变长 RNN、GRU、LSTM](../crates/xiyiml-gpu/tests/packed_recurrent.rs)用 `let seq = gpu.upload_packed(&packed)?;` 一次上传有效行和排序信息。`GpuRecurrent::forward_packed` 和 `vjp_packed` 直接在压缩布局计算。初态和末态按原样本顺序，输出种子按压缩行排列。相同布局下可用 `seq.with_data(new_data)?` 替换输入。
 - [Packed RNN, GRU and LSTM](../crates/xiyiml-gpu/tests/packed_recurrent.rs) use `gpu.upload_packed(&packed)?` to upload valid rows and metadata. `GpuRecurrent::forward_packed` and `vjp_packed` operate on that layout. Initial and final states use the original batch order. Output seeds follow packed rows. Reuse the layout with `seq.with_data(new_data)?`.
 - [在线 FPTT](../crates/xiyiml-gpu/tests/placement_online.rs)可用 `let mut online = model.fptt(alpha, lr)?;` 绑定已加速的自定义图。调用 `online.train(&batches)?`，每项是设备输入与 `Target`。支持 SGD、均方误差或分类交叉熵。显式流状态用 `GpuFptt::train`，回调仅记录设备计算，返回标量损失、新状态和未加正则项的各参数梯度。仅训练步推进状态，探测步丢弃返回状态。每段在设备保留参数和均值的备份，结束时读回 4 字节检查结果。非有限更新回滚这一段的参数和均值。回调须避免外部副作用。图适配器排除随机层和带运行统计的归一化。
@@ -1166,3 +1260,28 @@ use xiyiml::cpu::{MatmulPrecision, with_matmul_precision};
 let reference = a.matmul(&b)?;
 let candidate = with_matmul_precision(MatmulPrecision::Float32, || a.matmul(&b))?;
 ```
+
+
+## 共享存储、更新与低精度矩阵
+
+默认模式 `InplaceMode::Isolated` 保持旧行为，`x.relu_()?` 只替换当前句柄的值。希望同一存储上的克隆、连续视图以及已录制的输入绑定都看到后续写入时，可以在创建张量前统一选择共享模式。
+
+```rust
+use xiyiml::{DType, Result, Tensor};
+use xiyiml_gpu::{Gpu, InplaceMode};
+
+fn example(gpu: &Gpu) -> Result<()> {
+    let shared = gpu.with_inplace_mode(InplaceMode::Shared);
+    let mut x = shared.upload(&Tensor::full(&[2, 2], -1., DType::F32)?)?;
+    let view = x.reshape(&[4])?;
+    x.relu_()?;
+    assert_eq!(view.to_cpu()?.data(), [0.; 4]);
+    Ok(())
+}
+```
+
+- 新句柄复用原设备、队列与管线。原句柄创建的张量保持原设置。已有 F32 或 F64 浮点张量可用 `x.set_inplace_mode(InplaceMode::Shared)` 单独切换，之后创建的视图继承设置。共享模式覆盖激活及 `add_`、`sub_`、`mul_`、`div_`、`scale_`、`fill_` 和 `zero_`。ReLU 和填充直接写入，其他操作可以使用临时缓冲区。
+- 只更新一次时仍可使用 `x.copy_(&source)?` 或 `x.update_shared(|t| t.relu_())?`。写回要求同设备、同形状、同精度的连续浮点存储。按队列顺序更新会改变被引用的输入。请等待依赖旧值的反传完成，避免在计算图中途改写保存的张量。参见[共享写入验证](../crates/xiyiml-gpu/tests/shared_updates.rs)。
+- [混合精度训练](gpu-precision.md)支持 F16 和 BF16 计算策略、F32 主权重及损失缩放。[分组优化器](gpu-optimizers.md)支持 F32、F64 模型按名称分组及张量列表按索引分组。模型用 `save_checkpoint`，列表用 `save_tensor_checkpoint`，均可将权重、优化器和调度器存为一份检查点。
+- `GpuMomentum::new(&parameters, config)?` 接受同一设备上的独立 F32 或 F64 张量，配置使用 `xiyiml::optim::SgdConfig`。`step` 接受按参数排列的可选梯度，`None` 会跳过对应权重和动量。`step_checked` 先核对有限性。F32 模型还可以用 `Accelerated::momentum` 和 `apply_momentum_gradients`。更新直接写回绑定参数。优化器的 `save`、`load` 只管理优化器状态，模型权重和训练进度需分别保存。[示例及验证](../crates/xiyiml-gpu/tests/momentum.rs)
+- `xiyiml_gpu::quantization` 接受二维打包 FP8 或 FP4 和对应缩放表，提供 `quantize_tensor`、`quantize_tensor_dual`、`scaled_mm`、`scaled_addmm` 和沿 K 轴分段的 `scaled_grouped_mm`。矩阵用 F32 累加，选择 F16 或 BF16 时执行相应的数值舍入，设备张量仍以 F32 存储。打包矩阵和缩放表作为常量，偏置、加数有独立 VJP 接口。核对可用布局和选项请参考[量化测试](../crates/xiyiml-gpu/tests/quantization.rs)。

@@ -8,31 +8,45 @@ mod bilinear;
 pub(crate) mod configured_conv;
 pub use bilinear::BilinearGrad;
 mod cache;
+mod mode;
+mod sequence;
 mod temporal_norm;
 pub use cache::BoundInference;
+pub use sequence::DynamicSequence;
 mod channel_norm;
 pub(crate) mod dropout;
 mod dynamics_layer;
 mod ema;
 pub use ema::GpuEma;
+mod optimizer;
+pub use optimizer::{GpuOptimizer, GpuOptimizerConfig};
+mod momentum;
+pub use momentum::GpuMomentum;
 pub(crate) mod resume;
 pub use resume::GpuTrainingState;
 mod graph;
-pub use graph::GpuOttt;
+pub use graph::{Accelerated16, GpuOttt, GpuOtttAdam, GraphGradients16, SpikeStream};
+pub use graph::{SpikeCalibration, SpikeNetworkPlan, SpikeTrainer};
+pub use graph::{SpikeStream16, SpikeTape16, SpikeTapeGradients16};
+pub use graph::{SpikeTape, SpikeTapeGradients};
 mod nonlinear;
 mod rrelu;
 pub use graph::{FusionReport, GraphDirection, GraphGradients};
+pub use graph::{GpuLayerSample, GpuMemory, GpuMonitor, GpuRecord};
 pub(crate) use graph::{LayerId, layer_id, program_for};
 mod coding;
 mod fptt;
-mod rearrange;
+pub(crate) mod rearrange;
 mod registry;
+pub(crate) use registry::flex::directional::SpikeDerivatives;
+pub(crate) use registry::flex::double::{Dual64, Flex64};
+pub use registry::flex::double::{SpikeDirection64, SpikeTape64, SpikeTapeGradients64};
 mod snn_layers;
 mod training;
 pub use registry::{GpuOperator, GpuRegistry};
 mod parallel;
 pub use fptt::{GpuFptt, GraphFptt};
-pub use parallel::DataParallel;
+pub use parallel::{DataParallel, data_parallel};
 use std::any::Any;
 use xiyiml::{
     nn::{self, Module, StepMode},
@@ -56,6 +70,7 @@ impl<M: Module + 'static> Accelerate for M {}
 #[derive(Debug)]
 pub struct Accelerated<'a> {
     cache: cache::Cache,
+    mode_override: Option<bool>,
     gpu: Gpu,
     source: &'a dyn Module,
     plan: Plan<'a>,
@@ -104,9 +119,9 @@ enum Kernel<'a> {
     Srm(Box<GpuSrm>, StepMode, bool),
     Temporal(Box<GpuTemporal>),
     Standardized(Box<snn_layers::Standardized>),
-    Coding(Box<coding::Coding>),
+    Coding(Box<coding::Coding<'a>>),
     TimeGate(Box<snn_layers::TimeGate>),
-    Recurrent(Box<recurrent::Layer>),
+    Recurrent(Box<recurrent::Layer<'a>>),
     Mamba3(Box<mamba::Layer>),
     Dynamics(Box<dynamics_layer::Layer>, StepMode, bool),
     Cable(Box<dynamics_layer::Cable>, StepMode, bool),
@@ -238,6 +253,7 @@ impl Gpu {
             let model = GpuMlp::from_cpu(self, &layers)?;
             return Ok(Accelerated {
                 cache: Default::default(),
+                mode_override: None,
                 gpu: self.clone(),
                 source,
                 plan: Plan::Mlp { layers, model },
@@ -247,7 +263,7 @@ impl Gpu {
         }
         let programs = list
             .iter()
-            .map(graph::program_for)
+            .map(graph::program_f32)
             .collect::<Result<Vec<_>>>()?;
         if programs.iter().any(Option::is_some) {
             return graph::compile(self, source, list, programs, hybrid, None);
@@ -281,6 +297,7 @@ impl Gpu {
         }
         Ok(Accelerated {
             cache: Default::default(),
+            mode_override: None,
             gpu: self.clone(),
             source,
             plan: Plan::Chain(chain),
@@ -289,7 +306,42 @@ impl Gpu {
         })
     }
 
+    fn lower_initialized(&self, any: &dyn Any) -> Result<Option<Kernel<'static>>> {
+        Ok(if let Some(l) = any.downcast_ref::<nn::Linear>() {
+            Some(self.affine_layer(l, false)?)
+        } else if let Some(op) = configured_conv::Convolution::lower(self, any)? {
+            Some(Kernel::Conv(Box::new(op), false))
+        } else if let Some(op) = channel_norm::ChannelNorm::lower(self, any)? {
+            Some(Kernel::ChannelNorm(Box::new(op)))
+        } else {
+            batch_norm::BatchNorm::lower(self, any)?.map(|op| Kernel::BatchNorm(Box::new(op)))
+        })
+    }
+
     fn lower<'a>(&self, any: &'a dyn Any) -> Result<Option<Kernel<'a>>> {
+        if let Some(layer) = registry::flex::lower(self, any)? {
+            return Ok(Some(Kernel::Registered(Box::new(layer))));
+        }
+        macro_rules! lazy {
+            ($($kind:ident),+) => {$(if let Some(l) = any.downcast_ref::<nn::$kind>() {
+                return l.with_materialized(|layer| self.lower_initialized(layer));
+            })+};
+        }
+        lazy!(
+            LazyLinear,
+            LazyConv1d,
+            LazyConv2d,
+            LazyConv3d,
+            LazyConvTranspose1d,
+            LazyConvTranspose2d,
+            LazyConvTranspose3d,
+            LazyBatchNorm1d,
+            LazyBatchNorm2d,
+            LazyBatchNorm3d,
+            LazyInstanceNorm1d,
+            LazyInstanceNorm2d,
+            LazyInstanceNorm3d
+        );
         macro_rules! activation {
             ($($kind:ident),+) => {$(if any.is::<nn::$kind>() {return Ok(Some(Kernel::Act(Activation::$kind)));})+};
         }
@@ -344,8 +396,8 @@ impl Gpu {
             Kernel::Embedding(Box::new(GpuEmbedding::from_cpu(self, l)?))
         } else if let Some(l) = any.downcast_ref::<nn::EmbeddingBag>() {
             Kernel::Embedding(Box::new(GpuEmbedding::from_bag(self, l)?))
-        } else if let Some(l) = any.downcast_ref::<nn::Linear>() {
-            self.affine_layer(l, false)?
+        } else if let Some(op) = self.lower_initialized(any)? {
+            op
         } else if let Some(l) = any.downcast_ref::<nn::Bilinear>() {
             Kernel::Bilinear(
                 self.upload(&l.weight)?,
@@ -353,8 +405,6 @@ impl Gpu {
             )
         } else if let Some(l) = any.downcast_ref::<nn::LinearRelu>() {
             self.affine_layer(&l.linear, true)?
-        } else if let Some(op) = configured_conv::Convolution::lower(self, any)? {
-            Kernel::Conv(Box::new(op), false)
         } else if let Some(l) = any.downcast_ref::<nn::MaxPool2d>() {
             let (k, s, p) = l.pool_config();
             Kernel::Pool(k, s, p, None)
@@ -367,15 +417,11 @@ impl Gpu {
             Kernel::Adaptive(l.output_size().try_into().unwrap(), true)
         } else if let Some(op) = pooling::PoolOp::lower(self, any)? {
             Kernel::PoolNd(Box::new(op))
-        } else if let Some(op) = channel_norm::ChannelNorm::lower(self, any)? {
-            Kernel::ChannelNorm(Box::new(op))
-        } else if let Some(op) = batch_norm::BatchNorm::lower(self, any)? {
-            Kernel::BatchNorm(Box::new(op))
         } else if let Some(op) = temporal_norm::TemporalNorm::lower(self, any)? {
             Kernel::TemporalNorm(Box::new(op))
         } else if let Some(l) = any.downcast_ref::<nn::LayerNorm>() {
             let weight = l.has_affine().then(|| self.upload(&l.weight)).transpose()?;
-            let bias = l.has_affine().then(|| self.upload(&l.bias)).transpose()?;
+            let bias = l.has_bias().then(|| self.upload(&l.bias)).transpose()?;
             Kernel::Norm(
                 l.normalized_shape().into(),
                 weight,
@@ -404,6 +450,10 @@ impl Gpu {
             Kernel::Softmax(l.axis, true)
         } else if let Some(l) = any.downcast_ref::<nn::Flatten>() {
             Kernel::Flatten(l.start_dim())
+        } else if let Some(plan) = any.downcast_ref::<nn::MaxUnpoolPlan>() {
+            Kernel::Rearrange(Box::new(rearrange::Rearrange::Unpool(
+                crate::vision_ops::GpuMaxUnpool::new(self, plan)?,
+            )))
         } else if let Some(op) = rearrange::Rearrange::layer(any) {
             Kernel::Rearrange(Box::new(op))
         } else if let Some(l) = any.downcast_ref::<nn::Hardtanh>() {
@@ -440,7 +490,7 @@ impl Gpu {
                 self, layer,
             )?)))
         } else if let Some(layer) = GpuRecurrent::layer(self, any)? {
-            Kernel::Recurrent(Box::new(recurrent::Layer::new(layer)))
+            Kernel::Recurrent(Box::new(layer))
         } else if let Some(layer) = GpuTemporal::layer(self, any)? {
             Kernel::Temporal(Box::new(layer))
         } else if let Some(layer) = coding::Coding::lower(self, any)? {
@@ -452,9 +502,6 @@ impl Gpu {
             Kernel::TimeGate(Box::new(snn_layers::TimeGate::new(self, layer)?))
         } else if let Some(l) = any.downcast_ref::<SpikingLayer<xiyiml::snn::Srm>>() {
             let mode = l.step_mode().unwrap_or(StepMode::BatchFirst);
-            if mode == StepMode::Single {
-                return Ok(None);
-            }
             Kernel::Srm(
                 Box::new(GpuSrm::from_cpu(self, l.cell())?),
                 mode,
@@ -462,9 +509,6 @@ impl Gpu {
             )
         } else if let Some(l) = any.downcast_ref::<SpikingLayer>() {
             let mode = l.step_mode().unwrap_or(StepMode::BatchFirst);
-            if mode == StepMode::Single {
-                return Ok(None);
-            }
             Kernel::Spikes(
                 Box::new(GpuNeuron::from_cpu(self, l.cell())?),
                 mode,
@@ -534,6 +578,38 @@ impl GpuTensor {
 }
 
 impl Kernel<'_> {
+    fn replayable_inference(&self) -> bool {
+        match self {
+            // Both draws advance the stream in device commands, including
+            // on replay. Capturing slopes belongs to a single gradient pass.
+            Self::RRelu(layer) => !layer.capture,
+            // Running statistics and the batch counter are updated by the
+            // recorded dispatches, just like a normal training-mode forward.
+            Self::Dropout(_) | Self::BatchNorm(_) | Self::Coding(_) => true,
+            Self::PoolNd(op) => op.fractional_stream().is_none(),
+            Self::Parameter { .. }
+            | Self::Linear(..)
+            | Self::Bilinear(..)
+            | Self::Conv(..)
+            | Self::Pool(..)
+            | Self::Adaptive(..)
+            | Self::Act(_)
+            | Self::Glu(_)
+            | Self::Resample(_)
+            | Self::Softmin(_)
+            | Self::LocalNorm(_)
+            | Self::PRelu(_)
+            | Self::Norm(..)
+            | Self::ChannelNorm(_)
+            | Self::Softmax(..)
+            | Self::Softmax2d
+            | Self::Flatten(_)
+            | Self::Rearrange(_)
+            | Self::Identity => true,
+            _ => false,
+        }
+    }
+
     fn run(&self, x: &GpuTensor) -> Result<GpuTensor> {
         let gpu = &x.gpu;
         match self {
@@ -683,10 +759,75 @@ impl Accelerated<'_> {
     }
 
     pub fn predict(&self, input: &Tensor) -> Result<Tensor> {
-        if let Plan::Mlp { model, .. } = &self.plan
-            && input.ndim() == 2
+        self.host_predict(input, None)
+    }
+
+    /// Submit one host prediction and return a private snapshot ticket.
+    /// Submit independent requests before waiting to overlap GPU work with
+    /// the caller. For repeated equal-shaped inputs see [Self::predict_many].
+    /// Requires a device-only model. The input may be overwritten on return.
+    pub fn predict_async(&self, input: &Tensor) -> Result<GpuReadback> {
+        if !self.fallback.is_empty() {
+            return Err(invalid(
+                "asynchronous inference requires device kernels for every layer",
+            ));
+        }
+        if self.can_cache_host(input) {
+            return self
+                .cache
+                .host
+                .predict_async(&self.gpu, input, |x| self.bound_forward(x));
+        }
+        let x = self.upload_input(input)?;
+        self.gpu.compute_host_async(|| self.readback_forward(&x))
+    }
+
+    /// Evaluate equal-shaped requests independently and stack their outputs.
+    /// Token batches retain their own ID bounds and integer metadata.
+    pub fn predict_many(&self, batches: &[Tensor]) -> Result<Tensor> {
+        let first = batches
+            .first()
+            .ok_or_else(|| invalid("expected at least one batch"))?;
+        let shape = first.shape_ref();
+        if batches[1..]
+            .iter()
+            .any(|x| x.shape_ref() != shape || x.dtype() != first.dtype())
         {
-            return model.predict(input);
+            return Err(invalid("expected batches of matching shape and dtype"));
+        }
+        self.host_predict(first, Some(batches))
+    }
+
+    // Token validation and custom kernels can depend on request values.
+    // Only reuse programs whose host actions are independent of those values.
+    fn can_cache_host(&self, input: &Tensor) -> bool {
+        self.fallback.is_empty()
+            && match &self.plan {
+                Plan::Mlp { .. } => input.ndim() == 2,
+                Plan::Chain(ops) => ops.iter().all(Kernel::replayable_inference),
+                Plan::Graph(ops, routing) => {
+                    routing.replayable_inference() && ops.iter().all(Kernel::replayable_inference)
+                }
+            }
+    }
+
+    fn host_predict(&self, input: &Tensor, batches: Option<&[Tensor]>) -> Result<Tensor> {
+        if batches.is_some() && !self.fallback.is_empty() {
+            return Err(invalid(
+                "grouped inference requires device kernels for every layer",
+            ));
+        }
+        if self.can_cache_host(input) {
+            let single_layer = matches!(
+                &self.plan,
+                Plan::Chain(ops) | Plan::Graph(ops, _) if ops.len() == 1
+            );
+            return self
+                .cache
+                .host
+                .predict_group(&self.gpu, input, batches, single_layer, |x| {
+                    self.bound_forward(x)
+                });
         }
         if let Plan::Graph(ops, routing) = &self.plan
             && !self.fallback.is_empty()
@@ -723,6 +864,30 @@ impl Accelerated<'_> {
             }
             return Ok(host);
         }
+        // Token bounds and user kernels can depend on values or host state.
+        let route = match &self.plan {
+            Plan::Chain(ops) => Some((ops, None)),
+            Plan::Graph(ops, routing) => Some((ops, Some(routing))),
+            _ => None,
+        };
+        if let Some(batches) = batches
+            && let Some((ops, routing)) = route
+            && ops.iter().any(|k| matches!(k, Kernel::Embedding(_)))
+        {
+            // A writable F32 slot loses the checked token metadata. Record
+            // each request with its own IDs and discard the entire capture
+            // if any later request fails validation.
+            let outputs = self.gpu.compute_host_multi(|| {
+                batches
+                    .iter()
+                    .map(|batch| self.device_forward(ops, routing, &self.gpu.tokens(batch)?))
+                    .collect()
+            })?;
+            return Tensor::stack(&outputs, 0);
+        }
+        if let Some(batches) = batches {
+            return self.bind_host_slot(input)?.predict_many(batches);
+        }
         let x = self.upload_input(input)?;
         self.gpu.compute_host(|| self.readback_forward(&x))
     }
@@ -742,6 +907,8 @@ impl Accelerated<'_> {
             .indices(|| self.readback_forward(input), None, false)
     }
 
+    /// Classify a host batch, reading back one index per row. Repeated F32
+    /// batches of the same shape reuse the recorded forward and argmax.
     pub fn predict_classes(&self, input: &Tensor) -> Result<Vec<usize>> {
         if !self.fallback.is_empty() {
             let x = self.predict(input)?;
@@ -752,11 +919,19 @@ impl Accelerated<'_> {
             }
             return x.argmax(1);
         }
+        if input.dtype() == xiyiml::DType::F32 && self.can_cache_host(input) {
+            return self.cache.labels.predict_classes(&self.gpu, input, |x| {
+                self.gpu.index_output(&self.bound_forward(x)?, None, false)
+            });
+        }
         self.classify(&self.upload_input(input)?)
     }
     pub fn mlp_mut(&mut self) -> Result<&mut GpuMlp> {
         match &mut self.plan {
             Plan::Mlp { model, layers } => {
+                // The caller can replace the entire MLP, including all
+                // buffers referenced by previously recorded predictions.
+                self.cache = cache::Cache::default();
                 model.sync_flags(layers);
                 Ok(model)
             }

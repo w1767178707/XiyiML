@@ -1,4 +1,5 @@
 use super::*;
+mod stream;
 use std::any::Any;
 use xiyiml::{
     DType,
@@ -11,21 +12,22 @@ use xiyiml::{
 };
 
 #[derive(Clone, Debug)]
-enum Op {
+pub(crate) enum Op {
     Delay(usize),
     Vote(usize),
     Filter(Option<f64>),
     Norm([usize; 3], f64),
-    Project(PsnPattern),
+    Project(PsnPattern, xiyiml::snn::Surrogate),
 }
 
 /// A fresh-sequence temporal layer. The time axis follows the source module's step mode.
 #[derive(Clone, Debug)]
 pub struct GpuTemporal {
     gpu: Gpu,
-    op: Op,
-    mode: StepMode,
-    params: Vec<GpuTensor>,
+    pub(crate) op: Op,
+    pub(crate) mode: StepMode,
+    pub(crate) params: Vec<GpuTensor>,
+    pub(crate) derivatives: crate::accelerate::SpikeDerivatives,
     config: [u32; 20],
 }
 
@@ -54,10 +56,17 @@ fn projection(x: &Psn, cfg: &mut [u32; 20]) -> Result<Op> {
         return Err(invalid("invalid PSN weights or bias shape"));
     }
     spikes::set_surrogate(cfg, x.surrogate())?;
-    Ok(Op::Project(pattern))
+    Ok(Op::Project(pattern, x.surrogate()))
 }
 
 impl GpuTemporal {
+    pub(crate) fn frame_local(&self) -> bool {
+        matches!(
+            self.op,
+            Op::Vote(_) | Op::Delay(0) | Op::Project(PsnPattern::Sliding(1), _)
+        )
+    }
+
     /// Supports Delay, VotingLayer, SynapseFilter, NeuNorm, Psn and `SpikingLayer<Psn>`.
     pub fn from_cpu<M: Module + 'static>(gpu: &Gpu, layer: &M) -> Result<Self> {
         Self::layer(gpu, layer)?
@@ -90,7 +99,12 @@ impl GpuTemporal {
             return Ok(None);
         };
         let mode = source.step_mode().unwrap_or(StepMode::BatchFirst);
-        if mode == StepMode::Single {
+        if mode == StepMode::Single
+            && matches!(
+                op,
+                Op::Project(PsnPattern::Dense(_) | PsnPattern::Masked { .. }, _)
+            )
+        {
             return Ok(None);
         }
         let params = source
@@ -111,7 +125,23 @@ impl GpuTemporal {
             mode,
             params,
             config,
+            derivatives: Default::default(),
         }))
+    }
+
+    /// Split a PSN into a time projection and a separate spiking readout.
+    /// Stage 3 retains the projected input rather than applying its threshold.
+    pub(crate) fn separate_readout(&mut self) -> bool {
+        self.config[1] = 3;
+        std::mem::take(&mut self.config[17]) != 0
+    }
+
+    /// Keep the weight-dependent term of a projection. The synapse-only
+    /// learn flag is free for PSN and NeuNorm. Omitting the identity term
+    /// in the kernel avoids cancellation when |x| is much larger than |v dw|.
+    pub(crate) fn weight_only(&mut self) {
+        debug_assert!(matches!(self.op, Op::Project(..) | Op::Norm(..)));
+        self.config[7] = 1;
     }
 
     pub fn parameters(&self) -> &[GpuTensor] {
@@ -120,6 +150,9 @@ impl GpuTemporal {
 
     fn layout(&self, x: &GpuTensor) -> Result<Layout> {
         self.gpu.check(x)?;
+        if x.tokens.is_some() {
+            return Err(invalid("temporal inputs must be floating point"));
+        }
         let mut cfg = self.config;
         let mut output = x.shape.clone();
         let mut axis = 0;
@@ -175,7 +208,7 @@ impl GpuTemporal {
                 cfg[15] = (self.params[0].shape[0] == 1) as u32;
                 cfg[16] = (((1. - k) / (dims[0] as f64).powi(2)) as f32).to_bits();
             }
-            Op::Project(pattern) => {
+            Op::Project(pattern, _) => {
                 cfg[0] = 4;
                 let (rows, order, lambda) = match pattern {
                     PsnPattern::Dense(n) => (n, n, 0.),
@@ -213,13 +246,24 @@ impl GpuTemporal {
         dst: &GpuTensor,
         partial: &Buffer,
     ) -> Result<()> {
+        self.dispatch(cfg, [x, seed, y], dst, partial, None)
+    }
+
+    fn dispatch(
+        &self,
+        cfg: &[u32; 20],
+        [x, seed, y]: [&GpuTensor; 3],
+        dst: &GpuTensor,
+        partial: &Buffer,
+        initial: Option<&GpuTensor>,
+    ) -> Result<()> {
         let buffers = [
             &x.buffer,
             &seed.buffer,
             &dst.buffer,
             partial,
             &self.params.first().unwrap_or(x).buffer,
-            &self.params.get(1).unwrap_or(x).buffer,
+            &initial.or_else(|| self.params.get(1)).unwrap_or(x).buffer,
             &y.buffer,
         ];
         let groups = cfg[2].div_ceil(128);
@@ -235,6 +279,10 @@ impl GpuTemporal {
     }
 
     pub fn forward(&self, x: &GpuTensor) -> Result<GpuTensor> {
+        if self.mode == StepMode::Single && !matches!(self.op, Op::Vote(_)) {
+            let out = self.time_major().forward(&x.as_single_frame()?)?;
+            return out.reshape(x.shape());
+        }
         let Layout { cfg, output, axis } = self.layout(x)?;
         if matches!(self.op, Op::Delay(0) | Op::Vote(1)) {
             return Ok(x.clone());
@@ -270,21 +318,39 @@ impl GpuTemporal {
         grad: &GpuTensor,
     ) -> Result<TemporalVjp> {
         self.gpu.check(grad)?;
+        if grad.tokens.is_some() {
+            return Err(invalid("temporal gradients must be floating point"));
+        }
+        if self.mode == StepMode::Single && !matches!(self.op, Op::Vote(_)) {
+            let mut v = self.time_major().reverse(
+                &x.as_single_frame()?,
+                &y.as_single_frame()?,
+                &grad.as_single_frame()?,
+            )?;
+            v.grad_input = v.grad_input.reshape(x.shape())?;
+            return Ok(v);
+        }
         let Layout {
             mut cfg, output, ..
         } = self.layout(x)?;
         if grad.shape != output {
             return Err(invalid("temporal gradient shape mismatch"));
         }
+        let projected = cfg[1] == 3;
         cfg[1] = 1;
         if matches!(self.op, Op::Vote(_)) {
             cfg[2] = x.numel() as u32;
         }
         let dx = self.gpu.allocate(x.shape())?;
         let mut grads = Vec::new();
-        if matches!(self.op, Op::Project(_)) {
-            let dz = self.gpu.allocate(x.shape())?;
-            self.run(&cfg, x, grad, y, &dz, &self.gpu.0.dummy)?;
+        if matches!(self.op, Op::Project(..)) {
+            let dz = if projected {
+                grad.clone()
+            } else {
+                let dz = self.gpu.allocate(x.shape())?;
+                self.run(&cfg, x, grad, y, &dz, &self.gpu.0.dummy)?;
+                dz
+            };
             cfg[1] = 2;
             self.run(&cfg, x, &dz, y, &dx, &self.gpu.0.dummy)?;
             let dw = self.gpu.allocate(self.params[0].shape())?;
@@ -303,13 +369,7 @@ impl GpuTemporal {
         } else if let Some(w) = self.params.first() {
             let tmp = self.gpu.allocate(&[cfg[5] as usize])?;
             self.run(&cfg, x, grad, y, &dx, &tmp.buffer)?;
-            grads.push(if w.numel() == 1 {
-                tmp.sum()?.reshape(w.shape())?
-            } else {
-                tmp.reshape(&[tmp.numel() / w.numel(), w.numel()])?
-                    .sum_dim(0, false)?
-                    .reshape(w.shape())?
-            });
+            grads.push(weight_grad(&tmp, w)?);
         } else {
             self.run(&cfg, x, grad, y, &dx, &self.gpu.0.dummy)?;
         }
@@ -317,5 +377,15 @@ impl GpuTemporal {
             grad_input: dx,
             grad_parameters: grads,
         })
+    }
+}
+
+fn weight_grad(tmp: &GpuTensor, w: &GpuTensor) -> Result<GpuTensor> {
+    if w.numel() == 1 {
+        tmp.sum()?.reshape(w.shape())
+    } else {
+        tmp.reshape(&[tmp.numel() / w.numel(), w.numel()])?
+            .sum_dim(0, false)?
+            .reshape(w.shape())
     }
 }

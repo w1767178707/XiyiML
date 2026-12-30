@@ -37,6 +37,11 @@ impl SchedulerState {
     pub fn validate(&self) -> Result<()> {
         validate(self)
     }
+    /// The lower and upper bounds used by a momentum schedule.
+    pub fn momentum_bounds(&self) -> Result<Option<(&[f64], &[f64])>> {
+        self.validate()?;
+        Ok(momentum::bounds(self))
+    }
     pub fn momentums(&self) -> Result<Option<Vec<f64>>> {
         momentum::values(self)
     }
@@ -52,13 +57,53 @@ pub trait Scheduler: std::fmt::Debug {
 pub struct LrScheduler {
     state: SchedulerState,
 }
-impl LrScheduler {
-    fn new(optimizer: &impl Optimizer, kind: SchedulerKind, config: Vec<f64>) -> Result<Self> {
-        let base_lrs = optimizer
-            .parameter_groups()
+/// Initial rates for schedules that only depend on the parameter groups.
+/// Device optimizers need not expose mutable host parameters.
+pub trait ScheduleRates {
+    fn schedule_rates(&self) -> Vec<f64>;
+}
+/// Targets that support coupled learning rate and momentum (or beta1) curves.
+pub trait ScheduleMomentum: ScheduleRates {
+    /// Verify both momentum bounds, including constraints such as Nesterov.
+    fn validate_momentum_schedule(&self, state: &SchedulerState) -> Result<()>;
+}
+impl<O: Optimizer> ScheduleMomentum for O {
+    fn validate_momentum_schedule(&self, state: &SchedulerState) -> Result<()> {
+        validate_for_optimizer(self, state)
+    }
+}
+/// Optimizers that can validate and atomically apply a scheduler interval.
+pub trait ScheduleTarget {
+    fn apply_schedule_state(&mut self, state: &SchedulerState) -> Result<()>;
+}
+impl<O: Optimizer + ?Sized> ScheduleTarget for O {
+    fn apply_schedule_state(&mut self, state: &SchedulerState) -> Result<()> {
+        apply_state(self, state)
+    }
+}
+impl<O: Optimizer> ScheduleRates for O {
+    fn schedule_rates(&self) -> Vec<f64> {
+        self.parameter_groups()
             .iter()
             .map(|g| g.learning_rate)
-            .collect::<Vec<_>>();
+            .collect()
+    }
+}
+impl ScheduleRates for [f64; 1] {
+    fn schedule_rates(&self) -> Vec<f64> {
+        self.to_vec()
+    }
+}
+impl LrScheduler {
+    /// Reconstruct a schedule without replaying prior steps.
+    pub fn from_state(state: SchedulerState) -> Result<Self> {
+        state.validate()?;
+        Ok(Self { state })
+    }
+}
+impl LrScheduler {
+    fn new(optimizer: &impl ScheduleRates, kind: SchedulerKind, config: Vec<f64>) -> Result<Self> {
+        let base_lrs = optimizer.schedule_rates();
         let state = SchedulerState {
             kind,
             steps: 0,
@@ -71,17 +116,17 @@ impl LrScheduler {
         validate(&state)?;
         Ok(Self { state })
     }
-    pub fn step_lr(optimizer: &impl Optimizer, step_size: usize, gamma: f64) -> Result<Self> {
+    pub fn step_lr(optimizer: &impl ScheduleRates, step_size: usize, gamma: f64) -> Result<Self> {
         Self::new(
             optimizer,
             SchedulerKind::Step,
             vec![step_size as f64, gamma],
         )
     }
-    pub fn exponential(optimizer: &impl Optimizer, gamma: f64) -> Result<Self> {
+    pub fn exponential(optimizer: &impl ScheduleRates, gamma: f64) -> Result<Self> {
         Self::new(optimizer, SchedulerKind::Exponential, vec![gamma])
     }
-    pub fn cosine(optimizer: &impl Optimizer, t_max: usize, eta_min: f64) -> Result<Self> {
+    pub fn cosine(optimizer: &impl ScheduleRates, t_max: usize, eta_min: f64) -> Result<Self> {
         Self::new(
             optimizer,
             SchedulerKind::Cosine,
@@ -89,7 +134,7 @@ impl LrScheduler {
         )
     }
     /// Linear warmup. Apply the initial rates with `apply` before the first update.
-    pub fn warmup(optimizer: &impl Optimizer, steps: usize, start_factor: f64) -> Result<Self> {
+    pub fn warmup(optimizer: &impl ScheduleRates, steps: usize, start_factor: f64) -> Result<Self> {
         let mut out = Self::new(
             optimizer,
             SchedulerKind::Warmup,
@@ -101,7 +146,7 @@ impl LrScheduler {
         Ok(out)
     }
     pub fn plateau(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleRates,
         factor: f64,
         patience: usize,
         threshold: f64,
@@ -113,22 +158,26 @@ impl LrScheduler {
             vec![factor, patience as f64, threshold, min_lr],
         )
     }
-    pub fn multistep(optimizer: &impl Optimizer, milestones: &[usize], gamma: f64) -> Result<Self> {
+    pub fn multistep(
+        optimizer: &impl ScheduleRates,
+        milestones: &[usize],
+        gamma: f64,
+    ) -> Result<Self> {
         let mut config = vec![gamma];
         config.extend(milestones.iter().map(|&s| s as f64));
         Self::new(optimizer, SchedulerKind::MultiStep, config)
     }
-    pub fn apply(&self, optimizer: &mut (impl Optimizer + ?Sized)) -> Result<()> {
-        apply_state(optimizer, &self.state)
+    pub fn apply(&self, optimizer: &mut (impl ScheduleTarget + ?Sized)) -> Result<()> {
+        optimizer.apply_schedule_state(&self.state)
     }
     pub fn advance(
         &mut self,
-        optimizer: &mut (impl Optimizer + ?Sized),
+        optimizer: &mut (impl ScheduleTarget + ?Sized),
         metric: Option<f64>,
     ) -> Result<()> {
         let mut candidate = self.clone();
         candidate.step(metric)?;
-        apply_state(optimizer, &candidate.state)?;
+        optimizer.apply_schedule_state(&candidate.state)?;
         self.state = candidate.state;
         Ok(())
     }

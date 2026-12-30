@@ -85,19 +85,7 @@ pub fn k_bit_quantize(x: &Tensor, bits: u8) -> Result<Tensor> {
         storage_scalar(v * levels, dtype).round_ties_even() / levels
     })
 }
-pub fn clamp_by_linear(x: &Tensor, eps: f64) -> Result<Tensor> {
-    if !eps.is_finite() || eps <= 0. || !x.dtype().is_floating() || x.numel() == 0 {
-        return Err(invalid(
-            "min-max scaling requires floating data and positive finite eps",
-        ));
-    }
-    let (lo, hi) = x.aminmax(None, false)?;
-    let range = hi.sub(&lo)?.add_scalar(eps)?;
-    if !range.item()?.is_finite() || range.item()? <= 0. {
-        return Err(invalid("min-max denominator out of range"));
-    }
-    x.sub(&lo)?.div(&range)
-}
+pub use super::quantize::clamp_by_linear;
 
 /// Detached row-major bitstream. The first element occupies the least significant bit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -345,6 +333,58 @@ fn project_rows<T: Copy + Into<f64>>(
     Some(out)
 }
 
+// Unlike dW, dX includes every silent site. Reuse each contiguous weight row
+// across four samples without changing the reduction order of any element.
+fn input_gradient(g: &[f64], weights: &[f64], k: usize, n: usize) -> Vec<f64> {
+    let rows = g.len() / n;
+    let mut dx = vec![0.; rows * k];
+    let compute = |g: &[f64], dx: &mut [f64]| {
+        for (seed, tile) in g.chunks(4 * n).zip(dx.chunks_mut(4 * k)) {
+            if tile.len() < 4 * k {
+                for (row, dst) in seed.chunks_exact(n).zip(tile.chunks_exact_mut(k)) {
+                    for (&v, filter) in row.iter().zip(weights.chunks_exact(k)) {
+                        for (x, &w) in dst.iter_mut().zip(filter) {
+                            *x += v * w;
+                        }
+                    }
+                }
+                continue;
+            }
+            let (a, tail) = tile.split_at_mut(k);
+            let (b, tail) = tail.split_at_mut(k);
+            let (c, d) = tail.split_at_mut(k);
+            for (j, filter) in weights.chunks_exact(k).enumerate() {
+                let (u, v, s, t) = (seed[j], seed[n + j], seed[2 * n + j], seed[3 * n + j]);
+                for i in 0..k {
+                    let w = filter[i];
+                    a[i] += u * w;
+                    b[i] += v * w;
+                    c[i] += s * w;
+                    d[i] += t * w;
+                }
+            }
+        }
+    };
+    // Avoid spawning scoped workers for small projections. Each worker owns
+    // independent rows, so no reduction across threads is necessary.
+    let jobs = (g.len().saturating_mul(k) / 1_048_576).min(rows / 4).min(8);
+    if jobs < 2 || crate::cpu::num_threads() < 2 {
+        compute(g, &mut dx);
+    } else {
+        let workers = jobs.min(crate::cpu::num_threads());
+        let group = rows.div_ceil(workers).next_multiple_of(4);
+        std::thread::scope(|scope| {
+            let mut chunks = g.chunks(group * n).zip(dx.chunks_mut(group * k));
+            let (first, out) = chunks.next().expect("nonempty batch");
+            for (seed, dst) in chunks {
+                scope.spawn(move || compute(seed, dst));
+            }
+            compute(first, out);
+        });
+    }
+    dx
+}
+
 /// Sparse projection with a dense input derivative, including at silent units.
 pub fn spike_linear(x: &Tensor, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> {
     linear(Source::Input(x), w, b)
@@ -431,22 +471,14 @@ fn linear(source: Source<'_>, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> 
         w.dtype(),
         parents,
         move |g| {
-            let mut dx = want_x.then(|| vec![0.; rows * k]);
+            let dx = want_x.then(|| input_gradient(g, &weight, k, n));
             let mut dw = want_w.then(|| vec![0.; n * k]);
             let mut db = want_b.then(|| vec![0.; n]);
-            for (r, row) in g.chunks_exact(n).enumerate() {
-                for (j, &v) in row.iter().enumerate() {
-                    if let Some(a) = &mut dx {
-                        for (z, &u) in a[r * k..(r + 1) * k]
-                            .iter_mut()
-                            .zip(&weight[j * k..(j + 1) * k])
-                        {
-                            *z += v * u;
-                        }
-                    }
-                    if let Some(a) = &mut dw {
-                        let active = &events[offsets[r]..offsets[r + 1]];
-                        let row = &mut a[j * k..(j + 1) * k];
+            if let Some(dw) = &mut dw {
+                for (j, row) in dw.chunks_exact_mut(k).enumerate() {
+                    for (seed, bounds) in g.chunks_exact(n).zip(offsets.windows(2)) {
+                        let v = seed[j];
+                        let active = &events[bounds[0]..bounds[1]];
                         if v.is_finite() {
                             for &i in active {
                                 row[i] += v;
@@ -458,8 +490,12 @@ fn linear(source: Source<'_>, w: &Tensor, b: Option<&Tensor>) -> Result<Tensor> 
                             }
                         }
                     }
-                    if let Some(a) = &mut db {
-                        a[j] += v;
+                }
+            }
+            if let Some(db) = &mut db {
+                for row in g.chunks_exact(n) {
+                    for (a, &v) in db.iter_mut().zip(row) {
+                        *a += v;
                     }
                 }
             }

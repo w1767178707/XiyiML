@@ -2,7 +2,9 @@
 //! Each ReLU becomes input scaling, soft-reset IF and output scaling.
 mod calibration;
 mod delay;
+mod external;
 mod graph;
+pub use external::ExternalAnn;
 mod plan;
 mod quantized;
 pub mod transformer;

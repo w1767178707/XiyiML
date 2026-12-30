@@ -20,7 +20,7 @@ pub enum ScalingType {
     BlockWise128x128,
 }
 
-/// Storage order of decoding factors, matching PyTorch 2.15.
+/// Storage order of decoding factors, matching PyTorch 2.16.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SwizzleType {
     #[default]
@@ -372,25 +372,29 @@ impl<'a> ScaleLayout<'a> {
 
     fn at(&self, batch: usize, outer: usize, k: usize) -> f32 {
         let (r, c) = (outer / self.block.0, k / self.block.1);
-        let index = match self.scale.swizzle {
-            SwizzleType::NoSwizzle => r * self.columns + c,
-            SwizzleType::Swizzle32_4_4 => {
-                (r / 128 * self.columns.div_ceil(4) + c / 4) * 512
-                    + (r % 32) * 16
-                    + ((r % 128) / 32) * 4
-                    + c % 4
-            }
-            SwizzleType::Swizzle32_8 => {
-                (r / 32 * self.columns.div_ceil(8) + c / 8) * 256
-                    + (c % 4) * 64
-                    + (r % 16) * 4
-                    + ((c % 8) / 4) * 2
-                    + (r % 32) / 16
-            }
-        };
+        let index = scale_index(self.scale.swizzle, self.columns, r, c);
         self.scale
             .values
             .at(self.offset + batch * self.batch_stride + index)
+    }
+}
+
+pub(super) fn scale_index(swizzle: SwizzleType, columns: usize, r: usize, c: usize) -> usize {
+    match swizzle {
+        SwizzleType::NoSwizzle => r * columns + c,
+        SwizzleType::Swizzle32_4_4 => {
+            (r / 128 * columns.div_ceil(4) + c / 4) * 512
+                + (r % 32) * 16
+                + ((r % 128) / 32) * 4
+                + c % 4
+        }
+        SwizzleType::Swizzle32_8 => {
+            (r / 32 * columns.div_ceil(8) + c / 8) * 256
+                + (c % 4) * 64
+                + (r % 16) * 4
+                + ((c % 8) / 4) * 2
+                + (r % 32) / 16
+        }
     }
 }
 

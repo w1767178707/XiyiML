@@ -1,25 +1,42 @@
 # CPU 神经网络算子对照
 
-希夷 `0.1.6-alpha` 源码中的单机 CPU 后端，按 PyTorch 2.15.0 官方目录核对。下表列出卷积、池化、填充、激活、归一化、循环、Transformer、线性层、Dropout、嵌入、距离、损失、视觉、通道重排和函数式接口。目录中涉及分布式、低精度硬件、基础类型和原地修改的项目也保留在表中。模型容器、初始化器、钩子、优化器、ATen 内部算子和第三方扩展不计入这两张表。[torch.nn 上游目录](https://github.com/pytorch/pytorch/blob/v2.15.0/docs/source/nn.md) · [torch.nn.functional 上游目录](https://github.com/pytorch/pytorch/blob/v2.15.0/docs/source/nn.functional.md)
+希夷 `0.1.7-alpha` 源码中的单机 CPU 后端，按 PyTorch 2.16.0 官方目录核对。下表列出卷积、池化、填充、激活、归一化、循环、Transformer、线性层、Dropout、嵌入、距离、损失、视觉、通道重排和函数式接口。目录中涉及分布式、低精度硬件、基础类型和原地修改的项目也保留在表中。模型容器、初始化器、钩子、优化器、ATen 内部算子和第三方扩展不计入这两张表。[torch.nn 上游目录](https://github.com/pytorch/pytorch/blob/v2.16.0/docs/source/nn.md) · [torch.nn.functional 上游目录](https://github.com/pytorch/pytorch/blob/v2.16.0/docs/source/nn.functional.md)
 
-本次共检查 278 个目录条目。278 项均可从 `xiyiml::nn` 或 `xiyiml::nn::functional` 访问。表中的 Rust 路径基于编译所得的 rustdoc。计数描述入口覆盖度，相同的计算会分别出现在层接口和函数式接口中。数值、梯度、存储行为和后端适用范围仍需分别判断。
+本次共检查 281 个目录条目。281 项均可从 `xiyiml::nn` 或 `xiyiml::nn::functional` 访问。表中的 Rust 路径基于编译所得的 rustdoc。计数描述入口覆盖度，相同的计算会分别出现在层接口和函数式接口中。数值、梯度、存储行为和后端适用范围仍需分别判断。
+
+### 容易混淆的输入和返回值
+
+- `nn::RmsNorm::new(features, None)` 与 `nn::functional::rms_norm(x, shape, weight, None)` 依据计算精度选择默认 epsilon。F16、BF16 输入沿用 F32 的 epsilon，输出保持输入精度。显式传入 `1e-5` 的层继续使用指定值。
+- GroupNorm 在分组数和通道数合法后，按批次大小、每组通道数与空间元素个数的乘积检查。乘积为 1 时返回错误。例如 `[1, 4, 1, 1]` 配 4 组会被拒绝，改为批量 2 则可以计算。
+- 标量张量可以使用 `softmax_dim(0)` 和 `softmax_dim(-1)`。有限标量的结果为 1，输入梯度为 0。`nn::functional::linear` 支持一维权重，输出移除输入的最后一维。偏置合法性与输入秩和布局有关，参见[对应测试](../tests/cpu_dense_adaptive.rs)。
+- 需要自适应最大池化的索引时，调用 `adaptive_max_pool1d_with_indices`、`adaptive_max_pool2d_with_indices`、`adaptive_max_pool3d_with_indices` 或对应层的 `forward_with_indices`。返回值为输出及同形状的 I64 索引张量。索引按每个通道的空间平面展平，重叠窗口的反向贡献会累加。
 
 | 使用场景 | 当前语义 |
 | --- | --- |
 | 张量与梯度 | 网络主要使用 F64/F32，部分路径支持 F16/BF16。不同层支持的 dtype、空张量和高阶梯度取决于其底层算子。 |
-| 卷积与池化 | 显式权重卷积支持分组、步长、膨胀及转置卷积。函数式常规/自适应池化接受带 batch 和省略 batch 的通道优先输入。返回索引、随机采样及输出大小按具体模块接口传入。 |
+| 卷积与池化 | 显式权重卷积支持分组、步长、膨胀及转置卷积。函数式常规/自适应池化接受带 batch 和省略 batch 的通道优先输入。自适应池化可以通过 `with_axes([None, Some(3)])` 保留输入高度。复数输入使用 `fft::ComplexTensor` 和 `functional::complex_conv{1,2,3}d` 或对应的转置卷积，实部和虚部均可求导。 |
 | 归一化 | 函数式批归一化、实例归一化接受独立可选的偏置和缩放，以及成对提供的运行均值、方差。训练时需要独立可更新的缓冲区；评估使用运行统计。 |
-| 插值与边缘 | 显式输出尺寸的 NCHW 双线性与双三次抗锯齿插值在 `nn::functional::interpolate_antialias`。浮点常数填充接受无穷大。反射填充同时裁剪另一端时仍使用原始输入边界。 |
-| 注意力与 Transformer | `Transformer::forward_pair` 使用 batch-first、已经嵌入的源和目标张量，`forward_masked` 接受编码和解码掩码。初始化、掩码类型及可选超参请以各构造函数为准。RoPE 支持相邻配对和前后半配对，使用调用方提供的余弦、正弦表。 |
-| 随机性与嵌入 | 随机层有显式随机状态。函数式 embedding bag 支持 sum、mean、max、padding、offsets 和逐样本权重，按模式校验组合，允许使用调用方自己的权重。 |
-| MoE 分组矩阵乘法 | `grouped_mm` 的二维×三维、三维×二维、二维×二维输入分别按行、列、内积维分组，三维×三维输入逐批相乘。CPU 参考路径支持相同的实浮点 dtype 和可重复的 I64 累计端点，允许空组，对未分配的结果行或列填零。上游使用 I32 端点。此入口未提供 FP8、硬件专用缩放、偏置或独立输出 dtype。 |
-| 原地激活 | 六个带下划线的函数接收 `&mut Tensor`。推理支持可写视图；带梯度的训练要求独占的非叶张量。不可安全更新的别名、叶张量和重叠视图在写入前返回错误。`rrelu_` 接收显式随机数状态，本框架也支持 F16 训练。 |
+| 插值与边缘 | `InterpolationOptions::scaled` 和 `::sized` 分别指定比例和输出尺寸，传给 `interpolate_with_options`。支持重新计算比例、Lanczos、InterArea 和抗锯齿选项，受空间维度和模式限制。浮点常数填充接受无穷大。反射填充同时裁剪另一端时仍使用原始输入边界。 |
+| 注意力与 Transformer | `Transformer::forward_pair` 使用 batch-first、已经嵌入的源和目标张量，`forward_masked` 接受编码和解码掩码。`MultiheadAttention::with_extras` 支持附加可训练或全零 K/V。可选 `TransformerConfig::with_bias(false)`、无捕获激活函数和 `Transformer::from_modules`。自定义解码器通过 `forward_multi` 接收目标和编码器输出。RoPE 支持相邻配对和前后半配对，使用调用方提供的余弦、正弦表。 |
+| 随机性与嵌入 | 随机层有显式随机状态。函数式 embedding bag 支持 sum、mean、max、padding、offsets 和逐样本权重，按模式校验组合，允许使用调用方自己的权重。可选 `embedding_with_max_norm`、`embedding_bag_with_max_norm` 和 `SparseEmbedding::forward_bags`。 |
+| MoE 分组矩阵乘法 | `grouped_mm` 的二维×三维、三维×二维、二维×二维输入分别按行、列、内积维分组，三维×三维输入逐批相乘。CPU 参考路径支持相同的实浮点 dtype 和可重复的 I64 累计端点，允许空组，对未分配的结果行或列填零。用 `Tensor::from_i32` 导入上游 I32 端点，内部无损转成 I64。此入口未提供 FP8、硬件专用缩放、偏置或独立输出 dtype。 |
+| 原地激活 | 八个带下划线的激活函数接收 `&mut Tensor`。推理支持可写视图；带梯度的训练要求独占的非叶张量。不可安全更新的别名、叶张量和重叠视图在写入前返回错误。`rrelu_` 接收显式随机数状态，本框架也支持 F16 训练。 |
 | 循环层 | `RnnBase::sequence`、`packed_sequence` 共享 RNN、GRU 和 LSTM 的前向入口。状态类型由模型决定，LSTM 同时传递隐藏状态和细胞状态。 |
-| 并行 | `DataParallel` 使用 CPU 线程和用户提供的副本构造函数处理批次，支持一阶反传。`DistributedDataParallel` 和 `SyncBatchNorm` 使用本机 TCP 进程组。用 DDP 包装整个模型后，`fit`、`fit_with_options` 和 `fit_from_source` 自动按各进程的样本数加权，并在梯度裁剪和更新前同步。自行编写训练循环时，在反传后调用 `sync_gradients()`。所有进程应使用相同训练配置且执行相同数量的前向和更新，每批样本数可以不同。 |
+| 并行 | `DataParallel` 使用 CPU 线程和用户提供的副本构造函数处理批次，支持一阶反传。对支持函数式调用的模型，`forward_higher` 在同一线程依次执行分片以保留高阶求导图。`DistributedDataParallel` 和 `SyncBatchNorm` 使用本机 TCP 进程组。用 DDP 包装整个模型后，`fit`、`fit_with_options` 和 `fit_from_source` 自动按各进程的样本数加权，并在梯度裁剪和更新前同步。自行编写训练循环时，在反传后调用 `sync_gradients()`。所有进程应使用相同训练配置且执行相同数量的前向和更新，每批样本数可以不同。 |
 | 低精度乘法 | `ScaledOperand` 借用 FP8 E4M3FN/E5M2 或打包 FP4 E2M1 字节，支持六种缩放策略和三种缩放表布局。CPU 以 F32 累加，再输出 F16、BF16 或 F32。偏置及乘加输入可求导，编码与缩放表作为常量。分组缩放可选择全矩阵缩放表，或使用 `with_grouped_scales` 为每组指定独立的表。 |
 | 视觉任务 | 附加的检测框、抑制和 ROI 算子属于视觉任务扩展，单独测试。全表范围限于官方 `torch.nn` 和 `torch.nn.functional`。 |
 
-在源码根目录可重跑 `python tools/audit_ann_operators.py`。脚本生成 rustdoc，下载固定版本的两个官方目录并按公开类型和函数逐项检查。`--sources DIR` 接受已下载的 `nn.md`、`nn.functional.md`。抗锯齿插值和四种分组矩阵乘法的前向及梯度参考取自本机 PyTorch 2.14.0+cpu。专项回归还覆盖填充边缘、频率表与输入梯度、显式权重、运行统计、池化和编码器—解码器的状态恢复。测试和对照数据随源码 ZIP 与库包提供。[运行测试](testing.md) · [可执行示例](../examples/cpu_operators.rs)
+### CPU 对照范围与使用限制
+
+- `nn::flex_attention` 使用可复用的 `BlockMask` 过滤空块，分数回调接收二维分块和绝对位置，支持捕获可训练张量。与 PyTorch 的接口粒度有差异。无回调、无掩码时走现有 SDPA 路径。
+- `nn::varlen_attn` 按累计长度读取紧凑序列，支持分组查询、局部窗口和右下对齐因果掩码。分页缓存、有效缓存长度和预分配输出限推理使用。训练参考来自逐序列 PyTorch CPU SDPA。FlexAttention 前向另与上游 CPU 入口比较，梯度使用等价的可微表达式。
+- `functional::quantize_tensor` 及 `quantize_tensor_dual` 在 CPU 对 F16、BF16、F32 输入进行 MXFP8 软件编码，返回原始数据字节、缩放表和逻辑布局。默认按最后两轴的 1×32 块编码。双向模式要求 `Swizzle32_4_4` 和两轴长度都是 32 的倍数。单向平方块模式使用相同的重排布局。量化输出没有自动梯度。[上游量化内核](https://docs.pytorch.org/docs/2.16/generated/torch.nn.functional.quantize_tensor.html)有设备限制，CPU 字节对照使用 PyTorch 的参考实现。
+- PyTorch 2.16 CPU 的 InterArea 只提供前向。XiyiML 的额外反向路径用前向基向量得到的矩阵转置验证。不同框架的随机数流也有区别，随机层测试使用相同掩码对照。
+- 交叉熵和 NLL 的均值归约在有效标签全部忽略时返回 NaN，梯度为零。有效目标的权重和恰好为零时可能出现非有限梯度。Linear CE 在这条特殊路径会构造完整 logits。对软标签应由调用者保证非负和归一化。
+
+[运行 CPU 行为对照](testing.md) · [专项回归](../tests/ann_cpu_parity.rs) · [可执行示例](../examples/cpu_operators.rs)
+
+从源码根目录运行 `python tools/audit_ann_operators.py --check`，可从 rustdoc 复查下表。离线模式使用 `--sources DIR`，目录内需包含上游的 `nn.md` 和 `nn.functional.md`。
 
 ## torch.nn
 
@@ -185,7 +202,7 @@
 
 ## torch.nn.functional
 
-核对 123 项，均可从 Rust 公共 API 访问。
+核对 126 项，均可从 Rust 公共 API 访问。
 
 | 官方类别 | PyTorch 入口 | 希夷入口 |
 | --- | --- | --- |
@@ -307,6 +324,9 @@
 | DataParallel functions (multi-GPU, distributed) | `data_parallel` | `nn::functional::data_parallel` |
 | Low-Precision functions | `ScalingType` | `nn::functional::ScalingType` |
 | Low-Precision functions | `SwizzleType` | `nn::functional::SwizzleType` |
+| Low-Precision functions | `ScalingAlgorithm` | `nn::functional::ScalingAlgorithm` |
+| Low-Precision functions | `quantize_tensor` | `nn::functional::quantize_tensor` |
+| Low-Precision functions | `quantize_tensor_dual` | `nn::functional::quantize_tensor_dual` |
 | Low-Precision functions | `grouped_mm` | `nn::functional::grouped_mm` |
 | Low-Precision functions | `scaled_mm` | `nn::functional::scaled_mm` |
 | Low-Precision functions | `scaled_addmm` | `nn::functional::scaled_addmm` |

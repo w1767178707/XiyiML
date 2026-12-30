@@ -302,7 +302,7 @@ impl SpikeDhs {
             downsample: SeqToAnn::new(nn::MaxPool2d::new([1; 2], [2; 2], [0; 2])?),
             input: Input {
                 channels: cfg.in_channels,
-                steps: cfg.steps,
+                steps: SequenceSteps::new(cfg.steps)?,
                 size: Some([32; 2]),
             },
             spikes,
@@ -497,7 +497,7 @@ impl SpikeDhs {
         };
         let x = Input {
             channels: cfg.in_channels,
-            steps: cfg.steps,
+            steps: SequenceSteps::new(cfg.steps)?,
             size: Some([32, 32]),
         }
         .forward(x)?;

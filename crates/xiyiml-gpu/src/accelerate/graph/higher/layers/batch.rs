@@ -28,24 +28,61 @@ fn grid(n: u32) -> [u32; 2] {
 pub(in super::super) struct Batch {
     params: [u32; 8],
     tape: GpuTensor,
+    frames: usize,
 }
 
 impl Batch {
-    pub(super) fn forward(layer: &BatchNorm, x: &Dual, dw: &[GpuTensor]) -> Result<(Dual, Self)> {
+    pub(super) fn forward(
+        layer: &BatchNorm,
+        x: &Dual,
+        dw: &[GpuTensor],
+        retained: Option<&GpuTensor>,
+    ) -> Result<(Dual, Self)> {
         let Dual(v, dv) = x;
         let gpu = &v.gpu;
-        let params = layer.config(v, true)?;
+        // A contiguous [B,T,C,H,W] tensor has the same reduction groups
+        // as [B,T*C,H,W]. Weights are tied across the T channel groups.
+        let (params, frames) = if layer.framewise {
+            let &[b, t, c, h, w] = v.shape() else {
+                return Err(invalid("frame BatchNorm HVP expects [B,T,C,H,W]"));
+            };
+            if c != layer.channels {
+                return Err(invalid("frame BatchNorm HVP channel mismatch"));
+            }
+            let mut flat = layer.clone();
+            flat.channels = t * c;
+            (flat.config(&v.reshape(&[b, t * c, h, w])?, true)?, t)
+        } else {
+            (layer.config(v, true)?, 1)
+        };
         let k = kernels(gpu)?;
         // The primal owns all running-stat updates. The derivative kernels
         // read fixed statistics only in evaluation mode.
-        let y = layer.forward(v)?;
-        let mean = layer.history(gpu, 0)?;
-        let variance = layer.history(gpu, 1)?;
-        let tape = gpu.allocate(&[layer.channels, 10])?;
+        let y = match retained {
+            Some(y) => y.clone(),
+            None => layer.forward(v)?,
+        };
+        let expand = |v: &GpuTensor| {
+            if frames == 1 {
+                Ok(v.clone())
+            } else {
+                v.broadcast_to(&[frames, layer.channels])
+            }
+        };
+        let history = |i| {
+            let h = layer.history(gpu, i)?;
+            if layer.mode == 2 { expand(&h) } else { Ok(h) }
+        };
+        let mean = history(0)?;
+        let variance = history(1)?;
+        let tape = gpu.allocate(&[params[0] as usize, 10])?;
         let dy = gpu.allocate(v.shape())?;
-        let w = layer.params.first().map_or(&gpu.0.dummy, |t| &t.buffer);
-        let dscale = dw.first().map_or(&gpu.0.dummy, |t| &t.buffer);
-        let dbias = dw.get(1).map_or(&gpu.0.dummy, |t| &t.buffer);
+        let w = layer.params.first().map(expand).transpose()?;
+        let dscale = dw.first().map(expand).transpose()?;
+        let dbias = dw.get(1).map(expand).transpose()?;
+        let w = w.as_ref().map_or(&gpu.0.dummy, |t| &t.buffer);
+        let dscale = dscale.as_ref().map_or(&gpu.0.dummy, |t| &t.buffer);
+        let dbias = dbias.as_ref().map_or(&gpu.0.dummy, |t| &t.buffer);
         gpu.record(|enc| {
             gpu.dispatch(
                 enc,
@@ -70,7 +107,14 @@ impl Batch {
                 grid((v.numel() as u32).div_ceil(128)),
             )
         })?;
-        Ok((Dual(y, dy), Self { params, tape }))
+        Ok((
+            Dual(y, dy),
+            Self {
+                params,
+                tape,
+                frames,
+            },
+        ))
     }
 
     pub(super) fn backward(
@@ -108,8 +152,16 @@ impl Batch {
             let channels = if p[3] == 0 { 1 } else { p[0] as usize };
             let (dw, db) = run(2, p[0], &[channels])?;
             if p[3] != 0 {
-                weight(0, dw)?;
-                weight(1, db)?;
+                let reduce = |g: GpuTensor| {
+                    if self.frames == 1 {
+                        Ok(g)
+                    } else {
+                        g.reshape(&[self.frames, channels / self.frames])?
+                            .sum_dim(0, false)
+                    }
+                };
+                weight(0, reduce(dw)?)?;
+                weight(1, reduce(db)?)?;
             }
         }
         let (dx, ddx) = run(3, (x.0.numel() as u32).div_ceil(128), x.0.shape())?;

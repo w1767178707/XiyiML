@@ -557,10 +557,13 @@ pub fn vmap_many(
 
 /// Stateless affine transformation with explicit parameters. Unlike a generic
 /// module parameter swap, this keeps gradients through optimizer-style updates.
+/// A vector weight contracts the last input axis and returns the leading shape.
 pub fn linear(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-    let mut operands = vec![input, weight];
-    operands.extend(bias);
-    if let Some(dtype) = crate::amp::lower_precision(&operands) {
+    let cast = match bias {
+        Some(b) => crate::amp::lower_precision(&[input, weight, b]),
+        None => crate::amp::lower_precision(&[input, weight]),
+    };
+    if let Some(dtype) = cast {
         let cast_bias = bias.map(|b| b.to_dtype(dtype)).transpose()?;
         return crate::amp::disabled(|| {
             linear(
@@ -570,15 +573,46 @@ pub fn linear(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<
             )
         });
     }
-    let shape = weight.shape();
-    if shape.len() != 2
-        || input.shape().last() != Some(&shape[1])
+    let shape = weight.shape_ref();
+    if !(1..=2).contains(&shape.len())
+        || input.shape_ref().last() != shape.last()
         || input.dtype() != weight.dtype()
         || !weight.dtype().is_floating()
     {
         return Err(invalid(
-            "functional linear needs floating [...,in] input and [out,in] weight of equal dtype",
+            "functional linear needs floating [...,in] input and [in] or [out,in] weight of equal dtype",
         ));
+    }
+    if let [k] = shape {
+        // Match the addmm cases that require a matrix weight. The remaining
+        // bias shapes must broadcast into the result without expanding it.
+        if let Some(b) = bias {
+            let vector_bias =
+                b.ndim() == 1 || b.shape_ref().iter().filter(|&&n| n != 1).count() == 1;
+            if input.ndim() == 2 || (input.is_contiguous() && b.is_contiguous() && vector_bias) {
+                return Err(invalid("incompatible bias for a vector linear weight"));
+            }
+            let leading = &input.shape_ref()[..input.ndim() - 1];
+            if b.ndim() > leading.len()
+                || b.shape_ref()
+                    .iter()
+                    .rev()
+                    .zip(leading.iter().rev())
+                    .any(|(&x, &y)| x != 1 && x != y)
+            {
+                return Err(invalid("linear bias does not broadcast to the output"));
+            }
+        }
+        let out = if *k != 0 && matches!(input.dtype(), crate::DType::F32 | crate::DType::F64) {
+            crate::cpu::linear::affine(input, &weight.unsqueeze(0)?, None, None)?
+                .squeeze(Some(-1))?
+        } else {
+            input.matmul(weight)?
+        };
+        return match bias {
+            Some(b) => out.add(b)?.to_dtype(input.dtype()),
+            None => Ok(out),
+        };
     }
     if bias.is_some_and(|b| b.shape() != [shape[0]] || b.dtype() != weight.dtype()) {
         return Err(invalid(

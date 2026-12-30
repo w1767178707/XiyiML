@@ -60,6 +60,7 @@ macro_rules! impl_branch_module {
     };
 }
 
+mod factory;
 mod ottt_vgg;
 mod residual;
 pub use ottt_vgg::{OtttVggConfig, OtttVggLayout};

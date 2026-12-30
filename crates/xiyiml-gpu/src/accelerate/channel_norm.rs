@@ -4,18 +4,20 @@ use training::LayerStep;
 #[derive(Debug, Clone)]
 pub(super) struct ChannelNorm {
     pub(super) groups: usize,
-    channels: usize,
-    spatial_rank: Option<usize>,
+    pub(super) channels: usize,
+    pub(super) spatial_rank: Option<usize>,
     pub(super) eps: f32,
     pub(super) params: Vec<GpuTensor>,
     pub(super) running: Vec<(Tensor, GpuTensor)>,
-    momentum: Option<f32>,
+    pub(super) momentum: f32,
+    pub(super) training: bool,
 }
 
 impl ChannelNorm {
     pub(super) fn lower(gpu: &Gpu, any: &dyn Any) -> Result<Option<Self>> {
         let mut running = Vec::new();
-        let mut momentum = None;
+        let mut momentum = 0.;
+        let mut training = false;
         let (groups, channels, spatial_rank, eps, params) =
             if let Some(l) = any.downcast_ref::<nn::GroupNorm>() {
                 (l.groups(), l.channels(), None, l.eps(), l.parameters())
@@ -33,9 +35,8 @@ impl ChannelNorm {
                         }
                         running.push((b.clone(), gpu.upload(b)?));
                     }
-                    if l.is_training() {
-                        momentum = Some(l.running_momentum() as f32);
-                    }
+                    training = l.is_training();
+                    momentum = l.running_momentum() as f32;
                 }
                 (
                     l.channels(),
@@ -61,20 +62,38 @@ impl ChannelNorm {
             params,
             running,
             momentum,
+            training,
         }))
     }
 
     pub(super) fn frozen_stats(&self) -> bool {
-        !self.running.is_empty() && self.momentum.is_none()
+        !self.running.is_empty() && !self.training
     }
 
     pub(super) fn layout(&self, x: &GpuTensor) -> Result<[usize; 3]> {
-        let shape = x.shape();
-        let batch = match self.spatial_rank {
-            Some(d) if shape.len() == d + 1 && shape[0] == self.channels => 1,
+        Self::shape_layout(
+            x.shape(),
+            x.numel(),
+            self.channels,
+            self.groups,
+            self.spatial_rank,
+            self.frozen_stats(),
+        )
+    }
+
+    pub(super) fn shape_layout(
+        shape: &[usize],
+        elements: usize,
+        channels: usize,
+        groups: usize,
+        spatial_rank: Option<usize>,
+        frozen_stats: bool,
+    ) -> Result<[usize; 3]> {
+        let batch = match spatial_rank {
+            Some(d) if shape.len() == d + 1 && shape[0] == channels => 1,
             rank if shape.len() >= 2
                 && rank.is_none_or(|d| shape.len() == d + 2)
-                && shape[1] == self.channels =>
+                && shape[1] == channels =>
             {
                 shape[0]
             }
@@ -84,13 +103,18 @@ impl ChannelNorm {
                 ));
             }
         };
-        let width = x.numel() / batch / self.channels;
-        if self.spatial_rank.is_some() && width == 1 && !self.frozen_stats() {
+        let width = elements / batch / channels;
+        if spatial_rank.is_none() && elements / groups == 1 {
+            return Err(invalid(
+                "group norm requires more than one value per group across the batch",
+            ));
+        }
+        if spatial_rank.is_some() && width == 1 && !frozen_stats {
             return Err(Error::InvalidShape(
                 "instance normalization requires two spatial values".into(),
             ));
         }
-        Ok([batch, self.channels, width])
+        Ok([batch, channels, width])
     }
 
     fn unit(&self, x: &GpuTensor) -> Result<GpuTensor> {
@@ -117,7 +141,8 @@ impl ChannelNorm {
             let axes = [1, self.channels, 1];
             out = out.mul(&w.reshape(&axes)?)?.add(&b.reshape(&axes)?)?;
         }
-        if let Some(m) = self.momentum {
+        if self.training {
+            let m = self.momentum;
             // Average unbiased per-instance variances for running statistics only.
             let stats = [v.mean_dim(2, false)?, v.var_dim(2, 1, false)?];
             for ((_, old), value) in self.running.iter().zip(stats) {

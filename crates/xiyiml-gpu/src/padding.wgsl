@@ -1,6 +1,6 @@
 struct Params {
     count:u32, src:u32, dst:u32, stride:u32,
-    kind:u32, fill:f32, reverse:u32, start:i32, extent:i32, left:i32,
+    kind:u32, fill:PadFill, reverse:u32, start:i32, extent:i32, left:i32,
 }
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage,read> x:array<PadReal>;

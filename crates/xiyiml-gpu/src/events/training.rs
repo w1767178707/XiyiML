@@ -11,7 +11,7 @@ pub struct PackedLinearGrad {
 }
 
 impl GpuSpikeLinear {
-    fn derivatives(
+    pub(super) fn derivatives(
         &self,
         x: &GpuPackedSpikes,
         dy: &GpuTensor,
@@ -57,8 +57,17 @@ impl GpuSpikeLinear {
                 grid_128(width.div_ceil(8) * out),
             )
         })?;
-        let matrix = dy.reshape(&[rows, out])?;
-        let grad_input = matrix.matmul_transposed(&self.weight)?.reshape(&x.shape)?;
+        self.projection_gradients(x.shape(), dy, grad_weight)
+    }
+    pub(super) fn projection_gradients(
+        &self,
+        shape: &[usize],
+        dy: &GpuTensor,
+        grad_weight: GpuTensor,
+    ) -> Result<PackedLinearGrad> {
+        let out = *dy.shape().last().unwrap();
+        let matrix = dy.reshape(&[dy.numel() / out, out])?;
+        let grad_input = matrix.matmul_transposed(&self.weight)?.reshape(shape)?;
         let grad_bias = self
             .bias
             .as_ref()
@@ -73,7 +82,36 @@ impl GpuSpikeLinear {
 
     /// Compute parameter and input gradients without expanding the packed spikes.
     pub fn vjp(&self, x: &GpuPackedSpikes, dy: &GpuTensor) -> Result<PackedLinearGrad> {
-        self.weight.gpu.segment(|| self.derivatives(x, dy, false))
+        self.cached_gradients((&x.buffer, x.shape()), &[x.frame], dy, || {
+            self.derivatives(x, dy, false)
+        })
+    }
+
+    pub(super) fn cached_gradients(
+        &self,
+        input: (&storage::Storage, &[usize]),
+        params: &[u32],
+        dy: &GpuTensor,
+        build: impl FnOnce() -> Result<PackedLinearGrad>,
+    ) -> Result<PackedLinearGrad> {
+        if dy.tokens.is_some() {
+            return Err(invalid("expected floating spike output gradient"));
+        }
+        let gpu = &self.weight.gpu;
+        let [dx, dw, grad_bias] = gpu.0.projections.run_group(
+            gpu,
+            projection_inputs(input, &self.weight, self.bias.as_ref(), Some(dy)),
+            params,
+            || {
+                let g = build()?;
+                Ok([Some(g.grad_input), Some(g.grad_weight), g.grad_bias])
+            },
+        )?;
+        Ok(PackedLinearGrad {
+            grad_input: dx.unwrap(),
+            grad_weight: dw.unwrap(),
+            grad_bias,
+        })
     }
 
     /// One SGD update from a supplied output gradient. Returns dX computed
@@ -84,12 +122,20 @@ impl GpuSpikeLinear {
         dy: &GpuTensor,
         lr: f32,
     ) -> Result<GpuTensor> {
+        self.update(lr, |layer| layer.derivatives(x, dy, true))
+    }
+
+    pub(super) fn update(
+        &mut self,
+        lr: f32,
+        gradients: impl FnOnce(&Self) -> Result<PackedLinearGrad>,
+    ) -> Result<GpuTensor> {
         mlp::Update::sgd(lr)?;
         if !self.train_weight && !self.train_bias {
             return Err(invalid("no trainable spike parameters"));
         }
         self.weight.gpu.segment(|| {
-            let grad = self.derivatives(x, dy, true)?;
+            let grad = gradients(self)?;
             if self.train_weight {
                 self.weight.sgd(&grad.grad_weight, lr)?;
             }

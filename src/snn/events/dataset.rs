@@ -136,13 +136,32 @@ impl EventDataset {
         }
         Self::new(EventFormat::Hardvs, samples)
     }
-    /// Every fifth recording in a sorted directory traversal belongs to the test set.
+    /// Open a SpikingJelly `train|test/<label>` tree without resplitting. For
+    /// raw category trees keep the deterministic, sorted every-fifth-file split.
     pub fn bullying10k(root: impl AsRef<Path>, split: EventSplit) -> Result<Self> {
-        if split == EventSplit::Validation {
-            return Err(invalid());
+        let root = root.as_ref();
+        let name = match split {
+            EventSplit::Train => "train",
+            EventSplit::Test => "test",
+            EventSplit::Validation => return Err(invalid()),
+        };
+        let dirs = files(root, true)?;
+        if let Some(split_dir) = dirs.iter().find(|dir| dir.ends_with(name)) {
+            for class in files(split_dir, true)? {
+                if !matches!(
+                    class
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::as_bytes),
+                    Some([b'0'..=b'9'])
+                ) {
+                    return Err(invalid());
+                }
+            }
+            return Self::from_folders(split_dir, EventFormat::Bullying10k);
         }
         let mut all = Vec::new();
-        for dir in files(root.as_ref(), true)? {
+        for dir in dirs {
             let name = dir
                 .file_name()
                 .and_then(|s| s.to_str())

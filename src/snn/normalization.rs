@@ -4,7 +4,7 @@ use crate::{
     DType, Error, Result, Tensor,
     func::FunctionalState,
     nn::{
-        BatchNorm1d, Module,
+        BatchNorm1d, Module, StepMode,
         functional::{ChannelNormOptions, batch_norm},
     },
 };
@@ -281,6 +281,7 @@ fn checked_steps(t: usize, c: usize) -> Result<()> {
 /// Shared statistics over time and batch, with an independent learned gain per frame.
 #[derive(Debug)]
 pub struct TemporalEffectiveBatchNorm {
+    mode: StepMode,
     norm: Norm,
     pub scale: Tensor,
     training: bool,
@@ -299,6 +300,7 @@ impl TemporalEffectiveBatchNorm {
         Ok(Self {
             norm: Norm::new(channels, cfg, true)?,
             scale: Tensor::parameter(vec![1.; steps], [steps])?,
+            mode: StepMode::BatchFirst,
             training: true,
         })
     }
@@ -336,11 +338,25 @@ impl TemporalEffectiveBatchNorm {
     }
 }
 impl Module for TemporalEffectiveBatchNorm {
+    fn step_mode(&self) -> Option<StepMode> {
+        Some(self.mode)
+    }
+    fn supports_step_mode(&self, mode: StepMode) -> bool {
+        mode != StepMode::Single
+    }
+    fn set_step_mode(&mut self, mode: StepMode) {
+        if self.supports_step_mode(mode) {
+            self.mode = mode;
+        }
+    }
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        self.run(&x.transpose(0, 1)?, None)?.transpose(0, 1)
+        super::layer::with_time_axis(self.mode, 0, x, |t| self.run(t, None))
     }
     fn forward_with_state(&self, x: &Tensor, s: &FunctionalState<'_>) -> Result<Tensor> {
-        self.run(&x.transpose(0, 1)?, Some(s))?.transpose(0, 1)
+        super::layer::with_time_axis(self.mode, 0, x, |t| self.run(t, Some(s)))
+    }
+    fn forward_frames_with_state(&self, x: &Tensor, s: &FunctionalState<'_>) -> Result<Tensor> {
+        self.run(x, Some(s))
     }
     fn parameters(&self) -> Vec<Tensor> {
         self.named_parameters().into_iter().map(|p| p.1).collect()

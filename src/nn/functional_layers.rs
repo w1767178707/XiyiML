@@ -166,31 +166,8 @@ fn norm_state(
     Ok(work)
 }
 
-fn trailing_axes(input: &Tensor, shape: &[usize]) -> Result<Vec<usize>> {
-    if shape.is_empty()
-        || shape.contains(&0)
-        || shape.len() > input.ndim()
-        || input.shape()[input.ndim() - shape.len()..] != *shape
-    {
-        return Err(Error::InvalidShape(
-            "normalized shape must be nonempty, positive and match the input trailing axes".into(),
-        ));
-    }
-    checked_elements(shape)?;
-    Ok((input.ndim() - shape.len()..input.ndim()).collect())
-}
-fn mean_axes(input: &Tensor, axes: &[usize]) -> Result<Tensor> {
-    axes.iter()
-        .try_fold(input.clone(), |value, &axis| value.mean_axis(axis, true))
-}
-fn centered_norm(input: &Tensor, axes: &[usize], eps: f64) -> Result<Tensor> {
-    let centered = input.sub(&mean_axes(input, axes)?)?;
-    centered.div(
-        &mean_axes(&centered.square()?, axes)?
-            .add_scalar(eps)?
-            .sqrt()?,
-    )
-}
+#[path = "norm_rows.rs"]
+mod norm_rows;
 
 /// Population-variance normalization over positive trailing dimensions.
 /// Affine parameters may be non-leaves and remain part of the derivative graph.
@@ -202,16 +179,7 @@ pub fn layer_norm(
     bias: Option<&Tensor>,
     eps: f64,
 ) -> Result<Tensor> {
-    let axes = trailing_axes(input, normalized_shape)?;
-    let work = norm_state(input, normalized_shape, &[weight, bias], eps)?;
-    let mut output = centered_norm(&input.to_dtype(work)?, &axes, eps)?;
-    if let Some(weight) = weight {
-        output = output.mul(&weight.to_dtype(work)?)?;
-    }
-    if let Some(bias) = bias {
-        output = output.add(&bias.to_dtype(work)?)?;
-    }
-    output.to_dtype(input.dtype())
+    norm_rows::apply(input, normalized_shape, weight, bias, Some(eps), true)
 }
 
 /// Group normalization over `[N,C,spatial...]`, with independent affine options.
@@ -247,7 +215,8 @@ pub fn group_norm(
     let grouped = input
         .to_dtype(work)?
         .reshape(&[shape[0], num_groups, group_size])?;
-    let mut output = centered_norm(&grouped, &[2], eps)?.reshape(&shape)?;
+    let mut output =
+        norm_rows::apply(&grouped, &[group_size], None, None, Some(eps), true)?.reshape(&shape)?;
     let mut channel_shape = vec![1; shape.len()];
     channel_shape[1] = shape[1];
     if let Some(weight) = weight {
@@ -259,169 +228,267 @@ pub fn group_norm(
     output.to_dtype(input.dtype())
 }
 
-/// RMS normalization. `None` selects machine epsilon of the input dtype,
-/// including the input half dtype when F32 intermediates are used.
+/// RMS normalization. `None` uses the computation dtype’s epsilon, i.e.
+/// F32 for half and single-precision inputs, F64 for double precision.
 pub fn rms_norm(
     input: &Tensor,
     normalized_shape: &[usize],
     weight: Option<&Tensor>,
     eps: Option<f64>,
 ) -> Result<Tensor> {
-    let axes = trailing_axes(input, normalized_shape)?;
-    let eps = eps.unwrap_or(input.dtype().epsilon().unwrap_or(f64::NAN));
-    let work = norm_state(input, normalized_shape, &[weight], eps)?;
-    let input_work = input.to_dtype(work)?;
-    let mut output = input_work.div(
-        &mean_axes(&input_work.square()?, &axes)?
-            .add_scalar(eps)?
-            .sqrt()?,
-    )?;
-    if let Some(weight) = weight {
-        output = output.mul(&weight.to_dtype(work)?)?;
-    }
-    output.to_dtype(input.dtype())
+    norm_rows::apply(input, normalized_shape, weight, None, eps, false)
 }
 
-/// Functional embedding intentionally has no max_norm mutation or sparse-grad
-/// mode. A negative padding_idx names a row from the end of the vocabulary.
+/// Padding suppresses gradients while retaining the stored values. A negative
+/// padding_idx names a row from the end of the vocabulary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EmbeddingOptions {
     pub padding_idx: Option<isize>,
     pub scale_grad_by_freq: bool,
 }
 
-/// Lookup arbitrary-shaped I64 indices without mutating the caller's table.
-/// Padding rows are returned as stored but receive zero gradient. Frequency
-/// scaling affects the gradient only, following PyTorch's embedding convention.
-/// Its higher-order rule follows native `embedding_dense_backward`: the VJP
-/// is frequency scaled, but its derivative with respect to its incoming seed
-/// is an unscaled gather. This is a custom-gradient convention, not the
-/// mathematical derivative of the forward lookup when frequency scaling is on.
-pub fn embedding(input: &Tensor, weight: &Tensor, options: EmbeddingOptions) -> Result<Tensor> {
-    let shape = weight.shape();
-    if input.dtype() != DType::I64
-        || !weight.dtype().is_floating()
-        || shape.len() != 2
-        || shape.contains(&0)
-    {
+pub(super) fn embedding_padding(index: isize, rows: usize) -> Result<usize> {
+    let row = if index < 0 {
+        rows as i128 + index as i128
+    } else {
+        index as i128
+    };
+    if !(0..rows as i128).contains(&row) {
         return Err(Error::InvalidArgument(
-            "embedding requires I64 indices and a positive [vocabulary,features] floating table"
-                .into(),
+            "padding_idx outside vocabulary".into(),
         ));
     }
-    let [rows, features] = [shape[0], shape[1]];
-    let padding = options
-        .padding_idx
-        .map(|index| {
-            let index = if index < 0 {
-                rows as i128 + index as i128
-            } else {
-                index as i128
-            };
-            if index < 0 || index >= rows as i128 {
-                Err(Error::InvalidArgument(
-                    "padding_idx outside vocabulary".into(),
-                ))
-            } else {
-                Ok(index as usize)
-            }
-        })
-        .transpose()?;
-    let indices = input
+    Ok(row as usize)
+}
+
+pub(super) fn embedding_indices(input: &Tensor, rows: usize) -> Result<Vec<usize>> {
+    if input.dtype() != DType::I64 || input.requires_grad() {
+        return Err(Error::InvalidArgument(
+            "embedding indices must be I64".into(),
+        ));
+    }
+    input
         .data_i64()?
         .into_iter()
-        .map(|index| {
-            if index < 0 || index as u128 >= rows as u128 {
-                Err(Error::InvalidArgument(
-                    "embedding index outside vocabulary".into(),
-                ))
-            } else {
-                Ok(index as usize)
-            }
+        .map(|i| {
+            usize::try_from(i)
+                .ok()
+                .filter(|&row| row < rows)
+                .ok_or_else(|| Error::InvalidArgument("embedding index outside vocabulary".into()))
         })
-        .collect::<Result<Vec<_>>>()?;
-    let mut output_shape = input.shape();
-    output_shape.push(features);
-    checked_elements(&output_shape)?;
-    if padding.is_none() && !options.scale_grad_by_freq {
-        return weight.index_select(0, &indices)?.reshape(&output_shape);
+        .collect()
+}
+
+pub(super) fn validate_embedding_norm(limit: f64, p: f64) -> Result<()> {
+    if limit.is_nan() || limit == f64::NEG_INFINITY || p.is_nan() {
+        return Err(Error::InvalidArgument(
+            "invalid embedding max_norm or norm_type".into(),
+        ));
     }
-    let mut counts = std::collections::HashMap::new();
-    for &index in &indices {
-        *counts.entry(index).or_insert(0usize) += 1;
+    Ok(())
+}
+
+fn row_norm(row: &[f64], p: f64) -> f64 {
+    if p == 0. {
+        return row.iter().filter(|&&x| x != 0.).count() as f64;
     }
-    let mut edges = Vec::with_capacity(indices.len() * features);
-    for &index in &indices {
-        let coefficient = if Some(index) == padding {
-            0.0
-        } else if options.scale_grad_by_freq {
-            1.0 / counts[&index] as f64
-        } else {
-            1.0
-        };
-        for feature in 0..features {
-            edges.push(if coefficient == 0.0 {
-                Vec::new()
-            } else {
-                vec![(index * features + feature, coefficient)]
-            });
+    if row.iter().any(|x| x.is_nan()) {
+        return f64::NAN;
+    }
+    // Normalize by the largest magnitude for positive p and the smallest
+    // for negative p, keeping all the powered terms within [0, 1].
+    let scale = if p < 0. {
+        row.iter().fold(f64::INFINITY, |a, x| a.min(x.abs()))
+    } else {
+        row.iter().fold(0.0_f64, |a, x| a.max(x.abs()))
+    };
+    if p.is_infinite() || scale == 0. || !scale.is_finite() {
+        return scale;
+    }
+    scale
+        * row
+            .iter()
+            .map(|x| (x.abs() / scale).powf(p))
+            .sum::<f64>()
+            .powf(1. / p)
+}
+
+/// Clip each referenced row once, including a selected padding row. Detached
+/// views share storage and version counters with the caller's table.
+pub(super) fn renorm_embedding(weight: &Tensor, ids: &[usize], limit: f64, p: f64) -> Result<()> {
+    validate_embedding_norm(limit, p)?;
+    if ids.is_empty() || weight.numel() == 0 || limit == f64::INFINITY {
+        return Ok(());
+    }
+    let table = weight.detach();
+    table.validate_assignment(table.numel())?;
+    for index in ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let row = table.narrow(0, index, 1)?;
+        let mut values = row.data();
+        let norm = row_norm(&values, p);
+        if norm > limit {
+            let scale = limit / (norm + 1e-7);
+            for value in &mut values {
+                *value *= scale;
+            }
+            row.assign(&values)?;
         }
     }
-    let values = weight.index_select(0, &indices)?.data();
-    let edges = std::rc::Rc::new(edges);
-    let numeric_edges = edges.clone();
-    let numeric_shape = shape.clone();
-    let dtype = weight.dtype();
-    let adjoint = move |g: &Tensor, edges: &super::higher::Edges| -> Result<Tensor> {
-        // A zero padding coefficient must not turn a nonfinite upstream seed
-        // into NaN in the suppressed row, so omit those edges entirely.
-        let work = if matches!(dtype, DType::F16 | DType::BF16) {
-            DType::F64
-        } else {
-            dtype
-        };
-        let g = g.to_dtype(work)?;
-        let scaled = super::higher::linear_adjoint(&g, edges, &numeric_shape)?;
-        let output = if options.scale_grad_by_freq {
-            // Native embedding_dense_double_backward has no frequency
-            // argument. Preserve that VJP convention without subtracting
-            // potentially nonfinite scaled/unscaled values in a STE formula.
-            let unscaled_edges = edges
-                .iter()
-                .map(|row| row.iter().map(|&(i, _)| (i, 1.0)).collect())
-                .collect();
-            let unscaled = super::higher::linear_adjoint(&g, &unscaled_edges, &numeric_shape)?;
-            Tensor::operation_with_dtype(
-                scaled.data(),
-                scaled.shape(),
-                work,
-                vec![unscaled],
-                |g| Ok(vec![g.to_vec()]),
-            )?
-            .with_graph_backward(|g| Ok(vec![g.clone()]))
-        } else {
-            scaled
-        };
-        output.to_dtype(dtype)
+    Ok(())
+}
+
+/// Lookup arbitrary-shaped I64 indices without mutating the caller's table.
+pub fn embedding(input: &Tensor, weight: &Tensor, options: EmbeddingOptions) -> Result<Tensor> {
+    embedding_impl(input, weight, options, None)
+}
+
+/// Apply PyTorch's no-grad max_norm update to selected rows before lookup.
+/// The table is updated in place. Use Tensor::copy first if its original values
+/// are still needed by an earlier operation's backward pass.
+pub fn embedding_with_max_norm(
+    input: &Tensor,
+    weight: &Tensor,
+    options: EmbeddingOptions,
+    max_norm: f64,
+    norm_type: f64,
+) -> Result<Tensor> {
+    embedding_impl(input, weight, options, Some((max_norm, norm_type)))
+}
+
+pub(super) fn embedding_impl(
+    input: &Tensor,
+    weight: &Tensor,
+    options: EmbeddingOptions,
+    max_norm: Option<(f64, f64)>,
+) -> Result<Tensor> {
+    let shape = weight.shape();
+    let &[rows, features] = shape.as_slice() else {
+        return Err(Error::InvalidShape("embedding requires a matrix".into()));
     };
-    let numeric_adjoint = adjoint.clone();
-    let graph_shape = output_shape.clone();
-    Tensor::operation_with_dtype(
+    let padding = options
+        .padding_idx
+        .map(|i| embedding_padding(i, rows))
+        .transpose()?;
+    let indices = embedding_indices(input, rows)?;
+    let mut output_shape = input.shape();
+    output_shape.push(features);
+    crate::tensor::elements(&output_shape)?;
+    embedding_lookup(
+        &indices,
+        weight,
+        padding,
+        options.scale_grad_by_freq,
+        max_norm,
+    )?
+    .reshape(&output_shape)
+}
+
+/// Backward scales repeated rows by frequency, but PyTorch's
+/// embedding_dense_double_backward uses an unscaled gather for the seed.
+pub(super) fn embedding_lookup(
+    indices: &[usize],
+    weight: &Tensor,
+    padding: Option<usize>,
+    scale_grad_by_freq: bool,
+    max_norm: Option<(f64, f64)>,
+) -> Result<Tensor> {
+    let shape = weight.shape();
+    let &[rows, features] = shape.as_slice() else {
+        return Err(Error::InvalidShape("embedding requires a matrix".into()));
+    };
+    if !weight.dtype().is_floating() || indices.iter().any(|&i| i >= rows) {
+        return Err(Error::InvalidArgument(
+            "invalid embedding weight dtype or token".into(),
+        ));
+    }
+    let output_shape = vec![indices.len(), features];
+    crate::tensor::elements(&output_shape)?;
+    if let Some((limit, p)) = max_norm {
+        renorm_embedding(weight, indices, limit, p)?;
+    }
+    if (padding.is_none() && !scale_grad_by_freq)
+        || !weight.requires_grad()
+        || !crate::is_grad_enabled()
+    {
+        return weight.gather_rows(indices);
+    }
+    let mut counts = std::collections::HashMap::new();
+    if scale_grad_by_freq {
+        for &index in indices {
+            *counts.entry(index).or_insert(0usize) += 1;
+        }
+    }
+    // Suppress the entire padding edge, including nonfinite incoming seeds.
+    let active = std::rc::Rc::new(
+        indices
+            .iter()
+            .enumerate()
+            .filter(|&(_, &row)| Some(row) != padding)
+            .map(|(position, &row)| {
+                let factor = if scale_grad_by_freq {
+                    1. / counts[&row] as f64
+                } else {
+                    1.
+                };
+                (position, row, factor)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let numeric = active.clone();
+    let dtype = weight.dtype();
+    let size = weight.numel();
+    let values = crate::no_grad(|| weight.gather_rows(indices))?.data();
+    Tensor::operation_with_graph(
         values,
         output_shape,
-        dtype,
         vec![weight.clone()],
         move |g| {
-            crate::no_grad(|| {
-                Ok(vec![
-                    numeric_adjoint(
-                        &Tensor::new_with_dtype(g.to_vec(), graph_shape.clone(), dtype)?,
-                        &numeric_edges,
-                    )?
-                    .data(),
-                ])
-            })
+            let mut dw = vec![0.; size];
+            for &(pos, row, factor) in numeric.iter() {
+                let target = &mut dw[row * features..(row + 1) * features];
+                for (dst, &src) in target
+                    .iter_mut()
+                    .zip(&g[pos * features..(pos + 1) * features])
+                {
+                    *dst += src * factor;
+                }
+            }
+            Ok(vec![dw])
+        },
+        move |g| {
+            let work = if matches!(dtype, DType::F16 | DType::BF16) {
+                DType::F64
+            } else {
+                dtype
+            };
+            let positions = active.iter().map(|x| x.0).collect::<Vec<_>>();
+            let rows = active.iter().map(|x| x.1).collect::<Vec<_>>();
+            let selected = g.to_dtype(work)?.gather_rows(&positions)?;
+            let base = Tensor::full(&shape, 0., work)?;
+            let unscaled = base.index_add(0, &rows, &selected, 1.)?;
+            let output = if scale_grad_by_freq && !rows.is_empty() && features != 0 {
+                let factors = Tensor::new_with_dtype(
+                    active.iter().map(|x| x.2).collect(),
+                    [rows.len(), 1],
+                    work,
+                )?;
+                let scaled =
+                    crate::no_grad(|| base.index_add(0, &rows, &selected.mul(&factors)?, 1.))?;
+                Tensor::operation_with_graph(
+                    scaled.data(),
+                    shape.clone(),
+                    vec![unscaled],
+                    |g| Ok(vec![g.to_vec()]),
+                    |g| Ok(vec![g.clone()]),
+                )?
+            } else {
+                unscaled
+            };
+            Ok(vec![output.to_dtype(dtype)?])
         },
     )
-    .map(|output| output.with_graph_backward(move |g| Ok(vec![adjoint(g, &edges)?])))
 }

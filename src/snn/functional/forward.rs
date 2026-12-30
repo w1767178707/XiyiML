@@ -70,6 +70,36 @@ pub fn t_last_seq_to_ann_forward(
     t_last_multi_step_forward(x, f)
 }
 
+/// Time-last counterpart of seq_to_ann_forward_many. Each returned tensor
+/// gets its own trailing time axis, even when outputs have different ranks.
+pub fn t_last_seq_to_ann_forward_many(
+    x: &Tensor,
+    mut f: impl FnMut(&Tensor) -> Result<Vec<Tensor>>,
+) -> Result<Vec<Tensor>> {
+    let steps = *x.shape().last().filter(|&&n| n > 0).ok_or_else(shape)?;
+    let mut outputs = Vec::<Vec<Tensor>>::new();
+    visit(x, x.ndim() - 1, steps, None, &mut |frame| {
+        let values = f(frame)?;
+        if outputs.is_empty() {
+            if values.is_empty() {
+                return Err(shape());
+            }
+            outputs.resize_with(values.len(), || Vec::with_capacity(steps));
+        }
+        if outputs.len() != values.len() {
+            return Err(shape());
+        }
+        for (seq, v) in outputs.iter_mut().zip(values) {
+            seq.push(v)
+        }
+        Ok(())
+    })?;
+    outputs
+        .into_iter()
+        .map(|seq| Tensor::stack(&seq, seq[0].ndim()))
+        .collect()
+}
+
 pub fn chunk_multi_step_forward(
     x: &Tensor,
     chunk: usize,

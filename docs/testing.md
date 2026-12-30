@@ -30,6 +30,18 @@ python tools/verify_api_contracts.py --output api-contract-report.json
 
 ## 复查 PyTorch 对照 · Reproducing the comparisons
 
+在完整源码工作区中使用带 Gloo 的 PyTorch 2.16 CPU、NumPy、safetensors 和 expecttest。以下命令在临时副本中重新生成 PyTorch 参考数据，再运行 Rust 库集成测试。命令保留原工作区的固定参考文件，需要本机回环通信及已缓存的 Cargo 依赖。独立使用 SpikingJelly 等外部参考库的数据仍读取仓库内置值。
+
+From a full checkout, use a Python environment with PyTorch 2.16 CPU including Gloo, NumPy, safetensors and expecttest. The command regenerates the PyTorch reference suites in an isolated directory and runs the Rust library tests against them. It uses local loopback connections and cached Cargo dependencies. Suites requiring separate reference frameworks such as SpikingJelly retain their committed fixtures.
+
+```sh
+python tools/check_torch_cpu.py --jobs 3
+```
+
+`tests/fixtures/ann_parity_generator.py` 还使用 PyTorch 2.16 的内部 CPU MXFP8 参考工具，后续升级 PyTorch 时需重新确认这个接口。FlexAttention、变长注意力、InterArea 与低精度算子的对照方式见[算子清单](ann-operators.md)。
+
+The MXFP8 oracle uses PyTorch 2.16 internal testing utilities. Check their availability when changing the reference version. The [operator inventory](ann-operators.md) describes the CPU reference paths for FlexAttention, packed attention, InterArea and low-precision operations.
+
 数值对照测试从 `tests/fixtures/` 读取固定输入、输出和梯度。需要重新生成数据时，使用对应的 Python 脚本并安装脚本导入的参考库。循环层用例覆盖 RNN、GRU、LSTM，比较输出、最终状态、一阶梯度与 Hessian 向量积。固定输入的测试覆盖 F32 与 F64，并使用各自的误差容限。
 
 The regression tests read checked-in reference values. Python and the reference libraries are needed only to regenerate them. The recurrent fixtures cover outputs, final states, gradients and Hessian-vector products at F32 and F64 with dtype-specific tolerances.
@@ -55,9 +67,9 @@ python tools/generate_parallel_cpu.py --gloo
 
 The distributed trainer test uses unequal local sample counts and checks the pooled update, validation metrics, accumulation and coordinated stopping. The batching tests exercise repeated indices, gradients and exact storage bits through the public API.
 
-入口覆盖清单使用 PyTorch 2.15.0 文档。它和数值对照是两项独立检查。下载目录需要联网，也可将上游的两个 Markdown 文件放入同一目录，再传入 `--sources <directory>`。[算子清单与 CPU 语义](ann-operators.md)
+入口覆盖清单使用 PyTorch 2.16.0 文档。它和数值对照是两项独立检查。下载目录需要联网，也可将上游的两个 Markdown 文件放入同一目录，再传入 `--sources <directory>`。[算子清单与 CPU 语义](ann-operators.md)
 
-The inventory checks the public Rust API against the PyTorch 2.15.0 documentation. To run it offline, put the two upstream Markdown files in one directory and pass `--sources <directory>`. Individual numerical tests identify their reference implementation and supported inputs. [Operator inventory](ann-operators.md)
+The inventory checks the public Rust API against the PyTorch 2.16.0 documentation. To run it offline, put the two upstream Markdown files in one directory and pass `--sources <directory>`. Individual numerical tests identify their reference implementation and supported inputs. [Operator inventory](ann-operators.md)
 
 ```sh
 python tools/audit_ann_operators.py

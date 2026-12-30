@@ -4,7 +4,9 @@ use crate::{
     DType, Error, Result, Tensor,
     random::{Rng, RngState},
 };
-pub use stream::{EncoderState, Period, StatefulEncoder, StatelessEncoder, WeightedPhase};
+pub use stream::{
+    EncoderState, Period, Periodic, StatefulEncoder, StatelessEncoder, WeightedPhase,
+};
 
 fn invalid() -> Error {
     Error::InvalidArgument(
@@ -42,8 +44,17 @@ impl Latency {
         let last = (steps - 1) as f64;
         for (i, &x) in v.iter().enumerate() {
             let delay = match self {
-                Self::Linear => last * (1. - x),
+                Self::Linear => {
+                    let remaining = super::storage_scalar(1. - x, input.dtype());
+                    super::storage_scalar(last * remaining, input.dtype())
+                }
                 Self::Logarithmic if x == 0. => last,
+                Self::Logarithmic if input.dtype() != DType::F64 => {
+                    let x = x as f32;
+                    let a = x.ln();
+                    let b = (-x).ln_1p() - last as f32;
+                    -f64::from(a.max(b) + (-(a - b).abs()).exp().ln_1p())
+                }
                 Self::Logarithmic => -(x + (1. - x) * (-last).exp()).ln(),
             };
             let t = (delay.round_ties_even() as usize).min(steps - 1);
@@ -55,32 +66,35 @@ impl Latency {
 
 #[derive(Clone, Debug)]
 pub struct PoissonEncoder {
-    rng: Rng,
+    rng: std::cell::RefCell<Rng>,
 }
 impl PoissonEncoder {
     pub fn new(seed: u64) -> Self {
         Self {
-            rng: Rng::new(seed),
+            rng: std::cell::RefCell::new(Rng::new(seed)),
         }
     }
     pub fn state(&self) -> RngState {
-        self.rng.snapshot()
+        self.rng.borrow().snapshot()
     }
-    pub fn restore(&mut self, state: &RngState) -> Result<()> {
-        self.rng.restore(state)
+    pub fn restore(&self, state: &RngState) -> Result<()> {
+        self.rng.borrow_mut().restore(state)
     }
     pub fn single_step(&mut self, input: &Tensor) -> Result<Tensor> {
         self.encode(input, 1)?.squeeze(Some(0))
     }
     /// Independent Bernoulli samples with probability equal to the supplied frame.
     pub fn encode(&mut self, input: &Tensor, steps: usize) -> Result<Tensor> {
-        let (v, shape, mut y) = values(input, steps, true)?;
-        let mut rng = self.rng.clone();
+        self.draw(input, steps, true)
+    }
+    fn draw(&self, input: &Tensor, steps: usize, strict: bool) -> Result<Tensor> {
+        let (v, shape, mut y) = values(input, steps, strict)?;
+        let mut rng = self.rng.borrow().clone();
         for _ in 0..steps {
             y.extend(v.iter().map(|&p| f64::from(rng.uniform() < p)));
         }
         let output = Tensor::new_with_dtype(y, shape, input.dtype())?;
-        self.rng = rng;
+        self.rng.replace(rng);
         Ok(output)
     }
     /// Rates in Hz, time in seconds. Emit one event if the interval has any arrivals.
@@ -94,6 +108,41 @@ impl PoissonEncoder {
         }
         let p = crate::no_grad(|| hz.scale(-dt)?.expm1()?.neg())?;
         self.encode(&p, steps)
+    }
+}
+
+/// Stateless Bernoulli comparison across all axes. Finite intensities outside
+/// [0,1] saturate, as in rand_like(x) < x. The explicit encode method instead
+/// checks probabilities and adds a time axis. Use poisson_pass for an STE.
+impl crate::nn::Module for PoissonEncoder {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.draw(x, 1, false)?.squeeze(Some(0))
+    }
+    fn forward_with_state(
+        &self,
+        x: &Tensor,
+        _: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.clone().forward(x)
+    }
+    fn forward_frames_with_state(
+        &self,
+        x: &Tensor,
+        s: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        self.forward_with_state(x, s)
+    }
+    fn parameters(&self) -> Vec<Tensor> {
+        vec![]
+    }
+    fn rng_states(&self) -> Vec<(String, RngState)> {
+        vec![("sampler".into(), self.state())]
+    }
+    fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
+        match s {
+            [(name, value)] if name == "sampler" => self.restore(value),
+            _ => Err(invalid()),
+        }
     }
 }
 
@@ -217,8 +266,8 @@ impl PeriodicEncoder {
 
 impl PoissonEncoder {
     /// Bernoulli forward with a straight-through probability gradient.
-    pub fn poisson_pass(&mut self, p: &Tensor) -> Result<Tensor> {
-        let spikes = self.single_step(p)?;
+    pub fn poisson_pass(&self, p: &Tensor) -> Result<Tensor> {
+        let spikes = self.draw(p, 1, true)?.squeeze(Some(0))?;
         if !p.requires_grad() || !crate::is_grad_enabled() {
             return Ok(spikes);
         }
@@ -245,7 +294,7 @@ pub struct PopulationEncoder {
     pub std: Tensor,
     steps: usize,
     mode: PopulationMode,
-    sampler: std::cell::RefCell<PoissonEncoder>,
+    sampler: PoissonEncoder,
 }
 impl PopulationEncoder {
     pub fn steps(&self) -> usize {
@@ -290,7 +339,7 @@ impl PopulationEncoder {
             std: Tensor::parameter(vec![std; size], dims)?,
             steps,
             mode,
-            sampler: std::cell::RefCell::new(PoissonEncoder::new(seed)),
+            sampler: PoissonEncoder::new(seed),
         })
     }
     fn run(&self, x: &Tensor, state: Option<&crate::func::FunctionalState<'_>>) -> Result<Tensor> {
@@ -340,9 +389,9 @@ impl PopulationEncoder {
             PopulationMode::Analog => Ok(input),
             PopulationMode::Poisson => {
                 if state.is_some() {
-                    return self.sampler.borrow().clone().poisson_pass(&input);
+                    return self.sampler.clone().poisson_pass(&input);
                 }
-                self.sampler.borrow_mut().poisson_pass(&input)
+                self.sampler.poisson_pass(&input)
             }
             PopulationMode::Deterministic => {
                 super::Neuron::integrate_and_fire(super::NeuronConfig {
@@ -382,7 +431,7 @@ impl crate::nn::Module for PopulationEncoder {
     }
     fn rng_states(&self) -> Vec<(String, RngState)> {
         if self.mode == PopulationMode::Poisson {
-            vec![("sampler".into(), self.sampler.borrow().state())]
+            vec![("sampler".into(), self.sampler.state())]
         } else {
             vec![]
         }
@@ -390,7 +439,7 @@ impl crate::nn::Module for PopulationEncoder {
     fn load_rng_states(&self, s: &[(String, RngState)]) -> Result<()> {
         match s {
             [(name, value)] if name == "sampler" && self.mode == PopulationMode::Poisson => {
-                self.sampler.borrow_mut().restore(value)
+                self.sampler.restore(value)
             }
             [] if self.mode != PopulationMode::Poisson => Ok(()),
             _ => Err(invalid()),

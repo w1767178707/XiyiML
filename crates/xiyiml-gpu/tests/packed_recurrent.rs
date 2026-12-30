@@ -57,10 +57,12 @@ fn packed_bidirectional_projected_lstm_with_final_state_seeds() -> Result<()> {
     cfg.num_layers = 2;
     cfg.bidirectional = true;
     cfg.proj_size = 3;
+    cfg.dropout = 0.25;
     cfg.batch_first = true;
     let layer = Lstm::new(cfg, &mut Rng::new(8))?;
     layer.to_dtype(DType::F32)?;
     let op = GpuRecurrent::from_cpu(&gpu, &layer)?;
+    let vjp_op = GpuRecurrent::from_cpu(&gpu, &layer)?;
     let x = packed()?;
     let h0 = tensor(&[4, 3, 3], 4)?;
     let c0 = tensor(&[4, 3, 5], 5)?;
@@ -90,7 +92,7 @@ fn packed_bidirectional_projected_lstm_with_final_state_seeds() -> Result<()> {
     let gy = gpu.upload(&dy)?;
     let start = gpu.transfer_stats();
     let (out, last) = op.forward_packed(&gx, Some(&initial))?;
-    let result = op.vjp_packed(&gx, Some(&initial), &gy, Some(&seed))?;
+    let result = vjp_op.vjp_packed(&gx, Some(&initial), &gy, Some(&seed))?;
     assert_eq!(
         gpu.transfer_stats().since(start),
         TransferStats {

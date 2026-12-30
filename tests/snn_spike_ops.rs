@@ -183,6 +183,26 @@ fn nonfinite_linear_seed_propagates_through_zero_products() -> Result<()> {
 }
 
 #[test]
+fn large_silent_projection_keeps_dense_input_gradients_including_tail_rows() -> Result<()> {
+    let (rows, k, n) = (65, 257, 128);
+    let x = Tensor::parameter(vec![0.; rows * k], [rows, k])?;
+    let weights: Vec<_> = (0..n * k).map(|i| (i % 13) as f64 - 6.).collect();
+    let w = Tensor::new(weights.clone(), [n, k])?;
+    let mut seed: Vec<_> = (0..rows * n).map(|i| (i % 23) as f64 / 17.).collect();
+    seed[2 * n] = f64::INFINITY;
+    seed[(rows - 1) * n] = f64::NAN;
+    spike_linear(&x, &w, None)?.backward_with_grad(&seed)?;
+    let dx = x.grad().unwrap();
+    for (r, row) in dx.chunks_exact(k).enumerate() {
+        for (i, &actual) in row.iter().enumerate() {
+            let expected = (0..n).fold(0., |acc, j| acc + seed[r * n + j] * weights[j * k + i]);
+            assert!(actual == expected || (actual.is_nan() && expected.is_nan()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn transposed_columns_keep_accumulation_order_and_silent_gradients() -> Result<()> {
     for dtype in [DType::F32, DType::F64] {
         let x = Tensor::new_with_dtype(

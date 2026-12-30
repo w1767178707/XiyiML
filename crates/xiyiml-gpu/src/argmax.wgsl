@@ -23,6 +23,43 @@ fn argmax(@builtin(global_invocation_id) gid:vec3u) {
     atomicStore(&index[row],best_index(first,p.stride,p.minimum!=0u));
 }
 
+// Rank finite values and infinities in numeric order. Both signed zeros
+// share a key. NaNs always win and equal keys keep the first column.
+fn selection_key(v: f32) -> u32 {
+    let bits = bitcast<u32>(v);
+    let mag = bits & 0x7fffffffu;
+    if mag > 0x7f800000u { return 0xffffffffu; }
+    let ascending = select(0x80000000u + mag, 0x80000000u - mag, bits >= 0x80000000u);
+    return select(ascending, ~ascending, p.minimum != 0u);
+}
+
+var<workgroup> candidates: array<vec2u, 64>;
+
+@compute @workgroup_size(64)
+fn wide_index(@builtin(workgroup_id) group: vec3u,
+              @builtin(local_invocation_index) lane: u32) {
+    // Host dispatches only contiguous rows with at least 64 columns.
+    let row = group.x;
+    let start = row * p.width;
+    var best = vec2u(selection_key(x[start + lane]), lane);
+    for (var i = lane + 64u; i < p.width; i += 64u) {
+        let key = selection_key(x[start + i]);
+        if key > best.x { best = vec2u(key, i); }
+    }
+    candidates[lane] = best;
+    for (var offset = 32u; offset > 0u; offset >>= 1u) {
+        workgroupBarrier();
+        if lane < offset {
+            let other = candidates[lane + offset];
+            if other.x > best.x || (other.x == best.x && other.y < best.y) {
+                best = other;
+                candidates[lane] = best;
+            }
+        }
+    }
+    if lane == 0u { atomicStore(&index[row], best.y); }
+}
+
 var<workgroup> hits:atomic<u32>;
 
 @compute @workgroup_size(128)

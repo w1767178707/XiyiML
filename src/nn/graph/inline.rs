@@ -10,6 +10,7 @@ impl GraphOp<'_> {
         match &mut op {
             Self::Attention { value, .. }
             | Self::MaskedAttention { value, .. }
+            | Self::ConfiguredAttention { value, .. }
             | Self::WherePositive { otherwise: value }
             | Self::Mamba3Angles { prior: Some(value) }
             | Self::Mamba3Coefficients { trap: value } => *value = slots[*value].index,

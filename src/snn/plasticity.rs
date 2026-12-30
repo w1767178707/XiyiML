@@ -52,6 +52,25 @@ pub struct StdpState {
     pub trace_e: Option<Tensor>,
 }
 
+type Modulator<T> = dyn Fn(&T) -> Result<(T, T)> + Send + Sync;
+/// Paired tensor modulation shared by the CPU and accelerator learners.
+/// The callback receives the current weight once per sequence and returns
+/// depression and potentiation amplitudes broadcastable to that weight.
+pub struct StdpModulation<T>(Box<Modulator<T>>);
+impl<T> std::fmt::Debug for StdpModulation<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StdpModulation(..)")
+    }
+}
+impl<T> StdpModulation<T> {
+    pub fn new(f: impl Fn(&T) -> Result<(T, T)> + Send + Sync + 'static) -> Self {
+        Self(Box::new(f))
+    }
+    pub fn evaluate(&self, weight: &T) -> Result<(T, T)> {
+        (self.0)(weight)
+    }
+}
+
 /// Learns a shared weight tensor. A sequence uses the same weights throughout.
 /// Call train_step for online weight changes between frames.
 #[derive(Debug)]
@@ -59,6 +78,7 @@ pub struct Stdp {
     weight: Tensor,
     config: StdpConfig,
     layout: Layout,
+    modulation: Option<StdpModulation<Tensor>>,
     state: Option<StdpState>,
 }
 
@@ -144,9 +164,20 @@ impl Stdp {
             weight: weight.clone(),
             config,
             layout,
+            modulation: None,
             state: None,
         })
     }
+    /// Override scalar f_pre and f_post with a read-only tensor callback.
+    /// The callback is evaluated without autograd, including during online updates.
+    pub fn with_modulation(
+        mut self,
+        f: impl Fn(&Tensor) -> Result<(Tensor, Tensor)> + Send + Sync + 'static,
+    ) -> Self {
+        self.modulation = Some(StdpModulation::new(f));
+        self
+    }
+
     pub fn weight(&self) -> &Tensor {
         &self.weight
     }
@@ -221,10 +252,17 @@ impl Stdp {
             Vec::new()
         };
         let mut factors = Vec::with_capacity(w.len());
-        for &value in &w {
-            let f = [(cfg.f_pre)(value), (cfg.f_post)(value)];
-            finite(&f)?;
-            factors.push(f);
+        if let Some(modulation) = &self.modulation {
+            let (pre, post) = crate::no_grad(|| modulation.evaluate(&self.weight))?;
+            let pre = checked(&pre.expand(&dims)?, dtype, &dims)?;
+            let post = checked(&post.expand(&dims)?, dtype, &dims)?;
+            factors.extend(pre.into_iter().zip(post).map(|(a, b)| [a, b]));
+        } else {
+            for &value in &w {
+                let f = [(cfg.f_pre)(value), (cfg.f_post)(value)];
+                finite(&f)?;
+                factors.push(f);
+            }
         }
         let mut dw = vec![0.; w.len()];
         let retention = |tau: f64| if use_reward { (-1. / tau).exp() } else { 0. };

@@ -1,7 +1,9 @@
 //! Dense bags of embeddings with exact index handling and differentiable VJPs.
+use super::functional_layers::{
+    embedding_indices, embedding_padding, renorm_embedding, validate_embedding_norm,
+};
 use super::{Module, checked_elements};
 use crate::{DType, Error, Result, Tensor, random::Rng};
-use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EmbeddingBagMode {
@@ -27,43 +29,61 @@ pub fn embedding_bag(
     per_sample_weights: Option<&Tensor>,
     options: EmbeddingBagOptions,
 ) -> Result<Tensor> {
+    embedding_bag_impl(input, weight, offsets, per_sample_weights, options, None)
+}
+
+/// Reduce a bag after clipping each distinct selected row in place.
+/// Invalid IDs, offsets and sample weights are rejected before the update.
+pub fn embedding_bag_with_max_norm(
+    input: &Tensor,
+    weight: &Tensor,
+    offsets: Option<&Tensor>,
+    per_sample_weights: Option<&Tensor>,
+    options: EmbeddingBagOptions,
+    max_norm: f64,
+    norm_type: f64,
+) -> Result<Tensor> {
+    embedding_bag_impl(
+        input,
+        weight,
+        offsets,
+        per_sample_weights,
+        options,
+        Some((max_norm, norm_type)),
+    )
+}
+
+fn embedding_bag_impl(
+    input: &Tensor,
+    weight: &Tensor,
+    offsets: Option<&Tensor>,
+    per_sample_weights: Option<&Tensor>,
+    options: EmbeddingBagOptions,
+    max_norm: Option<(f64, f64)>,
+) -> Result<Tensor> {
     let shape = weight.shape();
     let &[rows, width] = shape.as_slice() else {
         return Err(Error::InvalidShape(
             "embedding bag requires a matrix".into(),
         ));
     };
-    if rows == 0 || width == 0 || !weight.dtype().is_floating() {
-        return Err(Error::InvalidArgument(
-            "embedding bag requires a nonempty floating table".into(),
-        ));
-    }
     let padding = options
         .padding_idx
-        .map(|idx| {
-            let index = if idx < 0 {
-                rows as i128 + idx as i128
-            } else {
-                idx as i128
-            };
-            if !(0..rows as i128).contains(&index) {
-                return Err(Error::InvalidArgument("padding index outside table".into()));
-            }
-            Ok(index as usize)
-        })
+        .map(|i| embedding_padding(i, rows))
         .transpose()?;
-    let layer = EmbeddingBag {
+    EmbeddingBag {
         weight: weight.clone(),
         vocabulary_size: rows,
         embedding_dim: width,
         mode: options.mode,
         padding,
+        pretrained: true,
         include_last_offset: options.include_last_offset,
         scale_grad_by_freq: false,
-        max_norm: None,
+        max_norm,
     }
-    .scale_grad_by_freq(options.scale_grad_by_freq)?;
-    layer.forward_bags(input, offsets, per_sample_weights)
+    .scale_grad_by_freq(options.scale_grad_by_freq)?
+    .forward_bags(input, offsets, per_sample_weights)
 }
 
 #[derive(Debug)]
@@ -73,6 +93,7 @@ pub struct EmbeddingBag {
     embedding_dim: usize,
     mode: EmbeddingBagMode,
     padding: Option<usize>,
+    pretrained: bool,
     include_last_offset: bool,
     scale_grad_by_freq: bool,
     max_norm: Option<(f64, f64)>,
@@ -82,13 +103,9 @@ impl EmbeddingBag {
     /// Freezing changes this shared leaf's requires_grad flag.
     pub fn from_pretrained(weight: Tensor, mode: EmbeddingBagMode, freeze: bool) -> Result<Self> {
         let shape = weight.shape();
-        if shape.len() != 2
-            || shape.contains(&0)
-            || !weight.dtype().is_floating()
-            || !weight.is_leaf()
-        {
+        if shape.len() != 2 || !weight.dtype().is_floating() || !weight.is_leaf() {
             return Err(Error::InvalidArgument(
-                "pretrained embedding bag needs a nonempty floating leaf matrix".into(),
+                "pretrained embedding bag needs a floating leaf matrix".into(),
             ));
         }
         weight.set_requires_grad(!freeze)?;
@@ -98,6 +115,7 @@ impl EmbeddingBag {
             embedding_dim: shape[1],
             mode,
             padding: None,
+            pretrained: true,
             include_last_offset: false,
             scale_grad_by_freq: false,
             max_norm: None,
@@ -109,11 +127,6 @@ impl EmbeddingBag {
         mode: EmbeddingBagMode,
         rng: &mut Rng,
     ) -> Result<Self> {
-        if vocabulary_size == 0 || embedding_dim == 0 {
-            return Err(Error::InvalidArgument(
-                "embedding bag dimensions must be positive".into(),
-            ));
-        }
         let count = checked_elements(&[vocabulary_size, embedding_dim])?;
         Ok(Self {
             weight: Tensor::parameter(
@@ -124,26 +137,20 @@ impl EmbeddingBag {
             embedding_dim,
             mode,
             padding: None,
+            pretrained: false,
             include_last_offset: false,
             scale_grad_by_freq: false,
             max_norm: None,
         })
     }
     pub fn padding_idx(mut self, index: isize) -> Result<Self> {
-        let index = if index < 0 {
-            (self.vocabulary_size as i128) + (index as i128)
-        } else {
-            index as i128
-        };
-        if index < 0 || index >= self.vocabulary_size as i128 {
-            return Err(Error::InvalidArgument(
-                "embedding bag padding index outside vocabulary".into(),
-            ));
+        let index = embedding_padding(index, self.vocabulary_size)?;
+        if !self.pretrained {
+            self.weight
+                .detach()
+                .narrow(0, index, 1)?
+                .assign(&vec![0.; self.embedding_dim])?;
         }
-        let index = index as usize;
-        let mut data = self.weight.data();
-        data[index * self.embedding_dim..(index + 1) * self.embedding_dim].fill(0.0);
-        self.weight.assign(&data)?;
         self.padding = Some(index);
         Ok(self)
     }
@@ -161,11 +168,7 @@ impl EmbeddingBag {
         Ok(self)
     }
     pub fn max_norm(mut self, max_norm: f64, norm_type: f64) -> Result<Self> {
-        if !max_norm.is_finite() || max_norm <= 0.0 || !norm_type.is_finite() || norm_type <= 0.0 {
-            return Err(Error::InvalidArgument(
-                "embedding bag max_norm and norm_type must be finite and positive".into(),
-            ));
-        }
+        validate_embedding_norm(max_norm, norm_type)?;
         self.max_norm = Some((max_norm, norm_type));
         Ok(self)
     }
@@ -213,19 +216,7 @@ impl EmbeddingBag {
                 "per-sample weights need sum mode and matching ID shape / embedding dtype".into(),
             ));
         }
-        let ids = input
-            .data_i64()?
-            .into_iter()
-            .map(|i| {
-                if i < 0 || i as usize >= self.vocabulary_size {
-                    Err(Error::InvalidArgument(
-                        "embedding bag ID outside vocabulary".into(),
-                    ))
-                } else {
-                    Ok(i as usize)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let ids = embedding_indices(input, self.vocabulary_size)?;
         let boundaries = if input.ndim() == 2 {
             if offsets.is_some() {
                 return Err(Error::InvalidArgument(
@@ -233,6 +224,11 @@ impl EmbeddingBag {
                 ));
             }
             let shape = input.shape();
+            if shape[1] == 0 {
+                return Err(Error::InvalidShape(
+                    "2D embedding bags need a nonzero length".into(),
+                ));
+            }
             checked_elements(&[shape[0]
                 .checked_add(1)
                 .ok_or_else(|| Error::InvalidShape("bag count overflow".into()))?])?;
@@ -250,7 +246,7 @@ impl EmbeddingBag {
                 .data_i64()?
                 .into_iter()
                 .map(|i| {
-                    if i < 0 || i as usize > ids.len() {
+                    if i < 0 || i as u128 > ids.len() as u128 {
                         Err(Error::InvalidArgument(
                             "embedding bag offset outside IDs".into(),
                         ))
@@ -287,47 +283,21 @@ impl EmbeddingBag {
         checked_elements(&[bags, dim])?;
         // Validate all arguments before renormalizing parameter storage.
         if let Some((limit, p)) = self.max_norm {
-            let mut values = self.weight.data();
-            let mut changed = false;
-            for index in ids.iter().copied().collect::<BTreeSet<_>>() {
-                let row = &mut values[index * dim..(index + 1) * dim];
-                let scale = row.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
-                let norm = if scale == 0.0 {
-                    0.0
-                } else {
-                    scale
-                        * row
-                            .iter()
-                            .map(|x| (x.abs() / scale).powf(p))
-                            .sum::<f64>()
-                            .powf(1.0 / p)
-                };
-                if norm > limit {
-                    let factor = limit / (norm + 1e-7);
-                    for value in row {
-                        *value *= factor;
-                    }
-                    changed = true;
-                }
-            }
-            if changed {
-                self.weight.assign(&values)?;
-            }
+            renorm_embedding(&self.weight, &ids, limit, p)?;
         }
         let table = self.weight.data();
         let psw = per_sample_weights.map(Tensor::data);
-        let mut frequencies = vec![0usize; self.vocabulary_size];
-        for &id in &ids {
-            frequencies[id] += 1;
+        let mut frequencies = std::collections::HashMap::new();
+        if self.scale_grad_by_freq {
+            for &id in &ids {
+                *frequencies.entry(id).or_insert(0usize) += 1;
+            }
         }
         let mut values = vec![0.0; bags * dim];
         let mut output_map = Vec::new();
         let mut weight_map = Vec::new();
         let mut sample_map = Vec::new();
         let mut coefficients = Vec::new();
-        let mut psw_outputs = Vec::new();
-        let mut psw_weights = Vec::new();
-        let mut psw_samples = Vec::new();
         for bag in 0..bags {
             let positions: Vec<_> = (boundaries[bag]..boundaries[bag + 1])
                 .filter(|&i| Some(ids[i]) != self.padding)
@@ -360,7 +330,7 @@ impl EmbeddingBag {
             };
             for i in positions {
                 let frequency = if self.scale_grad_by_freq {
-                    frequencies[ids[i]] as f64
+                    frequencies[&ids[i]] as f64
                 } else {
                     1.0
                 };
@@ -373,11 +343,6 @@ impl EmbeddingBag {
                     weight_map.push(wi);
                     sample_map.push(i);
                     coefficients.push(mean_factor / frequency);
-                    if per_sample_weights.is_some() {
-                        psw_outputs.push(at);
-                        psw_weights.push(wi);
-                        psw_samples.push(i);
-                    }
                 }
             }
         }
@@ -385,13 +350,10 @@ impl EmbeddingBag {
         if let Some(psw) = per_sample_weights {
             parents.push(psw.clone());
         }
-        let numeric_outputs = output_map.clone();
-        let numeric_weights = weight_map.clone();
-        let numeric_samples = sample_map.clone();
-        let numeric_coefficients = coefficients.clone();
-        let numeric_psw_outputs = psw_outputs.clone();
-        let numeric_psw_weights = psw_weights.clone();
-        let numeric_psw_samples = psw_samples.clone();
+        // The same edge maps serve both weight and per-sample derivatives.
+        // Share them across numerical and differentiable VJPs.
+        let edges = std::rc::Rc::new((output_map, weight_map, sample_map, coefficients));
+        let numeric = edges.clone();
         let table_len = table.len();
         let count = ids.len();
         let graph_weight = self.weight.clone();
@@ -403,45 +365,44 @@ impl EmbeddingBag {
             self.weight.dtype(),
             parents,
             move |g| {
+                let (outputs, weights, samples, coefficients) = &*numeric;
                 let mut dw = vec![0.0; table_len];
-                for j in 0..numeric_outputs.len() {
-                    dw[numeric_weights[j]] += g[numeric_outputs[j]]
-                        * numeric_coefficients[j]
-                        * psw.as_ref().map_or(1.0, |w| w[numeric_samples[j]]);
+                let mut dp = psw.as_ref().map(|_| vec![0.; count]);
+                for j in 0..outputs.len() {
+                    let gradient = g[outputs[j]];
+                    dw[weights[j]] +=
+                        gradient * coefficients[j] * psw.as_ref().map_or(1.0, |w| w[samples[j]]);
+                    if let Some(dp) = &mut dp {
+                        dp[samples[j]] += gradient * table[weights[j]];
+                    }
                 }
                 let mut result = vec![dw];
-                if psw.is_some() {
-                    let mut dp = vec![0.0; count];
-                    for j in 0..numeric_psw_outputs.len() {
-                        dp[numeric_psw_samples[j]] +=
-                            g[numeric_psw_outputs[j]] * table[numeric_psw_weights[j]];
-                    }
-                    result.push(dp);
-                }
+                result.extend(dp);
                 Ok(result)
             },
         )
         .map(|out| {
             out.with_graph_backward(move |g| {
+                let (output_map, weight_map, sample_map, coefficients) = &*edges;
                 let mut gathered =
                     g.flatten()?
-                        .index_select(0, &output_map)?
+                        .index_select(0, output_map)?
                         .mul(&Tensor::new_with_dtype(
                             coefficients.clone(),
                             vec![coefficients.len()],
                             g.dtype(),
                         )?)?;
                 if let Some(psw) = &graph_psw {
-                    gathered = gathered.mul(&psw.flatten()?.index_select(0, &sample_map)?)?;
+                    gathered = gathered.mul(&psw.flatten()?.index_select(0, sample_map)?)?;
                 }
-                let dw = scatter(&gathered, &weight_map, &graph_weight.shape())?;
+                let dw = scatter(&gathered, weight_map, &graph_weight.shape())?;
                 let mut result = vec![dw];
                 if let Some(shape) = &psw_shape {
                     let dp = g
                         .flatten()?
-                        .index_select(0, &psw_outputs)?
-                        .mul(&graph_weight.flatten()?.index_select(0, &psw_weights)?)?;
-                    result.push(scatter(&dp, &psw_samples, shape)?);
+                        .index_select(0, output_map)?
+                        .mul(&graph_weight.flatten()?.index_select(0, weight_map)?)?;
+                    result.push(scatter(&dp, sample_map, shape)?);
                 }
                 Ok(result)
             })
@@ -461,6 +422,18 @@ fn scatter(source: &Tensor, indices: &[usize], shape: &[usize]) -> Result<Tensor
 impl Module for EmbeddingBag {
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
         self.forward_bags(input, None, None)
+    }
+    fn forward_with_state(
+        &self,
+        input: &Tensor,
+        state: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        if self.max_norm.is_some() {
+            return Err(Error::InvalidArgument(
+                "functional embedding bags cannot modify max_norm parameters".into(),
+            ));
+        }
+        embedding_bag(input, state.get("weight")?, None, None, self.options())
     }
     fn parameters(&self) -> Vec<Tensor> {
         vec![self.weight.clone()]

@@ -1,7 +1,9 @@
 use super::*;
 
 #[derive(Debug, Clone)]
-pub(super) enum Rearrange {
+pub(crate) enum Rearrange {
+    Unpool(crate::vision_ops::GpuMaxUnpool),
+    Resize(nn::InterpolationOptions),
     Pixel(usize),
     Unpixel(usize),
     Channel(usize),
@@ -27,8 +29,10 @@ impl Rearrange {
         Some(Self::Pad(padding.to_vec(), mode))
     }
 
-    pub(super) fn layer(any: &dyn Any) -> Option<Self> {
-        if let Some(m) = any.downcast_ref::<nn::PixelShuffle>() {
+    pub(crate) fn layer(any: &dyn Any) -> Option<Self> {
+        if let Some(m) = any.downcast_ref::<nn::InterpolationOptions>() {
+            Some(Self::Resize(m.clone()))
+        } else if let Some(m) = any.downcast_ref::<nn::PixelShuffle>() {
             Some(Self::Pixel(m.factor()))
         } else if let Some(m) = any.downcast_ref::<nn::PixelUnshuffle>() {
             Some(Self::Unpixel(m.factor()))
@@ -49,6 +53,8 @@ impl Rearrange {
 
     pub(super) fn forward(&self, x: &GpuTensor) -> Result<GpuTensor> {
         match self {
+            Self::Resize(m) => x.interpolate_with_options(m),
+            Self::Unpool(m) => m.forward(x),
             Self::Pixel(r) => x.pixel_shuffle(*r),
             Self::Unpixel(r) => x.pixel_unshuffle(*r),
             Self::Channel(g) => x.channel_shuffle(*g),
@@ -67,6 +73,8 @@ impl Rearrange {
 
     pub(super) fn reverse(&self, x: &GpuTensor, grad: &GpuTensor) -> Result<GpuTensor> {
         match self {
+            Self::Resize(m) => x.interpolate_with_options_vjp(m, grad),
+            Self::Unpool(m) => m.backward(grad),
             Self::Pixel(r) => grad.pixel_unshuffle(*r),
             Self::Unpixel(r) => grad.pixel_shuffle(*r),
             Self::Channel(g) => grad.channel_shuffle(x.shape()[1] / g),
@@ -85,33 +93,15 @@ fn bad(message: &str) -> Error {
 impl GpuTensor {
     /// Split one axis without copying. A single -1 infers the remaining extent.
     pub fn unflatten(&self, dim: isize, sizes: &[isize]) -> Result<Self> {
-        let rank = self.shape.len() as isize;
-        if sizes.is_empty() || dim < -rank || dim >= rank {
-            return Err(bad("unflatten needs a valid axis and nonempty sizes"));
-        }
-        let axis = if dim < 0 {
-            (dim + rank) as usize
-        } else {
-            dim as usize
-        };
-        let mut shape = self.shape.iter().map(|&v| v as isize).collect::<Vec<_>>();
-        shape.splice(axis..=axis, sizes.iter().copied());
-        self.reshape_infer(&shape)
+        self.reshape_infer(&unflatten_shape(self.shape(), dim, sizes)?)
     }
 
     pub fn channel_shuffle(&self, groups: usize) -> Result<Self> {
-        let s = self.shape();
-        if s.len() < 3 || groups == 0 || !s[1].is_multiple_of(groups) {
-            return Err(bad(
-                "channel shuffle requires rank >= 3 and positive groups dividing C",
-            ));
-        }
-        if groups == 1 || groups == s[1] {
+        let split = channel_layout(self.shape(), groups)?;
+        if split[1] == 1 || split[2] == 1 {
             return Ok(self.clone());
         }
-        self.reshape(&[s[0], groups, s[1] / groups, s[2..].iter().product()])?
-            .transpose(1, 2)?
-            .reshape(s)
+        self.reshape(&split)?.transpose(1, 2)?.reshape(self.shape())
     }
 
     pub fn pixel_shuffle(&self, factor: usize) -> Result<Self> {
@@ -123,36 +113,65 @@ impl GpuTensor {
     }
 
     fn pixels(&self, r: usize, inverse: bool) -> Result<Self> {
-        let [prefix @ .., channels, height, width] = self.shape() else {
-            return Err(bad("pixel shuffle requires [...,C,H,W]"));
-        };
-        let (c, h, w) = (*channels, *height, *width);
-        let square = r
-            .checked_mul(r)
-            .filter(|&v| v != 0)
-            .ok_or_else(|| bad("invalid pixel shuffle factor"))?;
+        let (shape, split, axes) = pixel_layout(self.shape(), r, inverse)?;
         if r == 1 {
             return Ok(self.clone());
         }
-        let mut shape = prefix.to_vec();
-        let batch: usize = prefix.iter().product();
-        // Collapse the prefix with channels to keep the permutation rank fixed.
-        if inverse {
-            if !h.is_multiple_of(r) || !w.is_multiple_of(r) {
-                return Err(bad("pixel unshuffle spatial dimensions mismatch"));
-            }
-            shape.extend([c * square, h / r, w / r]);
-            self.reshape(&[batch * c, h / r, r, w / r, r])?
-                .permute(&[0, 2, 4, 1, 3])?
-                .reshape(&shape)
-        } else {
-            if !c.is_multiple_of(square) {
-                return Err(bad("pixel shuffle requires divisible channels"));
-            }
-            shape.extend([c / square, h * r, w * r]);
-            self.reshape(&[batch * (c / square), r, r, h, w])?
-                .permute(&[0, 3, 1, 4, 2])?
-                .reshape(&shape)
+        self.reshape(&split)?.permute(&axes)?.reshape(&shape)
+    }
+}
+
+pub(crate) fn unflatten_shape(input: &[usize], dim: isize, sizes: &[isize]) -> Result<Vec<isize>> {
+    let rank = input.len() as isize;
+    if sizes.is_empty() || dim < -rank || dim >= rank {
+        return Err(bad("unflatten needs a valid axis and nonempty sizes"));
+    }
+    let axis = if dim < 0 {
+        (dim + rank) as usize
+    } else {
+        dim as usize
+    };
+    let mut shape = input.iter().map(|&v| v as isize).collect::<Vec<_>>();
+    shape.splice(axis..=axis, sizes.iter().copied());
+    Ok(shape)
+}
+
+pub(crate) fn channel_layout(s: &[usize], groups: usize) -> Result<[usize; 4]> {
+    if s.len() < 3 || groups == 0 || !s[1].is_multiple_of(groups) {
+        return Err(bad(
+            "channel shuffle requires rank >= 3 and positive groups dividing C",
+        ));
+    }
+    Ok([s[0], groups, s[1] / groups, s[2..].iter().product()])
+}
+
+pub(crate) fn pixel_layout(
+    input: &[usize],
+    r: usize,
+    inverse: bool,
+) -> Result<(Vec<usize>, [usize; 5], [usize; 5])> {
+    let [prefix @ .., channels, height, width] = input else {
+        return Err(bad("pixel shuffle requires [...,C,H,W]"));
+    };
+    let (c, h, w) = (*channels, *height, *width);
+    let square = r
+        .checked_mul(r)
+        .filter(|&v| v != 0)
+        .ok_or_else(|| bad("invalid pixel shuffle factor"))?;
+    let mut shape = prefix.to_vec();
+    let batch: usize = prefix.iter().product();
+    // Collapse the prefix with channels to keep the permutation rank fixed.
+    if inverse {
+        if !h.is_multiple_of(r) || !w.is_multiple_of(r) {
+            return Err(bad("pixel unshuffle spatial dimensions mismatch"));
         }
+        shape.extend([c * square, h / r, w / r]);
+        Ok((shape, [batch * c, h / r, r, w / r, r], [0, 2, 4, 1, 3]))
+    } else {
+        if !c.is_multiple_of(square) {
+            return Err(bad("pixel shuffle requires divisible channels"));
+        }
+        shape.extend([c / square, h * r, w * r]);
+        Ok((shape, [batch * (c / square), r, r, h, w], [0, 3, 1, 4, 2]))
     }
 }

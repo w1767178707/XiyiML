@@ -360,3 +360,134 @@ fn area_resampling_all_ranks_and_pool_unpool_helpers() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn bilinear_interior_and_edges_match_replayed_vjp_across_batches() -> Result<()> {
+    let input = tensor(&[2, 3, 4, 5], 0.15)?.transpose_dim(-2, -1)?;
+    let grid = Tensor::parameter(
+        vec![-1., -1., -0.27, 0.06, 0.1, 0.7, 1., 1., 1.2, -1.1, 0., 0.],
+        vec![2, 1, 3, 2],
+    )?;
+    for padding in [
+        GridPaddingMode::Zeros,
+        GridPaddingMode::Border,
+        GridPaddingMode::Reflection,
+    ] {
+        let y = grid_sample(&input, &grid, GridSampleMode::Bilinear, padding, false)?
+            .square()?
+            .sum()?;
+        let args = [input.clone(), grid.clone()];
+        let direct = y.gradients(&args, None, false)?;
+        let replay = y.gradients(&args, None, true)?;
+        for (a, b) in direct.iter().zip(replay) {
+            close(&a.data(), &b.data(), 1e-11);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bilinear_f32_rounded_cell_uses_pytorch_grid_derivative() -> Result<()> {
+    // PyTorch CPU grid_sample on x[i] = i², align_corners=false.
+    // In F32, (-0.4 + 1) * 2.5 - 0.5 rounds to 1 exactly. Widening
+    // the grid before unnormalizing would choose the cell to its left.
+    for (need_x, need_grid) in [(true, true), (true, false), (false, true)] {
+        let image = Tensor::from_f32_values(vec![0., 1., 4., 9., 16.], vec![1, 1, 1, 5])?;
+        let coords = Tensor::from_f32_values(vec![-0.4, 0.], vec![1, 1, 1, 2])?;
+        image.set_requires_grad(need_x)?;
+        coords.set_requires_grad(need_grid)?;
+        let out = grid_sample(
+            &image,
+            &coords,
+            GridSampleMode::Bilinear,
+            GridPaddingMode::Zeros,
+            false,
+        )?;
+        assert_eq!(out.data(), [1.]);
+        out.backward()?;
+        assert_eq!(image.grad(), need_x.then(|| vec![0., 1., 0., 0., 0.]));
+        assert_eq!(coords.grad(), need_grid.then(|| vec![7.5, -0.5]));
+        if need_x && need_grid {
+            let replay = out.gradients(&[image, coords], None, true)?;
+            assert_eq!(replay[0].data(), [0., 1., 0., 0., 0.]);
+            assert_eq!(replay[1].data(), [7.5, -0.5]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bilinear_f32_strided_channels_and_frozen_operands_match_graph() -> Result<()> {
+    for c in [1, 3, 4, 7] {
+        let image = tensor(&[2, c, 3, 5], 0.15)?
+            .to_dtype(DType::F32)?
+            .transpose_dim(2, 3)?;
+        let coords = grid(&[2, 3, 2, 2])?
+            .to_dtype(DType::F32)?
+            .transpose_dim(1, 2)?;
+        for padding in [
+            GridPaddingMode::Zeros,
+            GridPaddingMode::Border,
+            GridPaddingMode::Reflection,
+        ] {
+            for align in [false, true] {
+                let run = |x: &Tensor, g: &Tensor| {
+                    grid_sample(x, g, GridSampleMode::Bilinear, padding, align)?
+                        .square()?
+                        .sum()
+                };
+                let y = run(&image, &coords)?;
+                let args = [image.clone(), coords.clone()];
+                let direct = y.gradients(&args, None, false)?;
+                let replay = y.gradients(&args, None, true)?;
+                for (a, b) in direct.iter().zip(replay) {
+                    close(&a.data(), &b.data(), 3e-6);
+                }
+                let gx = run(&image, &coords.detach())?.gradients(
+                    std::slice::from_ref(&image),
+                    None,
+                    false,
+                )?;
+                let dg = run(&image.detach(), &coords)?.gradients(
+                    std::slice::from_ref(&coords),
+                    None,
+                    false,
+                )?;
+                assert_eq!(gx[0].data(), direct[0].data());
+                assert_eq!(dg[0].data(), direct[1].data());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bilinear_f32_late_boundary_preserves_previous_samples() -> Result<()> {
+    let mut coords = vec![-0.14, 0.27, 0.123, -0.12, 0.45, -0.33, -0.28, -0.12];
+    for channels in [1, 3, 4, 7] {
+        let image = tensor(&[2, channels, 5, 7], 0.19)?.to_dtype(DType::F32)?;
+        for align in [false, true] {
+            let sample = |g: &[f32]| {
+                let grid = Tensor::from_f32_values(g.to_vec(), vec![2, 1, 2, 2])?;
+                grid_sample(
+                    &image,
+                    &grid,
+                    GridSampleMode::Bilinear,
+                    GridPaddingMode::Zeros,
+                    align,
+                )
+            };
+            coords[7] = -0.12;
+            let reference = sample(&coords)?.data();
+            coords[7] = 2.;
+            let edge = sample(&coords)?.data();
+            for (i, &v) in edge.iter().enumerate() {
+                let last = i >= 2 * channels && i % 2 == 1;
+                assert_eq!(v, if last { 0. } else { reference[i] });
+            }
+            coords[7] = f32::INFINITY;
+            assert!(sample(&coords).is_err());
+        }
+    }
+    Ok(())
+}

@@ -4,9 +4,9 @@ struct Params {
     axes:array<vec4u,8>,
 }
 @group(0) @binding(0) var<uniform> p:Params;
-@group(0) @binding(1) var<storage,read> x:array<f32>;
-@group(0) @binding(2) var<storage,read> grad:array<f32>;
-@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+@group(0) @binding(1) var<storage,read> x:array<Scalar>;
+@group(0) @binding(2) var<storage,read> grad:array<Scalar>;
+@group(0) @binding(3) var<storage,read_write> y:array<Scalar>;
 
 fn insert_axis(i:u32,n:u32,s:u32)->u32{
     return (i/s)*s*n+i%s;
@@ -52,14 +52,18 @@ fn layout_transform(@builtin(global_invocation_id) id:vec3u) {
         let width=p.inner;
         // Insert the inner axis first. Remove the outer one first in reverse.
         if p.op==11u {
-            var off=i/d.z;
-            if d.w!=0u {
-                off=insert_axis(insert_axis(off,width,d.y),height,d.x);
-            }else{
-                off=insert_axis(insert_axis(off,height,d.x),width,d.y);
+            let gather=p.axes[1];
+            let batch=i/d.z;
+            let j=i-batch*d.z;
+            var off=batch*gather.z;
+            if gather.z==0u {
+                if d.w!=0u {
+                    off=insert_axis(insert_axis(batch,width,d.y),height,d.x);
+                }else{
+                    off=insert_axis(insert_axis(batch,height,d.x),width,d.y);
+                }
             }
-            let j=i%d.z;
-            y[i]=x[off+(j+u32(max(-k,0)))*d.x+(j+u32(max(k,0)))*d.y];
+            y[i]=x[off+gather.x+j*gather.y];
         }else{
             let row=i/d.x%height;
             let col=i/d.y%width;
@@ -75,10 +79,10 @@ fn layout_transform(@builtin(global_invocation_id) id:vec3u) {
         return;
     }
     if p.op==7u {
-        y[i]=round(clamp(x[i],0.,f32(p.factor)));return;
+        y[i]=round(clamp(x[i],0.,Scalar(p.factor)));return;
     }
     if p.op==8u {
-        y[i]=grad[i]*select(0.,1.,x[i]>=p.lo && x[i]<=p.hi);return;
+        y[i]=grad[i]*select(Scalar(0.),1.,x[i]>=Scalar(p.lo) && x[i]<=Scalar(p.hi));return;
     }
     let pos=i/p.inner;
     let lane=i-pos*p.inner;
@@ -97,7 +101,7 @@ fn layout_transform(@builtin(global_invocation_id) id:vec3u) {
             let block=pos/p.length;
             let k=pos-block*p.length;
             let a=i-block*p.inner;
-            var value=0.;
+            var value:Scalar=0.;
             if k>0u {value=x[a-p.inner];}
             if k+1u<p.length {value-=x[a];}
             y[i]=value;
@@ -106,16 +110,16 @@ fn layout_transform(@builtin(global_invocation_id) id:vec3u) {
             let source=pos/p.factor;
             let v=x[source*p.inner+lane];
             if p.op==3u {y[i]=v;}
-            else {y[i]=select(0.,1.,v>f32(pos-source*p.factor));}
+            else {y[i]=select(Scalar(0.),1.,v>Scalar(pos-source*p.factor));}
         }
         default: {
             let start=pos*p.factor;
             let end=min(start+p.factor,p.length);
-            var v=0.;
+            var v:Scalar=0.;
             for(var t=start;t<end;t++){
                 v+=x[t*p.inner+lane];
             }
-            if p.op==6u {v/=f32(end-start);}
+            if p.op==6u {v/=Scalar(end-start);}
             y[i]=v;
         }
     }

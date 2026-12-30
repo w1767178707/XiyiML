@@ -81,7 +81,7 @@ fn validate_pool_dim(config: &PoolConfig, d: usize) -> Result<()> {
     }
 }
 macro_rules! pool {
-    ($d:literal,$avg:ident,$max:ident,$unpool:ident,$lp:ident,$avg_adapt:ident,$max_adapt:ident) => {
+    ($d:literal,$avg:ident,$max:ident,$unpool:ident,$lp:ident,$avg_adapt:ident,$max_adapt:ident,$max_indices:ident) => {
         pub fn $avg(input: &Tensor, config: PoolConfig) -> Result<Tensor> {
             validate_pool_dim(&config, $d)?;
             nn::PoolNd::avg(config)?.forward(input)
@@ -103,11 +103,18 @@ macro_rules! pool {
             validate_pool_dim(&config, $d)?;
             nn::LpPoolNd::new(p, config)?.forward(input)
         }
-        pub fn $avg_adapt(input: &Tensor, size: [usize; $d]) -> Result<Tensor> {
-            nn::AdaptivePoolNd::new(size, false)?.forward(input)
+        pub fn $avg_adapt(input: &Tensor, size: [impl Into<Option<usize>>; $d]) -> Result<Tensor> {
+            nn::AdaptivePoolAxes::new(size.map(Into::into), false)?.forward(input)
         }
-        pub fn $max_adapt(input: &Tensor, size: [usize; $d]) -> Result<Tensor> {
-            nn::AdaptivePoolNd::new(size, true)?.forward(input)
+        pub fn $max_adapt(input: &Tensor, size: [impl Into<Option<usize>>; $d]) -> Result<Tensor> {
+            nn::AdaptivePoolAxes::new(size.map(Into::into), true)?.forward(input)
+        }
+        /// Adaptive maxima and flattened I64 indices within each spatial plane.
+        pub fn $max_indices(
+            input: &Tensor,
+            size: [impl Into<Option<usize>>; $d],
+        ) -> Result<(Tensor, Tensor)> {
+            nn::AdaptivePoolAxes::new(size.map(Into::into), true)?.forward_with_indices(input)
         }
     };
 }
@@ -118,7 +125,8 @@ pool!(
     max_unpool1d,
     lp_pool1d,
     adaptive_avg_pool1d,
-    adaptive_max_pool1d
+    adaptive_max_pool1d,
+    adaptive_max_pool1d_with_indices
 );
 pool!(
     2,
@@ -127,7 +135,8 @@ pool!(
     max_unpool2d,
     lp_pool2d,
     adaptive_avg_pool2d,
-    adaptive_max_pool2d
+    adaptive_max_pool2d,
+    adaptive_max_pool2d_with_indices
 );
 pool!(
     3,
@@ -136,5 +145,6 @@ pool!(
     max_unpool3d,
     lp_pool3d,
     adaptive_avg_pool3d,
-    adaptive_max_pool3d
+    adaptive_max_pool3d,
+    adaptive_max_pool3d_with_indices
 );

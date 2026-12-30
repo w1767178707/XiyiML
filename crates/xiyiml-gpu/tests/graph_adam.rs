@@ -58,6 +58,11 @@ fn adam_variants_reuse_parameters_and_respect_frozen_layers() -> Result<()> {
         let mut model = gpu.accelerate_graph(&g)?;
         let mut opt = model.adam(cfg.clone())?;
         let mut cpu = Adam::with_config(g.trainable_parameters()?, cfg)?;
+        assert!(gpu.bind_replay(|| opt.step(&gx, Target::Mse(&gt))).is_err());
+        assert!(
+            gpu.batch(|| opt.step_many(&gx, Target::Mse(&gt), 17))
+                .is_err()
+        );
         assert!(opt.step(&gx, Target::Classes(&[1, 2])).is_err());
         assert!(opt.set_learning_rate(f64::NAN).is_err());
         head.bias.as_ref().unwrap().set_requires_grad(true)?;

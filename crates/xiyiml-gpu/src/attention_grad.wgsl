@@ -2,10 +2,12 @@ struct Params {
     m:u32, n:u32, d:u32, width:u32,
     scale:f32, diag:i32, indirect:u32, heads:u32,
     first:u32, rows:u32, tiles:u32, stride:u32,
-    mask_row:u32, mask_col:u32, mask_head:u32, has_mask:u32,
+    mask_row:u32, mask_col:u32, mask_head:u32, mask_mode:u32,
 }
 @group(0) @binding(0) var<uniform> p: Params;
 override interleaved: u32 = 0u;
+// The dropout path needs P on its own, before the value product.
+override probabilities_only: u32 = 0u;
 fn head_stride() -> u32 { return select(1u,p.stride,interleaved!=0u); }
 @group(0) @binding(1) var<storage,read_write> prob:array<f32>;
 @group(0) @binding(2) var<storage,read_write> delta:array<f32>;
@@ -102,7 +104,7 @@ fn scores(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_id) tid:vec3u
         let left_term=product(a,b,qi,ki,lane,tid,true,false);
         let right_term=product(a,b,qi,ki,lane,tid,false,true);
         for(var i=0u;i<4u;i++){ov[i]=left_term[i]+right_term[i];}
-    } else {
+    } else if probabilities_only==0u {
         ov=product(base_row(head,p.m)*p.width,start(head,2u),qi,ki,lane,tid,true,true);
     }
     for(var i=0u;i<4u;i++){
@@ -113,12 +115,14 @@ fn scores(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_id) tid:vec3u
                 if col<p.n && i32(col)<=i32(p.first+row)+p.diag {
                     let idx=(head*p.rows+row)*p.n+col;
                     var score=qk[i][j]*p.scale;
-                    if masked!=0u || (directional!=0u && p.has_mask!=0u){
+                    if masked!=0u || ((directional!=0u || probabilities_only!=0u) && p.mask_mode==1u){
                         let addr=mask_base(head)+(p.first+row)*p.mask_row+col*p.mask_col;
                         score+=bias[addr];
+                    } else if p.mask_mode>1u && col>row && col<p.n-(p.mask_mode-1u) {
+                        score=bitcast<f32>(0xff800000u);
                     }
                     prob[idx]=score;
-                    delta[idx]=ov[i][j];
+                    if probabilities_only==0u {delta[idx]=ov[i][j];}
                 }
             }
         }
@@ -151,7 +155,7 @@ fn normalize_cached(base:u32,lane:u32,limit:u32,visible:u32){
         let i=lane+k*128u;
         if i<limit{
             probs[k]=prob[base+i];
-            deltas[k]=delta[base+i];
+            if probabilities_only==0u {deltas[k]=delta[base+i];}
             peak=max(peak,probs[k]);
         }
     }
@@ -171,7 +175,7 @@ fn normalize_cached(base:u32,lane:u32,limit:u32,visible:u32){
         if i<visible {
             let w=probs[k]*inv;
             prob[base+i]=w;
-            delta[base+i]=w*(deltas[k]-mean)*p.scale;
+            if probabilities_only==0u {delta[base+i]=w*(deltas[k]-mean)*p.scale;}
         }
     }
 }
@@ -186,7 +190,7 @@ fn normalize(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lan
     let last=p.first+((row%p.rows)&~31u)+32u;
     let end=u32(clamp(i32(last)+p.diag,0,i32(p.n)));
     // A short final dK/dV panel can read all columns when its starting row is clamped.
-    let visible=select(p.n,min((end+31u)&~31u,p.n),p.rows%16u==0u);
+    let visible=select(p.n,min((end+31u)&~31u,p.n),p.rows%16u==0u && probabilities_only==0u && directional==0u);
     if p.n<=1024u {
         normalize_cached(base,lane,limit,visible);
         return;
@@ -198,7 +202,8 @@ fn normalize(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lan
     for(var i=lane;i<limit;i+=128u){
         let w=exp(prob[base+i]-peak);
         prob[base+i]=w;
-        acc+=w*vec2f(1.,delta[base+i]);
+        acc.x+=w;
+        if probabilities_only==0u {acc.y+=w*delta[base+i];}
     }
     let totals=aggregate(acc,lane,false);
     let inv=1./select(1.,totals.x,totals.x>0.);
@@ -208,10 +213,10 @@ fn normalize(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lan
         if i<limit{
             let w=prob[idx]*inv;
             prob[idx]=w;
-            delta[idx]=w*(delta[idx]-mean)*p.scale;
+            if probabilities_only==0u {delta[idx]=w*(delta[idx]-mean)*p.scale;}
         }else{
             prob[idx]=0.;
-            delta[idx]=0.;
+            if probabilities_only==0u {delta[idx]=0.;}
         }
     }
 }

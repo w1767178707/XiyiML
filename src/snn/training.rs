@@ -1,7 +1,9 @@
 use crate::{DType, Error, Result, Tensor, amp, loss, nn::Criterion};
 
 /// Mean cross entropy for finite logits across time, batch and optional spatial dimensions.
-/// I64 labels have shape `[batch, ...]` and are reused at every time step.
+/// Share I64 labels `[batch, ...]` or floating targets `[batch, classes, ...]`
+/// across time. Gradients for probability targets accumulate over all frames.
+/// As for ordinary soft cross entropy, callers supply normalized distributions.
 /// The ignore index is -100. A fully ignored batch has NaN loss and zero gradient.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum TemporalCrossEntropy {
@@ -15,9 +17,11 @@ pub enum TemporalCrossEntropy {
 impl Criterion for TemporalCrossEntropy {
     fn forward(&self, logits: &Tensor, target: &Tensor) -> Result<Tensor> {
         let shape = logits.shape();
-        if !logits.dtype().is_floating() || target.dtype() != DType::I64 {
+        if !logits.dtype().is_floating()
+            || !(target.dtype() == DType::I64 || target.dtype().is_floating())
+        {
             return Err(Error::InvalidArgument(
-                "temporal cross entropy requires floating logits and I64 labels".into(),
+                "temporal cross entropy requires floating logits and I64 labels or floating targets".into(),
             ));
         }
         if shape.len() < 3 || shape.contains(&0) {
@@ -33,6 +37,38 @@ impl Criterion for TemporalCrossEntropy {
         };
         let classes = shape[2];
         let target_shape = target.shape();
+        if target.dtype().is_floating() {
+            if target_shape.first() != Some(&batch) || target_shape[1..] != shape[2..] {
+                return Err(Error::InvalidShape(
+                    "soft temporal targets must be [batch, classes, ...] without a time axis"
+                        .into(),
+                ));
+            }
+            let dtype = logits.dtype().promote(target.dtype());
+            if matches!(dtype, DType::F32 | DType::F64) {
+                // The teacher is constant over time. Reduce log probabilities
+                // first, so neither the target nor its VJP is repeated T times.
+                let logp = logits.to_dtype(dtype)?.log_softmax(2)?;
+                return logp
+                    .mean_dim(isize::from(batch_first), false)?
+                    .mul(&target.to_dtype(dtype)?)?
+                    .sum_dim(1, false)?
+                    .mean()?
+                    .scale(-1.);
+            }
+            let mut flat = shape[1..].to_vec();
+            flat[0] = batch * time;
+            let probabilities = target
+                .to_dtype(dtype)?
+                .unsqueeze(isize::from(batch_first))?
+                .expand(&shape)?
+                .reshape(&flat)?;
+            return loss::cross_entropy_soft_targets(
+                &logits.to_dtype(dtype)?.reshape(&flat)?,
+                &probabilities,
+                &Default::default(),
+            );
+        }
         if target_shape.first() != Some(&batch) || target_shape[1..] != shape[3..] {
             return Err(Error::InvalidShape(
                 "temporal targets must have shape [batch, ...] matching the spatial axes".into(),

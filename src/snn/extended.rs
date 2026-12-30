@@ -1,3 +1,5 @@
+use super::discrete::TraceMode;
+use super::flex::{FlexSn, PortableFlex};
 use super::{Neuron, NeuronConfig, Reset, SpikingCell, charge::Charge, layer::FeedbackCell};
 use crate::{DType, Error, Result, Tensor, func::FunctionalState};
 
@@ -65,30 +67,6 @@ impl Neuron {
             },
         })
     }
-
-    /// Time-major output and post-reset membrane voltage for each input frame.
-    pub fn multi_step_trace(
-        &self,
-        x: &Tensor,
-        initial: Option<&Tensor>,
-    ) -> Result<(Tensor, Tensor)> {
-        let shape = x.shape();
-        if shape.is_empty() || shape.contains(&0) {
-            return Err(Error::InvalidShape("expected a nonempty time axis".into()));
-        }
-        let mut v = self.initial_voltage(&shape[1..], x.dtype(), initial)?;
-        let charge = self.charge(x.dtype(), None)?;
-        let config = self.config.for_dtype(x.dtype());
-        let mut output = Vec::with_capacity(shape[0]);
-        let mut trace = Vec::with_capacity(shape[0]);
-        for i in 0..shape[0] {
-            let (s, next) = Self::advance(&x.select(0, i as isize)?, &v, &charge, config)?;
-            output.push(s);
-            trace.push(next.clone());
-            v = next;
-        }
-        Ok((Tensor::stack(&output, 0)?, Tensor::stack(&trace, 0)?))
-    }
 }
 
 impl ExtendedLif {
@@ -112,6 +90,12 @@ impl ExtendedLif {
     }
     pub fn voltage(&self) -> Option<Tensor> {
         self.base.voltage()
+    }
+    pub fn store_v_seq(&mut self, enabled: bool) {
+        self.base.store_v_seq(enabled);
+    }
+    pub fn v_seq(&self) -> Result<Option<Tensor>> {
+        self.base.v_seq()
     }
     fn update(
         &self,
@@ -155,18 +139,28 @@ impl ExtendedLif {
         } else {
             spike
         };
-        let unscale = |u: Tensor| match (&self.mode, k) {
+        let scaled = match (&self.mode, k) {
             (
                 Mode::Klif {
                     scale_reset: true, ..
                 },
                 Some(w),
-            ) => u.div(w),
-            _ => Ok(u),
+            ) => Some(w),
+            _ => None,
         };
+        // KLIF normalizes the voltage and the threshold before reset. Moving
+        // the division past the subtraction can change the next firing step.
+        let voltage = if let Some(w) = scaled { h.div(w)? } else { h };
         let voltage = match cfg.reset {
-            Reset::Soft => unscale(h.sub(&gate.scale(cfg.threshold)?)?)?,
-            Reset::Hard(rest) => unscale(h)?
+            Reset::Soft => {
+                let shift = gate.scale(cfg.threshold)?;
+                if let Some(w) = scaled {
+                    voltage.sub(&shift.div(w)?)?
+                } else {
+                    voltage.sub(&shift)?
+                }
+            }
+            Reset::Hard(rest) => voltage
                 .mul(&gate.neg()?.add_scalar(1.)?)?
                 .add(&gate.scale(rest)?)?,
         };
@@ -187,7 +181,7 @@ impl ExtendedLif {
         x: &Tensor,
         initial: Option<&Tensor>,
         state: Option<&FunctionalState<'_>>,
-        trace: bool,
+        trace: TraceMode<'_>,
     ) -> Result<(Tensor, Tensor)> {
         let shape = x.shape();
         if shape.is_empty() || shape.contains(&0) {
@@ -221,32 +215,33 @@ impl ExtendedLif {
             let (y, next) = self.update(&x.select(0, i as isize)?, &v, &charge, cfg, k)?;
             v = next;
             output.push(y);
-            if trace {
+            if !matches!(trace, TraceMode::Last) {
                 voltages.push(v.clone());
             }
         }
-        Ok((
-            Tensor::stack(&output, 0)?,
-            if trace {
-                Tensor::stack(&voltages, 0)?
-            } else {
-                v
-            },
-        ))
+        let output = Tensor::stack(&output, 0)?;
+        match trace {
+            TraceMode::Last => {}
+            TraceMode::Sequence => v = Tensor::stack(&voltages, 0)?,
+            TraceMode::Record(history) => {
+                history.replace(vec![Tensor::stack(&voltages, 0)?]);
+            }
+        }
+        Ok((output, v))
     }
     pub fn multi_step_trace(
         &self,
         x: &Tensor,
         initial: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
-        self.scan(x, initial, None, true)
+        self.scan(x, initial, None, TraceMode::Sequence)
     }
     pub fn multi_step_with_state(
         &self,
         x: &Tensor,
         initial: Option<&Tensor>,
     ) -> Result<(Tensor, Tensor)> {
-        self.scan(x, initial, None, false)
+        self.scan(x, initial, None, TraceMode::Last)
     }
     pub fn single_step_with_state(
         &self,
@@ -257,11 +252,12 @@ impl ExtendedLif {
     }
     pub fn single_step(&self, x: &Tensor) -> Result<Tensor> {
         let (y, v) = self.single_step_with_state(x, self.voltage().as_ref())?;
+        self.base.append_voltage(&v)?;
         self.base.voltage.replace(Some(v));
         Ok(y)
     }
     pub fn multi_step(&self, x: &Tensor) -> Result<Tensor> {
-        let (y, v) = self.multi_step_with_state(x, self.voltage().as_ref())?;
+        let (y, v) = self.scan(x, self.voltage().as_ref(), None, self.base.trace_mode())?;
         self.base.voltage.replace(Some(v));
         Ok(y)
     }
@@ -273,8 +269,16 @@ impl SpikingCell for ExtendedLif {
     fn stream_step(&self, x: &Tensor) -> Result<Tensor> {
         self.single_step(x)
     }
+    fn stream_sequence(&self, x: &Tensor) -> Result<Tensor> {
+        self.multi_step(x)
+    }
     fn forward_sequence(&self, x: &Tensor, state: Option<&FunctionalState<'_>>) -> Result<Tensor> {
-        self.scan(x, None, state, false).map(|s| s.0)
+        let mode = if state.is_none() {
+            self.base.trace_mode()
+        } else {
+            TraceMode::Last
+        };
+        self.scan(x, None, state, mode).map(|s| s.0)
     }
     fn cell_parameters(&self) -> Vec<(String, Tensor)> {
         self.k()
@@ -291,7 +295,7 @@ impl FeedbackCell for ExtendedLif {
         initial: Option<&Tensor>,
         state: Option<&FunctionalState<'_>>,
     ) -> Result<(Tensor, Tensor)> {
-        let (y, v) = self.scan(&x.unsqueeze(0)?, initial, state, false)?;
+        let (y, v) = self.scan(&x.unsqueeze(0)?, initial, state, TraceMode::Last)?;
         Ok((y.squeeze(Some(0))?, v))
     }
     fn detach_memory(s: &Tensor) -> Tensor {
@@ -309,5 +313,61 @@ impl crate::nn::TemporalMemory for ExtendedLif {
     }
     fn memory_slots(&self) -> Result<Vec<crate::nn::MemorySlot<'_>>> {
         self.base.memory_slots()
+    }
+}
+
+impl ExtendedLif {
+    /// Local transition for backends which compile typed pointwise programs.
+    /// Arbitrary tensor callbacks are handled through the ordinary CPU path.
+    #[doc(hidden)]
+    pub fn pointwise_cell(&self) -> Result<Option<PortableFlex>> {
+        let cfg = self.base.config;
+        let initial = [cfg.reset.resting()];
+        match self.mode {
+            Mode::Klif { ref k, scale_reset } => {
+                let gain = k.item()?;
+                if !gain.is_finite() || scale_reset && gain == 0. {
+                    return Err(Error::InvalidArgument("invalid KLIF gain for reset".into()));
+                }
+                FlexSn::<1, 1>::record(initial, [("k", k.clone())], [true], |[x], [v], [w]| {
+                    let h = (w * self.base.pointwise_charge(x, v)).relu();
+                    let spike = (h - cfg.threshold).spike(cfg.surrogate);
+                    let gate = cfg.reset_gate(spike);
+                    let unscale = |z| if scale_reset { z / w } else { z };
+                    let next = match cfg.reset {
+                        Reset::Soft => unscale(h) - unscale(gate * cfg.threshold),
+                        Reset::Hard(r) => unscale(h) * (-gate + 1.) + gate * r,
+                    };
+                    ([spike], [next])
+                })
+                .map(Some)
+            }
+            Mode::Liaf {
+                activation: AnalogActivation::Custom(_),
+                ..
+            } => Ok(None),
+            Mode::Liaf {
+                activation,
+                threshold_related,
+            } => FlexSn::<1, 0>::portable(initial, [], |x, [v], []| {
+                let h = self.base.pointwise_charge(x, v);
+                let over = h - cfg.threshold;
+                let z = if threshold_related { over } else { h };
+                let output = match activation {
+                    AnalogActivation::Identity => z,
+                    AnalogActivation::Relu => z.relu(),
+                    AnalogActivation::Sigmoid => z.sigmoid(),
+                    AnalogActivation::Tanh => z.tanh(),
+                    AnalogActivation::Custom(_) => unreachable!(),
+                };
+                let gate = cfg.reset_gate(over.spike(cfg.surrogate));
+                let next = match cfg.reset {
+                    Reset::Soft => h - gate * cfg.threshold,
+                    Reset::Hard(r) => h * (-gate + 1.) + gate * r,
+                };
+                (output, [next])
+            })
+            .map(Some),
+        }
     }
 }

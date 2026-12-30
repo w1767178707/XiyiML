@@ -11,7 +11,7 @@ pub(super) fn exponent(value: f64) -> Result<f32> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Activation {
+pub enum Activation<T = f32> {
     Relu,
     Sigmoid,
     Tanh,
@@ -26,14 +26,14 @@ pub enum Activation {
     LogSigmoid,
     Softsign,
     Tanhshrink,
-    Hardtanh { min: f32, max: f32 },
-    LeakyRelu(f32),
-    Elu(f32),
-    Celu(f32),
-    Threshold { threshold: f32, value: f32 },
-    Hardshrink(f32),
-    Softshrink(f32),
-    Softplus { beta: f32, threshold: f32 },
+    Hardtanh { min: T, max: T },
+    LeakyRelu(T),
+    Elu(T),
+    Celu(T),
+    Threshold { threshold: T, value: T },
+    Hardshrink(T),
+    Softshrink(T),
+    Softplus { beta: T, threshold: T },
 }
 
 impl Activation {
@@ -218,7 +218,10 @@ impl GpuTensor {
         self.map(15, scale, bias, None)
     }
     pub fn clamp(&self, min: f32, max: f32) -> Result<Self> {
-        self.activate(Activation::Hardtanh { min, max })
+        if min.is_nan() || max.is_nan() {
+            return Err(invalid("invalid clamp bounds"));
+        }
+        self.map(6, min.min(max), max, None)
     }
     pub fn transpose(&self, dim0: usize, dim1: usize) -> Result<Self> {
         if dim0 >= self.shape.len() || dim1 >= self.shape.len() {
@@ -243,6 +246,15 @@ impl GpuTensor {
         p[3] = u32::from(grad.is_some());
         p[4] = a.to_bits();
         p[5] = b.to_bits();
+        if self.tokens.is_none() && self.numel() <= 65_536 {
+            let inputs = [self, grad.unwrap_or(self)];
+            return self.gpu.0.point_ops.run(
+                &self.gpu,
+                &inputs[..1 + usize::from(grad.is_some())],
+                &p,
+                || self.dispatch_map(&self.shape, p, grad),
+            );
+        }
         self.dispatch_map(&self.shape, p, grad)
     }
 
@@ -255,6 +267,15 @@ impl GpuTensor {
 
     fn binary(&self, op: u32, other: &Self) -> Result<Self> {
         let (shape, p) = self.binary_params(op, other)?;
+        if shape == self.shape
+            && self.numel() <= 65_536
+            && self.tokens.is_none()
+            && other.tokens.is_none()
+        {
+            return self.gpu.0.point_ops.run(&self.gpu, &[self, other], &p, || {
+                self.dispatch_map(&shape, p, Some(other))
+            });
+        }
         self.dispatch_map(&shape, p, Some(other))
     }
 
@@ -413,7 +434,11 @@ impl GpuTensor {
         gpu.record(|enc| {
             gpu.dispatch(
                 enc,
-                if params[1] == POINTWISE_PLAN {
+                // Small GELU dispatches fit within 64 workgroups. Keep them
+                // on the existing pipeline without a second shader compile.
+                if params[1] == 4 && count > 64 {
+                    &gpu.specialized_map()?[0]
+                } else if params[1] == POINTWISE_PLAN {
                     &gpu.0.pointwise[usize::from(params[8..16].iter().any(|&op| op >= 1 << 16))]
                 } else {
                     &gpu.0.map
@@ -521,4 +546,40 @@ pub(crate) fn permutation(
     }
 
     Ok((shape, Some(p)))
+}
+
+impl Gpu {
+    fn specialized_map(&self) -> Result<&[ComputePipeline; 2]> {
+        self.cached_program(
+            &self.0.specialized_map,
+            ["gelu_map", "mutate"],
+            &[],
+            concat!(
+                include_str!("map.wgsl"),
+                "\n",
+                include_str!("map_fast.wgsl")
+            ),
+        )
+    }
+}
+impl GpuTensor {
+    pub(super) fn shared_activation(&self, op: Activation) -> Result<()> {
+        let (code, a, b) = op.params()?;
+        let mut p = [0; 32];
+        p[0] = self.numel() as u32;
+        p[1] = code;
+        p[4] = a.to_bits();
+        p[5] = b.to_bits();
+        let count = p[0].div_ceil(256);
+        let kernel = &self.gpu.specialized_map()?[1];
+        self.gpu.record(|enc| {
+            self.gpu.dispatch(
+                enc,
+                kernel,
+                &p,
+                &[&self.buffer],
+                [count.min(65535), count.div_ceil(65535)],
+            )
+        })
+    }
 }

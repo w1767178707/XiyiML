@@ -1,6 +1,6 @@
 struct Layout {
     steps:u32, batch:u32, inputs:u32, outputs:u32,
-    rule:u32, stride:u32, lane:u32, initial:u32,
+    rule:u32, stride:u32, lane:u32, flags:u32,
     decay_pre:f32, decay_post:f32, decay_e:f32, tau_e:f32,
     depress:vec2f, potentiate:vec2f,
     raw_shape:vec4u, padded_shape:vec4u, windows:vec4u, taps:vec4u,
@@ -52,6 +52,11 @@ fn pad_frames(@builtin(global_invocation_id) id:vec3u) {
     padded_frames[i]=pre[(i/p.padded_shape.w)*p.raw_shape.w+offset3(src,p.raw_shape.xyz)];
 }
 
+fn modulation(i:u32, weights:u32) -> vec2f {
+    if (p.flags&2u)!=0u {return vec2f(first[i],first[i+weights]);}
+    return first[i]*vec2f(p.depress.x,p.potentiate.x)+vec2f(p.depress.y,p.potentiate.y);
+}
+
 fn reward_credit(j:u32,t:u32,l:u32,update:f32) -> f32 {
     var credit=pairs[j];
     if p.rule==2u {
@@ -70,7 +75,7 @@ fn spike_traces(@builtin(global_invocation_id) id:vec3u) {
     let ny=p.outputs*p.batch;
     if i>=nx+ny {return;}
     var trace=0.;
-    if p.initial!=0u {
+    if (p.flags&1u)!=0u {
         if i<nx {trace=first[i];} else {trace=second[i-nx];}
     }
     let decay=select(p.decay_post,p.decay_pre,i<nx);
@@ -90,8 +95,9 @@ fn synapse_pairs(@builtin(global_invocation_id) id:vec3u) {
     if i>=weights {return;}
     let nx=p.inputs*p.batch;
     let ny=p.outputs*p.batch;
-    let a=first[i]*p.depress.x+p.depress.y;
-    let b=first[i]*p.potentiate.x+p.potentiate.y;
+    let f=modulation(i,weights);
+    let a=f.x;
+    let b=f.y;
     var sum=0.;
     for(var t=0u;t<p.steps;t++) {
         let start=t*(nx+ny);
@@ -137,8 +143,9 @@ fn conv_pairs(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocation_in
     let y0=o*sites;
     let nx=p.inputs*p.batch;
     let ny=p.outputs*p.batch;
-    let a=first[i]*p.depress.x+p.depress.y;
-    let b=first[i]*p.potentiate.x+p.potentiate.y;
+    let f=modulation(i,weights);
+    let a=f.x;
+    let b=f.y;
     var sum=0.;
     var total=vec2f(0.);
     for(var t=0u;t<p.steps;t++) {

@@ -185,6 +185,8 @@ impl Tensor {
                     })?;
                     rule(&g)?.into_iter().map(Some).collect()
                 }
+            } else if let (Some(g), Some(rule)) = (&gradient, &t.0.tensor_vjp) {
+                rule(&t.0.parents, g)?
             } else {
                 let Some(g) = transient
                     .take_if(|(id, _)| *id == t.id())
@@ -194,7 +196,7 @@ impl Tensor {
                     continue;
                 };
                 let raw = if let Some(rule) = &t.0.optional_backward {
-                    rule(&g)?
+                    rule.apply(&g)?
                 } else {
                     let rule = t.0.backward.as_ref().expect("operation backward");
                     rule(&g)?.into_iter().map(Some).collect()
@@ -269,7 +271,12 @@ impl Tensor {
                 // half matmul can receive an F32 seed in its differentiable VJP.
                 let dp = dp.to_dtype(p.dtype())?;
                 let dp = if create_graph { dp } else { dp.detach() };
-                if let Some(old) = grads.remove(&p.id()) {
+                // A slice VJP in another branch may have parked a partial
+                // cotangent here before this typed contribution arrived.
+                if let Some((_, values)) = transient.take_if(|(id, _)| *id == p.id()) {
+                    let old = Self::new_with_dtype(values, p.shape(), p.dtype())?;
+                    grads.insert(p.id(), old.add(&dp)?);
+                } else if let Some(old) = grads.remove(&p.id()) {
                     grads.insert(p.id(), old.add(&dp)?);
                 } else {
                     grads.insert(p.id(), dp);
@@ -493,10 +500,10 @@ impl Tensor {
         self.mean_axis(axis(dim, self.ndim())?, keepdim)
     }
     pub fn softmax_dim(&self, dim: isize) -> Result<Self> {
-        self.softmax(axis(dim, self.ndim())?)
+        self.softmax(axis(dim, self.ndim().max(1))?)
     }
     pub fn log_softmax_dim(&self, dim: isize) -> Result<Self> {
-        self.log_softmax(axis(dim, self.ndim())?)
+        self.log_softmax(axis(dim, self.ndim().max(1))?)
     }
     pub fn transpose_dim(&self, a: isize, b: isize) -> Result<Self> {
         self.transpose(axis(a, self.ndim())?, axis(b, self.ndim())?)
@@ -1036,7 +1043,7 @@ impl Tensor {
         })
     }
     pub fn clamp(&self, min: f64, max: f64) -> Result<Self> {
-        if min > max || min.is_nan() || max.is_nan() {
+        if min.is_nan() || max.is_nan() {
             return Err(Error::InvalidArgument("invalid clamp bounds".into()));
         }
         let mask = Self::new_with_dtype(

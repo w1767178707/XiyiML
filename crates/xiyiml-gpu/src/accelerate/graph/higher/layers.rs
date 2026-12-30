@@ -1,22 +1,55 @@
 //! Device-local rules for parameterized, stochastic and spatial layers.
+use super::temporal_dual::Operation;
 use super::*;
 use configured_conv::Convolution;
 use pooling::PoolOp;
 mod batch;
 mod norm;
+mod recurrent;
 use norm::Norm;
 
 pub(super) enum Layer<'a> {
     Conv(&'a Convolution, Box<Convolution>, bool),
     Sample(GpuTensor),
+    Recurrent(Box<recurrent::Unroll>),
     PRelu(&'a GpuTensor, GpuTensor, Vec<usize>),
+    LocalNorm(u32, f32, Dual, Box<Dual>),
     Pool(Box<PoolOp<'a>>),
     Resample(&'a nn::Upsample),
     Rearrange(&'a rearrange::Rearrange),
     Bilinear(&'a GpuTensor, &'a [GpuTensor]),
     Norm(Box<Norm>),
     Batch(batch::Batch),
+    Spike(Operation),
     Registered(&'a registry::Registered, &'a [GpuTensor]),
+}
+
+fn window(x: &Dual, size: u32, reverse: bool) -> Result<Dual> {
+    let shape = x.0.shape();
+    let stride = shape[2..].iter().product::<usize>() as u32;
+    let p = [
+        x.0.numel() as u32,
+        stride,
+        shape[1] as u32,
+        reverse as u32,
+        size,
+        0,
+        0,
+        0,
+    ];
+    x.map(|v| {
+        let out = v.gpu.allocate(shape)?;
+        v.gpu.record(|enc| {
+            v.gpu.dispatch(
+                enc,
+                &v.gpu.0.nonlinear[5],
+                &p,
+                &[&v.buffer, &out.buffer],
+                grid_128(v.numel().div_ceil(2)),
+            )
+        })?;
+        Ok(out)
+    })
 }
 
 impl<'a> Layer<'a> {
@@ -48,6 +81,10 @@ impl<'a> Layer<'a> {
                 Ok((Dual(y, dy), Self::Conv(c, direction, *relu)))
             }
             Kernel::Dropout(d) => Self::sample(dv, d.sampled(v)?),
+            Kernel::Recurrent(r) => {
+                let (y, tape) = recurrent::Unroll::forward(&r.op, x, dw)?;
+                Ok((y, Self::Recurrent(Box::new(tape))))
+            }
             Kernel::RRelu(r) => Self::sample(dv, r.sampled(v)?),
             Kernel::PRelu(w) => {
                 let y = primal()?;
@@ -58,6 +95,24 @@ impl<'a> Layer<'a> {
                 let ds = v.where_positive(&v.gpu.allocate(&[])?, &dw[0].reshape(&shape)?)?;
                 let dy = v.prelu_input(w, Some(dv))?.add(&v.mul(&ds)?)?;
                 Ok((Dual(y, dy), Self::PRelu(w, ds, shape)))
+            }
+            Kernel::LocalNorm(layer) => {
+                let y = primal()?;
+                let (size, alpha, beta, k) = layer.config();
+                let a = (alpha / size as f64) as f32;
+                let size = size.min(u32::MAX as usize) as u32;
+                let q = -(beta as f32);
+                let s = window(&x.mul(x)?, size, false)?;
+                let norm = Dual(s.0.affine(a, k as f32)?, s.1.scale(a)?);
+                let power = |e: f32| -> Result<Dual> {
+                    Ok(Dual(norm.0.powf(e)?, norm.0.powf_vjp(e, &norm.1)?))
+                };
+                let factor = power(q)?;
+                let d = x.product_tangent(&factor)?;
+                Ok((
+                    Dual(y, d),
+                    Self::LocalNorm(size, 2. * a * q, factor, Box::new(power(q - 1.)?)),
+                ))
             }
             Kernel::Pool(k, s, p, include) => {
                 let mut config = nn::PoolConfig::new(*k);
@@ -85,7 +140,7 @@ impl<'a> Layer<'a> {
             }
             Kernel::Rearrange(op) => Ok((x.map(|t| op.forward(t))?, Self::Rearrange(op))),
             Kernel::BatchNorm(layer) => {
-                let (y, tape) = batch::Batch::forward(layer, x, dw)?;
+                let (y, tape) = batch::Batch::forward(layer, x, dw, None)?;
                 Ok((y, Self::Batch(tape)))
             }
             Kernel::Norm(..) | Kernel::ChannelNorm(_) => {
@@ -93,6 +148,14 @@ impl<'a> Layer<'a> {
                 let y = primal()?;
                 let (dy, stats) = Norm::forward(layer, x, dw)?;
                 Ok((Dual(y, dy), Self::Norm(Box::new(stats))))
+            }
+            Kernel::Spikes(..) | Kernel::Temporal(_) | Kernel::Registered(_)
+                if let Some(op) = Operation::from_layer(layer, dw, &v.gpu)? =>
+            {
+                let [out, t] = op
+                    .apply([v, dv], None, None, None, crate::spikes::Capture::None)?
+                    .value;
+                Ok((Dual(out, t), Self::Spike(op)))
             }
             Kernel::Registered(r) => {
                 let y = r.forward(v)?;
@@ -102,6 +165,34 @@ impl<'a> Layer<'a> {
             Kernel::Resample(l) => Ok((x.map(|v| layer.run(v))?, Self::Resample(l))),
             _ => Err(invalid("unsupported GPU layer in graph HVP")),
         }
+    }
+    /// A retained tape owns one independent draw per graph node and call.
+    /// Reconstruct only the derivative from these handles. The primal and
+    /// running statistics must be left unchanged, even on a failed HVP.
+    pub(super) fn replay(
+        layer: &'a Kernel<'_>,
+        x: &Dual,
+        y: &GpuTensor,
+        dw: &'a [GpuTensor],
+    ) -> Result<Option<(Dual, Self)>> {
+        let saved = match layer {
+            Kernel::Dropout(d) => Self::sample(&x.1, (y.clone(), d.retained_slope(&x.0)?))?,
+            Kernel::RRelu(r) => Self::sample(&x.1, (y.clone(), r.retained_slope(&x.0)?))?,
+            Kernel::PoolNd(op) if op.is_fractional() => {
+                let dy = op.jvp(&x.0, &x.1)?;
+                (Dual(y.clone(), dy), Self::Pool(op.clone()))
+            }
+            Kernel::BatchNorm(layer) => {
+                let (value, tape) = batch::Batch::forward(layer, x, dw, Some(y))?;
+                (value, Self::Batch(tape))
+            }
+            Kernel::ChannelNorm(_) => {
+                let (dy, stats) = Norm::forward(layer, x, dw)?;
+                (Dual(y.clone(), dy), Self::Norm(Box::new(stats)))
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(saved))
     }
     fn sample(dx: &GpuTensor, (y, s): (GpuTensor, GpuTensor)) -> Result<(Dual, Self)> {
         Ok((Dual(y, dx.mul(&s)?), Self::Sample(s)))
@@ -149,6 +240,7 @@ impl<'a> Layer<'a> {
                 Ok(Dual(base.unwrap(), dx.unwrap().add(&cross_x.unwrap())?))
             }
             Self::Sample(s) => g.map(|t| t.mul(&s)),
+            Self::Recurrent(tape) => tape.backward(g, &mut weight),
             Self::PRelu(w, ds, shape) => {
                 let d = v.where_positive(&v.gpu.allocate(&[])?, &x.product_tangent(&g)?)?;
                 weight(0, d.fold_to(&shape)?.reshape(w.shape())?)?;
@@ -157,13 +249,17 @@ impl<'a> Layer<'a> {
                     v.prelu_input(w, Some(&g.1))?.add(&ds.mul(&g.0)?)?,
                 ))
             }
+            Self::LocalNorm(size, c, factor, lower) => {
+                let cross = window(&g.mul(x)?.mul(&lower)?, size, true)?;
+                g.mul(&factor)?.add(&x.mul(&cross)?.scale(c)?)
+            }
             Self::Pool(op) => {
                 let primal = if op.is_fractional() {
                     op.clone().run(&v.gpu, v, Some(&g.0))?
                 } else {
                     op.run(&v.gpu, v, Some(&g.0))?
                 };
-                Ok(Dual(primal, op.run(&v.gpu, v, Some(&g.1))?))
+                Ok(Dual(primal, op.reverse_tangent(v, dv, &y.1, &g.0, &g.1)?))
             }
             Self::Rearrange(op) => g.map(|t| op.reverse(v, t)),
             Self::Bilinear(w, dw) => {
@@ -190,6 +286,20 @@ impl<'a> Layer<'a> {
             }
             Self::Norm(stats) => stats.backward(g, weight),
             Self::Batch(tape) => tape.backward(x, g, weight),
+            Self::Spike(op) => {
+                let pass = op.apply(
+                    [v, dv],
+                    None,
+                    Some([&g.0, &g.1]),
+                    None,
+                    crate::spikes::Capture::None,
+                )?;
+                for (i, p) in pass.products.into_iter().enumerate() {
+                    weight(i, p)?;
+                }
+                let [dx, dt] = pass.value;
+                Ok(Dual(dx, dt))
+            }
             Self::Registered(r, dw) => {
                 let (base, _) = r.backward(v, &y.0, &g.0)?;
                 let (dx, grads) = r.backward(v, &y.0, &g.1)?;

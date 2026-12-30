@@ -1,5 +1,6 @@
 use super::super::Surrogate;
 use super::*;
+use crate::snn::layer::SequenceSteps;
 mod dhs;
 mod formers;
 pub use dhs::{DgsControl, DgsDirection, FixedSpikeDhs, SpikeDhs, SpikeDhsConfig, SpikeDhsGraph};
@@ -10,16 +11,16 @@ pub use snas::{SnasCellConfig, SnasNetConfig};
 #[derive(Debug)]
 struct Input {
     channels: usize,
-    steps: usize,
+    steps: SequenceSteps,
     size: Option<[usize; 2]>,
 }
 impl Module for Input {
     fn forward_graph(&self) -> Result<Option<nn::ForwardGraph<'_>>> {
         nn::ForwardGraph::build(|g, x| {
-            let x = g.ensure_sequence(x, 4, self.steps)?;
+            let x = g.ensure_sequence(x, 4, self.steps.get())?;
             let x = g.expect_dim(x, 2, self.channels, Some(self.channels))?;
             if let Some([h, w]) = self.size {
-                let x = g.expect_dim(x, 1, self.steps, Some(self.steps))?;
+                let x = g.expect_dim(x, 1, self.steps.get(), Some(self.steps.get()))?;
                 let x = g.expect_dim(x, 3, h, Some(h))?;
                 g.expect_dim(x, 4, w, Some(w))
             } else {
@@ -31,7 +32,7 @@ impl Module for Input {
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let x = if x.ndim() == 4 {
-            static_frames(x, self.steps)?
+            static_frames(x, self.steps.get())?
         } else {
             x.clone()
         };
@@ -42,7 +43,7 @@ impl Module for Input {
             || !x.dtype().is_floating()
             || self
                 .size
-                .is_some_and(|hw| dims[3..] != hw || dims[1] != self.steps)
+                .is_some_and(|hw| dims[3..] != hw || dims[1] != self.steps.get())
         {
             return Err(Error::InvalidShape("vision input must match configured [batch,time,channels,height,width] or [batch,channels,height,width]".into()));
         }
@@ -61,7 +62,7 @@ fn input(channels: usize, steps: usize, size: Option<[usize; 2]>) -> Result<Sequ
         "input",
         Input {
             channels,
-            steps,
+            steps: SequenceSteps::new(steps)?,
             size,
         },
     )
@@ -82,8 +83,8 @@ enum Path {
     Driven,
 }
 #[derive(Debug)]
-struct Branch {
-    layers: Sequential,
+pub(super) struct Branch {
+    pub(super) layers: Sequential,
     path: Path,
 }
 impl Branch {
@@ -153,7 +154,7 @@ impl Branch {
             Path::Snas(config, channels, ref unroll) => {
                 if unroll
                     .as_ref()
-                    .is_some_and(|f| x.shape().get(1) != Some(&f.steps))
+                    .is_some_and(|f| x.shape().get(1) != Some(&f.steps.get()))
                 {
                     return Err(invalid());
                 }

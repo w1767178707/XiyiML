@@ -62,6 +62,7 @@ impl ForwardGraph<'_> {
             }
             if let GraphOp::Attention { value, .. }
             | GraphOp::MaskedAttention { value, .. }
+            | GraphOp::ConfiguredAttention { value, .. }
             | GraphOp::WherePositive { otherwise: value }
             | GraphOp::Mamba3Angles { prior: Some(value) }
             | GraphOp::Mamba3Coefficients { trap: value } = op

@@ -125,6 +125,7 @@ impl HhPlan {
         );
         let mut model = Accelerated {
             cache: self.0.take(),
+            mode_override: None,
             gpu: gpu.clone(),
             source: layer,
             plan: Plan::Chain(vec![op]),

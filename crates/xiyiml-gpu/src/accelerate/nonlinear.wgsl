@@ -101,3 +101,17 @@ fn local_grad(@builtin(global_invocation_id) id:vec3u) {
     }
     dst[i]=dy[i]/pow(scale[i],p.beta)-2.*p.alpha*p.beta*x[i]*sum;
 }
+
+// The transpose of an even channel window exchanges its left and right radii.
+@compute @workgroup_size(256)
+fn channel_sum(@builtin(global_invocation_id) id:vec3u) {
+    let i=offset(id);
+    if i>=p.n {return;}
+    let c=(i/p.stride)%p.width;
+    let base=i-c*p.stride;
+    let left=select(p.window/2u,(p.window-1u)/2u,p.reverse!=0u);
+    let end=c+min(p.width-c,p.window-left);
+    var value=0.;
+    for(var j=c-min(c,left);j<end;j++){value+=x[base+j*p.stride];}
+    norm_out[i]=value;
+}

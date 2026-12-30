@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "xiyiml"
-version = "0.1.6-alpha"
+version = "0.1.7-alpha"
 edition = "2024"
 rust-version = "1.100"
 description = "希夷（XiyiML）是一套使用安全 Rust 构建的人工智能研究框架。"
@@ -22,6 +22,9 @@ include = [
     "/examples/cpu_operators.rs",
     "/examples/regression.rs",
     "/examples/spiking_classifier.rs",
+    "/examples/snn_export_nir.rs",
+    "/examples/snn_language.rs",
+    "/examples/snn_language/common.rs",
     "/examples/spiking_events.rs",
     "/examples/mamba3.rs",
     "/examples/real_*.rs",
@@ -42,20 +45,24 @@ include = [
     "/docs/graph-exchange.md",
     "/docs/gpu-decode.md",
     "/docs/gpu-resume.md",
+    "/docs/gpu-precision.md",
+    "/docs/gpu-packed-ops.md",
+    "/docs/gpu-optimizers.md",
     "/docs/portable-training.md",
-    "/docs/snn-gpu-graphs.md",
     "/docs/ann-operators.md",
     "/docs/testing.md",
-    "/docs/snn.md",
+    "/docs/snn*.md",
     "/docs/mamba3.md",
-    "/docs/snn-conversion.md",
-    "/docs/snn-events.md",
-    "/docs/snn-stats.md",
     "/tests/**",
     "/tools/generate_*.py",
+    "/tools/snn_bridge.py",
+    "/tools/snn_hardware.py",
+    "/tools/test_snn_hardware.py",
     "/tools/audit_ann_operators.py",
     "/tools/check_graph_interop.py",
     "/tools/xiyi_graph.py",
+    "/tools/xiyi_onnx.py",
+    "/tools/check_onnx_*.py",
     "/tools/verify_api_contracts.py",
     "/packaging/export_pytorch_dataset.py",
     "/packaging/prepare_data.py",
@@ -68,9 +75,9 @@ include = [
 ]
 
 [dependencies]
-xiyiml-cpu-ann = { path = "crates/xiyiml-cpu-ann", version = "=0.1.6-alpha" }
-xiyiml-cpu-snn = { path = "crates/xiyiml-cpu-snn", version = "=0.1.6-alpha" }
-xiyiml-datasets = { path = "crates/xiyiml-datasets", version = "=0.1.6-alpha" }
+xiyiml-cpu-ann = { path = "crates/xiyiml-cpu-ann", version = "=0.1.7-alpha" }
+xiyiml-cpu-snn = { path = "crates/xiyiml-cpu-snn", version = "=0.1.7-alpha" }
+xiyiml-datasets = { path = "crates/xiyiml-datasets", version = "=0.1.7-alpha" }
 
 [lints.rust]
 unsafe_code = "forbid"

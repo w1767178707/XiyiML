@@ -287,7 +287,10 @@ fn criterion_buffers_optimizer_checkpoint_and_amp_are_composable() -> Result<()>
     assert_eq!(optimizer.state_dict(), resumed_optimizer.state_dict());
     assert_eq!(model.linear.weight.data(), resumed.linear.weight.data());
     let invalid = state;
-    invalid.get("weight").unwrap().assign(&[-1., 1., 1., 1.])?;
+    invalid
+        .get("weight")
+        .unwrap()
+        .assign(&[f64::NAN, 1., 1., 1.])?;
     let previous = model.linear.weight.data();
     assert!(model.load_state_dict(&invalid).is_err());
     assert_eq!(model.linear.weight.data(), previous);
@@ -335,8 +338,9 @@ fn loss_rejects_invalid_configuration_and_handles_empty_sum_and_noncontiguous_in
             None,
             &empty_y,
             &opts(Some(1), true, Reduction::Mean)
-        )
-        .is_err()
+        )?
+        .item()?
+        .is_nan()
     );
     let all_ignored = Tensor::from_i64(vec![-100; 2], vec![2])?;
     assert!(
@@ -346,8 +350,9 @@ fn loss_rejects_invalid_configuration_and_handles_empty_sum_and_noncontiguous_in
             None,
             &all_ignored,
             &opts(Some(1), true, Reduction::Mean)
-        )
-        .is_err()
+        )?
+        .item()?
+        .is_nan()
     );
     let strided = x.transpose(0, 1)?.contiguous().transpose(0, 1)?;
     close(
@@ -418,5 +423,101 @@ fn recomputed_chunks_reduce_retained_logical_tensor_storage_with_equal_gradients
         chunk_memory.peak_live_bytes < dense_memory.peak_live_bytes,
         "chunk {chunk_memory:?}, dense {dense_memory:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn singular_class_means_signed_weights_and_bce_curvature_match_torch() -> Result<()> {
+    let refs = fixtures();
+    let check = |name: &str, actual: &[f64]| {
+        let expected = &refs[name];
+        assert_eq!(actual.len(), expected.len());
+        for (&a, &b) in actual.iter().zip(expected) {
+            assert!(
+                a == b
+                    || (a.is_nan() && b.is_nan())
+                    || (b.is_finite() && (a - b).abs() <= 1e-11 * (1. + b.abs())),
+                "{name} {a} != {b}"
+            );
+        }
+    };
+    for (i, (weights, labels)) in [
+        ([1., 2.], [-100, -100]),
+        ([0., 1.], [0, -100]),
+        ([-2., 0.5], [0, 1]),
+        ([1., -1.], [0, 1]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = Tensor::parameter(vec![1., -2., 3., 5.], [2, 2])?;
+        let w = Tensor::new(vec![1., 0., 0., 1.], [2, 2])?;
+        let targets = Tensor::from_i64(labels.iter().map(|&i| i as i64).collect(), [2])?;
+        let mut options = CrossEntropyOptions {
+            weight: Some(weights.to_vec()),
+            ..Default::default()
+        };
+        let nll = loss::nll_loss(&x, &labels, &options)?;
+        options.label_smoothing = 0.1;
+        let ce = loss::cross_entropy_with_options(&x, &labels, &options)?;
+        let linear = loss::linear_cross_entropy(
+            &x,
+            &w,
+            None,
+            &targets,
+            &LinearCrossEntropyOptions {
+                loss: options,
+                chunk_size: Some(1),
+                recompute: true,
+            },
+        )?;
+        for (name, out) in [("ce", ce), ("nll", nll), ("linear", linear)] {
+            check(&format!("edge{i}.{name}"), &out.data());
+            let grad = out.gradients(std::slice::from_ref(&x), None, false)?;
+            check(&format!("edge{i}.{name}.dx"), &grad[0].data());
+        }
+    }
+    for (i, target) in [[2., 1., -0.2, 0.1], [0.; 4]].into_iter().enumerate() {
+        let x = Tensor::parameter(vec![1., -2., 3., 5.], [2, 2])?;
+        let y = Tensor::parameter(target.to_vec(), [2, 2])?;
+        let options = CrossEntropyOptions {
+            weight: Some(vec![1., -1.]),
+            label_smoothing: 0.1,
+            ..Default::default()
+        };
+        let w = Tensor::new(vec![1., 0., 0., 1.], [2, 2])?;
+        let ce = loss::cross_entropy_soft_targets(&x, &y, &options)?;
+        let linear = loss::linear_cross_entropy(
+            &x,
+            &w,
+            None,
+            &y,
+            &LinearCrossEntropyOptions {
+                loss: options,
+                chunk_size: Some(1),
+                recompute: true,
+            },
+        )?;
+        let params = [x, y];
+        for (name, out) in [("ce", ce), ("linear", linear)] {
+            check(&format!("raw{i}.{name}"), &out.data());
+            let grad = out.gradients(&params, None, true)?;
+            let dot = grad[0].square()?.sum()?.add(&grad[1].square()?.sum()?)?;
+            let hvps = dot.gradients(&params, None, false)?;
+            for (j, g) in grad.iter().chain(&hvps).enumerate() {
+                check(&format!("raw{i}.{name}.{j}"), &g.data());
+            }
+        }
+    }
+    let x = Tensor::parameter(vec![0., 1e-15, 0.2, 0.9, 1.], [5])?;
+    let y = Tensor::parameter(vec![0.4; 5], [5])?;
+    let out = loss::binary_cross_entropy(&x, &y, None, Reduction::Sum)?;
+    let params = [x, y];
+    let first = out.gradients(&params, None, true)?;
+    check("bce.dx", &first[0].data());
+    check("bce.dy", &first[1].data());
+    let second = first[0].sum()?.gradients(&params, None, false)?;
+    check("bce.h0", &second[0].data());
+    check("bce.h1", &second[1].data());
     Ok(())
 }

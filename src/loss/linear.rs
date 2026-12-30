@@ -108,9 +108,11 @@ fn raw_loss(logits: &Tensor, targets: &Tensor, options: &CrossEntropyOptions) ->
 ///
 /// Input is `[F]` or `[N,F]`; weight is `[C,spatial...,F]`, bias (if present)
 /// is `[C,spatial...]`. I64 targets omit C; floating probability targets match
-/// logits and may require gradients. All floating inputs/parameters must have
-/// matching dtype. Positive spatial axes are supported. Mean with no valid
-/// target weight is an error, following this crate's classification convention.
+/// logits and may require gradients. Soft labels are consumed as supplied,
+/// so invalid probabilities can yield misleading losses and gradients.
+/// All floating inputs/parameters must have
+/// matching dtype. Positive spatial axes are supported. An all-ignored mean
+/// returns NaN with zero gradients, matching PyTorch.
 ///
 /// Recomputed chunks bound retained logits to a chunk, but do not promise a
 /// fused kernel, constant total memory or identical native reduction rounding.
@@ -161,6 +163,7 @@ pub fn linear_cross_entropy(
         ));
     }
     let weights = class_weights(weight_shape[0], &options.loss)?;
+    let mut valid_labels = 0usize;
     let denominator = if indexed {
         let mut denominator = 0.0;
         for label in targets.data_i64()? {
@@ -174,37 +177,16 @@ pub fn linear_cross_entropy(
                     "linear CE class label out of range".into(),
                 ));
             }
+            valid_labels += 1;
             denominator += weights[label as usize];
         }
         denominator
     } else {
-        let values = targets.data();
-        for row in 0..batch {
-            for p in 0..spatial {
-                let probabilities =
-                    (0..weight_shape[0]).map(|c| values[(row * weight_shape[0] + c) * spatial + p]);
-                let mut mass = 0.0;
-                for value in probabilities {
-                    if value < 0.0 {
-                        return Err(Error::InvalidArgument(
-                            "probability targets must be nonnegative".into(),
-                        ));
-                    }
-                    mass += value;
-                }
-                if (mass - 1.0).abs() > 1e-6 {
-                    return Err(Error::InvalidArgument(
-                        "probability targets must sum to one along C".into(),
-                    ));
-                }
-            }
-        }
         (batch * spatial) as f64
     };
-    if options.loss.reduction == Reduction::Mean && (!denominator.is_finite() || denominator <= 0.0)
-    {
+    if options.loss.reduction == Reduction::Mean && !denominator.is_finite() {
         return Err(Error::InvalidArgument(
-            "mean linear CE has zero or nonfinite target weight".into(),
+            "mean linear CE has nonfinite target weight".into(),
         ));
     }
     if options.loss.reduction == Reduction::BatchMean && batch == 0 {
@@ -225,6 +207,28 @@ pub fn linear_cross_entropy(
     let units = weight.numel() / weight_shape[weight_shape.len() - 1];
     let weight = weight.reshape(&[units, weight_shape[weight_shape.len() - 1]])?;
     let bias = bias.map(|b| b.reshape(&[units])).transpose()?;
+    // A zero normalizer with active labels needs the native hard and
+    // smoothing reductions separately, including their NaN/Inf gradients.
+    if indexed
+        && valid_labels != 0
+        && denominator == 0.
+        && options.loss.reduction == Reduction::Mean
+    {
+        let mut shape = vec![batch];
+        shape.extend_from_slice(output_shape);
+        let logits = func::linear(&input, &weight, bias.as_ref())?.reshape(&shape)?;
+        let logits = if matches!(logits.dtype(), DType::F16 | DType::BF16) {
+            logits.to_dtype(DType::F32)?
+        } else {
+            logits
+        };
+        let labels = targets
+            .data_i64()?
+            .into_iter()
+            .map(|i| i as isize)
+            .collect::<Vec<_>>();
+        return super::cross_entropy_with_options(&logits, &labels, &options.loss);
+    }
     let step = options.chunk_size.unwrap_or(batch.max(1));
     let mut start = 0;
     let mut pieces = Vec::new();
@@ -271,6 +275,7 @@ pub fn linear_cross_entropy(
         .reduce(|a, b| a.add(&b).expect("equal scalar dtype"))
         .expect("one chunk even for empty input");
     match options.loss.reduction {
+        Reduction::Mean if denominator == 0. => super::scale_seed(value, f64::NAN, 0.),
         Reduction::Mean => value.scale(1.0 / denominator),
         Reduction::BatchMean => value.scale(1.0 / batch as f64),
         _ => Ok(value),

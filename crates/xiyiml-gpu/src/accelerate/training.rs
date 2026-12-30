@@ -9,16 +9,25 @@ impl GpuTensor {
         let classes = target.classes;
         // Only the reduction kernel needs a matrix. Preserve all output axes
         // for target validation, cached batches and the layer's pullback.
-        let [batch, features] = if classes {
-            self.matrix()?
+        let [batch, features, stride] = if classes {
+            let axis = usize::from(self.shape.len() > 1);
+            let width = *self
+                .shape
+                .get(axis)
+                .ok_or_else(|| invalid("cross entropy needs a class axis"))?;
+            [
+                self.numel() / width,
+                width,
+                self.shape[axis + 1..].iter().product(),
+            ]
         } else {
             let batch = self.shape().first().copied().unwrap_or(1);
-            [batch, self.numel() / batch]
+            [batch, self.numel() / batch, 1]
         };
         let labels = target.bind(gpu, batch, features, self.shape())?;
         let (loss, grad, objective) = self
             .reshape(&[batch, features])?
-            .prepare_objective(labels, classes)?;
+            .prepare_objective(labels, classes, stride)?;
         gpu.record(|enc| {
             enc.compute(&objective);
             Ok((loss, grad.reshape(self.shape())?))
@@ -44,9 +53,9 @@ impl GpuTensor {
         })
     }
 
-    pub(super) fn spike_layout(&self, mode: StepMode, to_time_major: bool) -> Result<Self> {
+    pub(crate) fn spike_layout(&self, mode: StepMode, to_time_major: bool) -> Result<Self> {
         let rank = self.shape.len();
-        if rank < 2 {
+        if rank < 2 && mode != StepMode::Single {
             return Err(Error::InvalidShape(
                 "spiking layer needs time and batch axes".into(),
             ));
@@ -60,7 +69,9 @@ impl GpuTensor {
             ),
             StepMode::TimeLast => self.permute(&(1..rank).chain([0]).collect::<Vec<_>>()),
             StepMode::TimeMajor => Ok(self.clone()),
-            StepMode::Single => Err(invalid("single-step state requires an explicit GpuNeuron")),
+            StepMode::Single if to_time_major => self.as_single_frame(),
+            StepMode::Single if self.shape.first() == Some(&1) => self.reshape(&self.shape[1..]),
+            StepMode::Single => Err(invalid("single-step output requires exactly one time step")),
         }
     }
 }
@@ -217,7 +228,15 @@ impl Kernel<'_> {
                 if train(1)
                     && let Some(b) = bias
                 {
-                    step.apply(1, b, &dy)?;
+                    if let Some(rounding) = gpu.rounded_operands() {
+                        let db = dy
+                            .round_precision(rounding)?
+                            .sum_dim(0, false)?
+                            .round_precision(rounding)?;
+                        step.apply(1, b, &db)?;
+                    } else {
+                        step.apply(1, b, &dy)?;
+                    }
                 }
                 return Ok(dx);
             }
@@ -479,7 +498,9 @@ impl Accelerated<'_> {
     }
     /// Mean cross entropy and one SGD step on the model snapshot.
     pub fn train_batch(&mut self, x: &Tensor, labels: &[usize], lr: f32) -> Result<f64> {
-        if let Plan::Mlp { model, layers } = &mut self.plan {
+        if let Plan::Mlp { model, layers } = &mut self.plan
+            && x.ndim() == 2
+        {
             model.sync_flags(layers);
             return model.train_batch(x, labels, lr);
         }
@@ -513,7 +534,9 @@ impl Accelerated<'_> {
         count: usize,
     ) -> Result<GpuTensor> {
         self.gpu.bytes(&[count])?;
-        if let Plan::Mlp { model, layers } = &mut self.plan {
+        if let Plan::Mlp { model, layers } = &mut self.plan
+            && input.shape.len() == 2
+        {
             model.sync_flags(layers);
             return model.repeat_updates(input, target, opt, count);
         }
@@ -532,7 +555,9 @@ impl Accelerated<'_> {
         target: Target<'_>,
         opt: Update<'_>,
     ) -> Result<GpuTensor> {
-        if let Plan::Mlp { model, layers } = &mut self.plan {
+        if let Plan::Mlp { model, layers } = &mut self.plan
+            && input.shape.len() == 2
+        {
             model.sync_flags(layers);
             return model.step_with(input, target, opt);
         }
@@ -553,7 +578,9 @@ impl Accelerated<'_> {
         opt: Update<'_>,
         gather: impl FnOnce(&GpuTensor, &GpuTensor, [usize; 2]) -> Result<Dispatch>,
     ) -> Result<(Program, GpuTensor)> {
-        if let Plan::Mlp { model, layers } = &mut self.plan {
+        if let Plan::Mlp { model, layers } = &mut self.plan
+            && input.shape.len() == 2
+        {
             model.sync_flags(layers);
             return model.bind_batch(input, classes, opt, gather);
         }
@@ -568,12 +595,30 @@ impl Accelerated<'_> {
         resident: Option<Target<'_>>,
         run: impl FnOnce(&cache::Execution) -> Result<R>,
     ) -> Result<R> {
+        self.gpu.check(input)?;
         let (ops, routing) = match &mut self.plan {
-            Plan::Mlp { .. } => unreachable!(),
+            // The dedicated MLP plan is matrix-only. Retain every output
+            // axis for higher-rank linear stacks via the existing graph VJP.
+            Plan::Mlp { .. } => {
+                return self.with_routing(|route, ops, params| {
+                    let key = cache::UpdateKey {
+                        optimizer: opt.key(),
+                        classes,
+                        trainable: params.iter().flatten().map(Tensor::requires_grad).collect(),
+                    };
+                    let plan = self.cache.get(
+                        input,
+                        Some(key),
+                        resident.is_some(),
+                        resident,
+                        |x, target| route.train(&mut ops.to_vec(), params, x, target, opt, None),
+                    )?;
+                    run(&plan)
+                });
+            }
             Plan::Chain(ops) => (ops, None),
             Plan::Graph(ops, route) => (ops, Some(route)),
         };
-        self.gpu.check(input)?;
         let first = first_trainable(ops, &self.params)?
             .ok_or_else(|| invalid("no trainable parameters"))?;
         let key = cache::UpdateKey {
@@ -631,6 +676,27 @@ impl Accelerated<'_> {
         run(&plan)
     }
 
+    pub(super) fn sync_random_sources(&self) -> Result<()> {
+        let ops = match &self.plan {
+            Plan::Mlp { .. } => return Ok(()),
+            Plan::Chain(ops) | Plan::Graph(ops, _) => ops,
+        };
+        for op in ops {
+            if let Kernel::PoolNd(layer) = op {
+                layer.sync_rng(&self.gpu)?;
+            } else if let Kernel::RRelu(layer) = op {
+                layer.sync_rng(&self.gpu)?;
+            } else if let Kernel::Dropout(layer) = op {
+                layer.sync_rng(&self.gpu)?;
+            } else if let Kernel::Coding(layer) = op {
+                layer.sync_rng(&self.gpu)?;
+            } else if let Kernel::Recurrent(layer) = op {
+                layer.op.sync_rng(layer.source)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copy validated parameters, running statistics and fractional pooling RNGs back to the model.
     pub fn sync_to_cpu(&self) -> Result<()> {
         let ops = match &self.plan {
@@ -661,15 +727,7 @@ impl Accelerated<'_> {
                 *copy = batch_norm::decode_count(copy)?;
             }
         }
-        for op in ops {
-            if let Kernel::PoolNd(layer) = op {
-                layer.sync_rng(&self.gpu)?;
-            } else if let Kernel::RRelu(layer) = op {
-                layer.sync_rng(&self.gpu)?;
-            } else if let Kernel::Dropout(layer) = op {
-                layer.sync_rng(&self.gpu)?;
-            }
-        }
+        self.sync_random_sources()?;
         for (dst, src) in dst.into_iter().zip(&copies) {
             dst.assign_tensor(src)?;
         }

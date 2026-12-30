@@ -1,6 +1,12 @@
 //! Pure tensor step functions with explicit or managed recurrent state.
+mod portable;
 use super::{SpikingCell, functional::chunk_forward, layer::FeedbackCell, storage_scalar};
+pub use crate::flex_callback;
 use crate::{DType, Error, Result, Tensor, func::FunctionalState, is_grad_enabled, nn::Module};
+pub use portable::{
+    Expression, FlexExpression, FlexProgram, FlexTensor, FlexValue, PortableFlex, TensorPredicate,
+    TensorSymbol, flex_if, flex_read, flex_repeat, flex_while, flex_write,
+};
 use std::{array, cell::RefCell, fmt};
 
 fn invalid(message: &str) -> Error {
@@ -366,6 +372,9 @@ impl<const N: usize, const P: usize, const I: usize, const O: usize> SpikingCell
     }
     fn stream_step(&self, x: &Tensor) -> Result<Tensor> {
         self.single_step(x)
+    }
+    fn stream_sequence(&self, x: &Tensor) -> Result<Tensor> {
+        self.multi_step(x)
     }
     fn forward_sequence(&self, x: &Tensor, state: Option<&FunctionalState<'_>>) -> Result<Tensor> {
         if x.ndim() < 2 + usize::from(I > 1) {

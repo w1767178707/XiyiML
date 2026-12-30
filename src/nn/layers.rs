@@ -474,50 +474,60 @@ pub struct Embedding {
     vocabulary_size: usize,
     embedding_dim: usize,
     padding_idx: Option<usize>,
+    pretrained: bool,
     max_norm: Option<f64>,
     norm_type: f64,
     scale_grad_by_freq: bool,
 }
 impl Embedding {
     pub fn new(vocabulary_size: usize, embedding_dim: usize, rng: &mut Rng) -> Result<Self> {
-        if vocabulary_size == 0 || embedding_dim == 0 {
-            return Err(Error::InvalidArgument(
-                "embedding dimensions must be positive".into(),
-            ));
-        }
         let count = checked_elements(&[vocabulary_size, embedding_dim])?;
         let weight = Tensor::parameter(
             (0..count).map(|_| rng.normal()).collect(),
             vec![vocabulary_size, embedding_dim],
         )?;
+        let mut table = Self::from_pretrained(weight, false)?;
+        table.pretrained = false;
+        Ok(table)
+    }
+
+    /// Share a floating leaf matrix. With pretrained weights padding excludes
+    /// a row from gradients while preserving its supplied value.
+    pub fn from_pretrained(weight: Tensor, freeze: bool) -> Result<Self> {
+        let shape = weight.shape();
+        if shape.len() != 2 || !weight.dtype().is_floating() || !weight.is_leaf() {
+            return Err(Error::InvalidArgument(
+                "pretrained embedding needs a floating leaf matrix".into(),
+            ));
+        }
+        weight.set_requires_grad(!freeze)?;
         Ok(Self {
             weight,
-            vocabulary_size,
-            embedding_dim,
+            vocabulary_size: shape[0],
+            embedding_dim: shape[1],
             padding_idx: None,
+            pretrained: true,
             max_norm: None,
             norm_type: 2.0,
             scale_grad_by_freq: false,
         })
     }
-    pub fn padding_idx(mut self, index: usize) -> Result<Self> {
-        if index >= self.vocabulary_size {
-            return Err(Error::InvalidArgument(
-                "embedding padding index outside vocabulary".into(),
-            ));
+    pub fn padding_idx(mut self, index: impl TryInto<isize>) -> Result<Self> {
+        let index = index
+            .try_into()
+            .map_err(|_| Error::InvalidArgument("invalid padding index".into()))?;
+        let index = super::functional_layers::embedding_padding(index, self.vocabulary_size)?;
+        if !self.pretrained {
+            self.weight
+                .detach()
+                .narrow(0, index, 1)?
+                .assign(&vec![0.; self.embedding_dim])?;
         }
-        let mut data = self.weight.data();
-        data[index * self.embedding_dim..(index + 1) * self.embedding_dim].fill(0.0);
-        self.weight.assign(&data)?;
         self.padding_idx = Some(index);
         Ok(self)
     }
     pub fn max_norm(mut self, norm: f64, p: f64) -> Result<Self> {
-        if !norm.is_finite() || norm <= 0.0 || !p.is_finite() || p <= 0.0 {
-            return Err(Error::InvalidArgument(
-                "embedding norm and p must be finite positive".into(),
-            ));
-        }
+        super::functional_layers::validate_embedding_norm(norm, p)?;
         self.max_norm = Some(norm);
         self.norm_type = p;
         Ok(self)
@@ -540,73 +550,36 @@ impl Embedding {
 
     /// Lookup explicit integer indices without a floating-point conversion.
     pub fn lookup(&self, indices: &[usize]) -> Result<Tensor> {
-        if indices.iter().any(|&i| i >= self.vocabulary_size) {
-            return Err(Error::InvalidArgument(
-                "embedding token outside vocabulary".into(),
-            ));
-        }
-        if let Some(max_norm) = self.max_norm {
-            let mut data = self.weight.data();
-            let mut changed = false;
-            for &index in indices {
-                let row = &mut data[index * self.embedding_dim..(index + 1) * self.embedding_dim];
-                let norm = row
-                    .iter()
-                    .map(|x| x.abs().powf(self.norm_type))
-                    .sum::<f64>()
-                    .powf(1.0 / self.norm_type);
-                if norm > max_norm {
-                    let scale = max_norm / (norm + 1e-7);
-                    for x in row {
-                        *x *= scale;
-                    }
-                    changed = true;
-                }
-            }
-            if changed {
-                self.weight.assign(&data)?;
-            }
-        }
-        if self.padding_idx.is_none() && !self.scale_grad_by_freq {
-            return self.weight.gather_rows(indices);
-        }
-        let data = self.weight.data();
-        let dim = self.embedding_dim;
-        let mut counts = vec![0usize; self.vocabulary_size];
-        for &i in indices {
-            counts[i] += 1;
-        }
-        let output = indices
-            .iter()
-            .flat_map(|&i| data[i * dim..(i + 1) * dim].iter().copied())
-            .collect();
-        let indices = indices.to_vec();
-        let padding = self.padding_idx;
-        let scale = self.scale_grad_by_freq;
-        Tensor::operation(
-            output,
-            vec![indices.len(), dim],
-            vec![self.weight.clone()],
-            move |g| {
-                let mut dw = vec![0.0; data.len()];
-                for (row, &i) in indices.iter().enumerate() {
-                    if Some(i) == padding {
-                        continue;
-                    }
-                    let divisor = if scale { counts[i] as f64 } else { 1.0 };
-                    for j in 0..dim {
-                        dw[i * dim + j] += g[row * dim + j] / divisor;
-                    }
-                }
-                Ok(vec![dw])
-            },
+        self.validate_table()?;
+        super::functional_layers::embedding_lookup(
+            indices,
+            &self.weight,
+            self.padding_idx,
+            self.scale_grad_by_freq,
+            self.norm_limit(),
         )
+    }
+
+    fn validate_table(&self) -> Result<()> {
+        if self.weight.shape() != [self.vocabulary_size, self.embedding_dim] {
+            return Err(Error::InvalidShape("embedding weight shape changed".into()));
+        }
+        Ok(())
     }
 }
 impl Module for Embedding {
-    /// For composition, accepts a tensor of finite nonnegative integral token IDs.
-    /// Token inputs are discrete and have no gradients; use `lookup` for integer IDs.
+    /// I64 IDs are read exactly. Integral floating inputs remain supported
+    /// for compatibility with existing model pipelines.
     fn forward(&self, input: &Tensor) -> Result<Tensor> {
+        self.validate_table()?;
+        if input.dtype() == crate::DType::I64 {
+            return super::functional_layers::embedding_impl(
+                input,
+                &self.weight,
+                self.options(),
+                self.norm_limit(),
+            );
+        }
         if input.requires_grad() {
             return Err(Error::InvalidArgument(
                 "embedding token indices cannot require gradients".into(),
@@ -628,7 +601,20 @@ impl Module for Embedding {
             .collect::<Result<Vec<_>>>()?;
         let mut shape = input.shape();
         shape.push(self.embedding_dim);
+        crate::tensor::elements(&shape)?;
         self.lookup(&indices)?.reshape(&shape)
+    }
+    fn forward_with_state(
+        &self,
+        input: &Tensor,
+        state: &crate::func::FunctionalState<'_>,
+    ) -> Result<Tensor> {
+        if self.max_norm.is_some() {
+            return Err(Error::InvalidArgument(
+                "functional embedding cannot modify max_norm parameters".into(),
+            ));
+        }
+        super::functional_layers::embedding(input, state.get("weight")?, self.options())
     }
     fn parameters(&self) -> Vec<Tensor> {
         vec![self.weight.clone()]

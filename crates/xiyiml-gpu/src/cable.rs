@@ -1,8 +1,9 @@
 //! Implicit voltage updates for branched HH cells and chemical synapses.
 mod parallel;
 mod rank;
+pub(crate) use precision::CableTensor;
 pub use precision::GpuCableTensor64;
-use precision::{CableTensor, UpdateCheck};
+use precision::UpdateCheck;
 /// End-to-end double precision, including state boundaries and gradient reduction.
 pub type GpuHhCable64 = GpuHhCable<GpuCableTensor64>;
 
@@ -26,9 +27,10 @@ mod edit;
 pub use edit::GpuHhTrainer;
 mod conv64;
 mod graph64;
+pub use graph64::{DataParallel64, SpikeGraphDirection64, SpikeGraphGradients64, SpikeGraphTape64};
 mod ops64;
 mod random64;
-pub(crate) use graph64::Model64;
+pub(crate) use graph64::{Model64, Prediction64, SpikeReaders};
 mod higher;
 mod layer64;
 mod precision;
@@ -67,10 +69,7 @@ fn fp(x: f64) -> Result<u32> {
 impl Gpu {
     /// Hardware support for native double-precision HH integration and BPTT.
     pub fn supports_cable_f64(&self) -> bool {
-        self.0
-            .device
-            .features()
-            .contains(wgpu::Features::SHADER_F64)
+        self.supports_f64()
     }
 
     // Compile on first use only, independently of network size and topology.

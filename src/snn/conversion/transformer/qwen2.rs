@@ -1,5 +1,6 @@
 //! Offline layerwise Qwen2 conversion. Weights use the standard causal-LM names.
 mod calibration;
+mod hf;
 
 use super::{invalid, next_id, validate};
 use crate::{
@@ -123,10 +124,15 @@ fn merge(x: &Tensor) -> Result<Tensor> {
     x.transpose(2, 3)?.reshape(&[d[0], d[1], d[3], d[2] * d[4]])
 }
 
-impl Qwen2 {
-    pub fn new(cfg: Qwen2Config, rng: &mut Rng) -> Result<Self> {
+impl Qwen2Config {
+    fn validate(self) -> Result<()> {
+        let cfg = self;
         let d = cfg.hidden_size;
-        if cfg.layers == 0
+        if cfg.vocab_size == 0
+            || cfg.intermediate_size == 0
+            || !cfg.rms_eps.is_finite()
+            || cfg.rms_eps <= 0.
+            || cfg.layers == 0
             || cfg.layers > isize::MAX as usize / size_of::<Layer>()
             || d == 0
             || cfg.heads == 0
@@ -137,8 +143,18 @@ impl Qwen2 {
             || !cfg.rope_theta.is_finite()
             || cfg.rope_theta <= 0.
         {
-            return Err(invalid("invalid Qwen2 dimensions or RoPE base"));
+            return Err(invalid(
+                "invalid Qwen2 dimensions, RMS epsilon or RoPE base",
+            ));
         }
+        Ok(())
+    }
+}
+
+impl Qwen2 {
+    pub fn new(cfg: Qwen2Config, rng: &mut Rng) -> Result<Self> {
+        cfg.validate()?;
+        let d = cfg.hidden_size;
         let kv = d / cfg.heads * cfg.kv_heads;
         let mid = cfg.intermediate_size;
         let embedding = Embedding::new(cfg.vocab_size, d, rng)?;

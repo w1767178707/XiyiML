@@ -43,9 +43,10 @@ fn recurrent_replay_uses_simultaneous_feedback_and_validates_slots() -> Result<(
     let saved = p.snapshot(0)?;
     p.replay_steps(1, slots)?;
     assert_eq!(p.snapshot(0)?.to_cpu()?.data(), vec![4.; 3]);
+    p.prepare_next()?;
     p.write_input(0, &a)?;
     assert!(p.snapshot(0).is_err());
-    p.replay()?;
+    p.replay_and_wait()?;
     let values = p.into_outputs()?;
     assert_eq!(saved.to_cpu()?.data(), vec![6.; 3]);
     assert_eq!(values[0].to_cpu()?.data(), vec![9.; 3]);

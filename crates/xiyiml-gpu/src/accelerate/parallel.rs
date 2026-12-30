@@ -3,6 +3,8 @@ use super::*;
 use std::collections::HashMap;
 use xiyiml::nn::ShardedOptimizer;
 
+mod language;
+
 impl Gpu {
     /// Current (live, reserved) bytes from this Vulkan device's allocator.
     /// The driver may not provide a report. This includes staging allocations
@@ -35,6 +37,34 @@ impl Gpu {
             .ok_or_else(|| invalid(format!("no Vulkan GPU at index {index}")))?;
         Self::open(adapter)
     }
+
+    /// Open distinct Vulkan adapters of one model, in enumeration order.
+    /// An empty name accepts any model. Never fills a missing rank by opening
+    /// the same adapter twice or silently mixing integrated and discrete GPUs.
+    pub fn matching_group(name: &str, count: usize) -> Result<Vec<Self>> {
+        if count == 0 {
+            return Err(invalid("a GPU group must have at least one device"));
+        }
+        let pattern = name.to_lowercase();
+        let mut groups = HashMap::new();
+        let mut devices = Vec::new();
+        for adapter in Self::adapters()? {
+            let info = adapter.get_info();
+            devices.push(info.name.clone());
+            if !info.name.to_lowercase().contains(&pattern) {
+                continue;
+            }
+            let key = (info.vendor, info.device, info.name, info.device_type);
+            let group = groups.entry(key).or_insert_with(Vec::new);
+            group.push(adapter);
+            if group.len() == count {
+                return group.drain(..).map(Self::open).collect();
+            }
+        }
+        Err(invalid(format!(
+            "need {count} matching Vulkan GPUs for {name:?}, available: {devices:?}"
+        )))
+    }
 }
 
 /// Synchronous training on replicas initialized from a common CPU snapshot.
@@ -55,9 +85,34 @@ pub struct DataParallel<'a> {
 #[derive(Debug)]
 struct Offload {
     optimizer: ShardedOptimizer,
+    binding: OptimizerBinding,
+}
+
+#[derive(Debug)]
+struct OptimizerBinding {
     // Registration order can differ from the device traversal order.
     indices: Vec<usize>,
     weights: Vec<(GpuTensor, Tensor)>,
+}
+
+/// Forward one resident shard per pre-bound F32 replica. Outputs stay in device
+/// order, without copying them through host memory. Construct matching replicas
+/// once using [DataParallel::new], or bind independent inference models.
+pub fn data_parallel(
+    replicas: &[Accelerated<'_>],
+    inputs: &[&GpuTensor],
+) -> Result<Vec<GpuTensor>> {
+    if replicas.is_empty() || inputs.len() != replicas.len() {
+        return Err(invalid("expected one resident input per GPU replica"));
+    }
+    for (replica, input) in replicas.iter().zip(inputs) {
+        replica.gpu().check(input)?;
+    }
+    replicas
+        .iter()
+        .zip(inputs)
+        .map(|(replica, input)| replica.forward(input))
+        .collect()
 }
 
 impl<'a> DataParallel<'a> {
@@ -96,6 +151,8 @@ impl<'a> DataParallel<'a> {
                     | Kernel::TemporalNorm(_) => true,
                     Kernel::ChannelNorm(layer) => !layer.running.is_empty(),
                     Kernel::PoolNd(pool) => pool.is_fractional(),
+                    Kernel::Coding(c) => c.stochastic(),
+                    Kernel::Recurrent(layer) => layer.op.checkpoint_stream().is_some(),
                     _ => false,
                 })
             {
@@ -116,91 +173,90 @@ impl<'a> DataParallel<'a> {
         })
     }
 
+    fn optimizer_binding(&self, parameters: &[Tensor]) -> Result<OptimizerBinding> {
+        let replica = &self.replicas[0];
+        let host: HashMap<_, _> = replica
+            .source
+            .parameters()
+            .into_iter()
+            .map(|p| (p.id(), p))
+            .collect();
+        let ids = replica.parameter_ids();
+        let order: HashMap<_, _> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        if self.sharded.is_some()
+            || ids.len() != order.len()
+            || host.len() != ids.len()
+            || host.values().filter(|p| p.requires_grad()).count() != parameters.len()
+            || SEGMENT.with_borrow(Option::is_some)
+        {
+            return Err(invalid(
+                "CPU optimizer needs a matching unbound model outside command capture",
+            ));
+        }
+        let indices = parameters
+            .iter()
+            .map(|p| {
+                order
+                    .get(&p.id())
+                    .copied()
+                    .ok_or_else(|| invalid("optimizer was bound to another model"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut weights = Vec::new();
+        for model in &self.replicas {
+            let params: Vec<_> = match &model.plan {
+                Plan::Mlp { model, .. } => model
+                    .parameter_pairs()
+                    .flat_map(|(w, b)| std::iter::once(w).chain(b))
+                    .collect(),
+                Plan::Chain(ops) | Plan::Graph(ops, _) => {
+                    ops.iter().flat_map(Kernel::parameters).collect()
+                }
+            };
+            if params.len() != ids.len() {
+                return Err(invalid("unmatched device parameter count"));
+            }
+            for (dst, id) in params.into_iter().zip(&ids) {
+                let src = host
+                    .get(id)
+                    .ok_or_else(|| invalid("missing host parameter"))?;
+                if dst.shape() != src.shape() || src.dtype() != xiyiml::DType::F32 {
+                    return Err(invalid("device replicas need matching F32 parameters"));
+                }
+                weights.push((dst.clone(), src.clone()));
+            }
+        }
+        Ok(OptimizerBinding { indices, weights })
+    }
+
     /// Bind a sharded optimizer created from the same source module. This
     /// resets device weights from the synchronized CPU model. Each process can
     /// own one or more GPUs. Step methods supply the current learning rate.
     pub fn with_sharded_optimizer(mut self, optimizer: ShardedOptimizer) -> Result<Self> {
-        let bind = || -> Result<_> {
-            let replica = &self.replicas[0];
-            let host: HashMap<_, _> = replica
-                .source
-                .parameters()
-                .into_iter()
-                .map(|p| (p.id(), p))
-                .collect();
-            let ids = replica.parameter_ids();
-            let order: HashMap<_, _> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
-            if self.sharded.is_some()
-                || ids.len() != order.len()
-                || host.len() != ids.len()
-                || host.values().filter(|p| p.requires_grad()).count()
-                    != optimizer.parameters().len()
-                || SEGMENT.with_borrow(Option::is_some)
-            {
-                return Err(invalid(
-                    "sharded optimizer needs a matching unbound model outside command capture",
-                ));
-            }
-            let indices = optimizer
-                .parameters()
-                .iter()
-                .map(|p| {
-                    order
-                        .get(&p.id())
-                        .copied()
-                        .ok_or_else(|| invalid("optimizer was bound to another model"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let mut weights = Vec::new();
-            for model in &self.replicas {
-                let params: Vec<_> = match &model.plan {
-                    Plan::Mlp { model, .. } => model
-                        .parameter_pairs()
-                        .flat_map(|(w, b)| std::iter::once(w).chain(b))
-                        .collect(),
-                    Plan::Chain(ops) | Plan::Graph(ops, _) => {
-                        ops.iter().flat_map(Kernel::parameters).collect()
-                    }
-                };
-                if params.len() != ids.len() {
-                    return Err(invalid("unmatched device parameter count"));
-                }
-                for (dst, id) in params.into_iter().zip(&ids) {
-                    let src = host
-                        .get(id)
-                        .ok_or_else(|| invalid("missing host parameter"))?;
-                    if dst.shape() != src.shape() || src.dtype() != xiyiml::DType::F32 {
-                        return Err(invalid(
-                            "sharded device models need matching F32 parameters",
-                        ));
-                    }
-                    weights.push((dst.clone(), src.clone()));
-                }
-            }
-            Ok((indices, weights))
-        };
-        let binding = bind();
+        let binding = self.optimizer_binding(optimizer.parameters());
         let failed = optimizer
             .process_group()
             .all_reduce_sum_tagged("gpu/bind", &[f64::from(binding.is_err())])?[0];
-        let (indices, weights) = binding?;
+        let binding = binding?;
         if failed != 0. {
             return Err(invalid("another process rejected GPU optimizer binding"));
         }
-        for (dst, src) in &weights {
+        for (dst, src) in &binding.weights {
             dst.write_slot(src)?;
         }
-        self.sharded = Some(Offload {
-            optimizer,
-            indices,
-            weights,
-        });
+        self.sharded = Some(Offload { optimizer, binding });
         Ok(self)
     }
 
     /// Inspect the local CPU shard and process group, if attached.
     pub fn sharded_optimizer(&self) -> Option<&ShardedOptimizer> {
         self.sharded.as_ref().map(|s| &s.optimizer)
+    }
+
+    /// Forward resident shards in device order with current replica weights.
+    /// The caller controls the split and retains each output on its own GPU.
+    pub fn forward_shards(&self, inputs: &[&GpuTensor]) -> Result<Vec<GpuTensor>> {
+        data_parallel(&self.replicas, inputs)
     }
 
     /// Read-only access in the same order as the supplied devices.
@@ -388,6 +444,7 @@ impl<'a> DataParallel<'a> {
                 return Err(invalid("another process rejected its local GPU batch"));
             }
             let ordered: Vec<_> = offload
+                .binding
                 .indices
                 .iter()
                 .map(|&i| batch.gradients[i].take())
@@ -396,7 +453,7 @@ impl<'a> DataParallel<'a> {
             offload
                 .optimizer
                 .step_with_gradients(batch.examples, &ordered)?;
-            for (dst, src) in &offload.weights {
+            for (dst, src) in &offload.binding.weights {
                 if src.requires_grad() {
                     dst.write_slot(src)?;
                 }

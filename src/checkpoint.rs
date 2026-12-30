@@ -639,7 +639,9 @@ pub fn save_training_checkpoint_with_limits(
     )
 }
 
-fn training_tensors(
+/// Named training records for applications that add their own namespaced state.
+/// Save them using the named tensor writer and use [restore_training_tensors_checked] to resume.
+pub fn training_tensors(
     model: &(impl Module + ?Sized),
     optimizer: &(impl Optimizer + ?Sized),
 ) -> Result<NamedTensors> {
@@ -861,14 +863,39 @@ fn prepare_training_records(
     }
     Ok((metadata, assignments, rng, state))
 }
+/// Validate and apply a snapshot produced by [training_tensors]. Pass only
+/// the original training records, with application-specific entries removed.
+pub fn restore_training_tensors_checked(
+    tensors: Vec<(String, Tensor)>,
+    model: &(impl Module + ?Sized),
+    optimizer: &mut (impl Optimizer + ?Sized),
+    check: impl FnOnce(&OptimizerState) -> Result<()>,
+) -> Result<TrainingMetadata> {
+    let mut keys = std::collections::HashSet::new();
+    if tensors.iter().any(|(k, _)| !keys.insert(k)) {
+        return Err(format_error("duplicate training record"));
+    }
+    let prepared =
+        prepare_training_records(tensors, model, optimizer, CheckpointLimits::default())?;
+    model.validate_rng_states(&prepared.2)?;
+    check(&prepared.3)?;
+    apply_training_records(prepared, model, optimizer)
+}
+
 fn restore_training_records(
     tensors: NamedTensors,
     model: &(impl Module + ?Sized),
     optimizer: &mut (impl Optimizer + ?Sized),
     limits: CheckpointLimits,
 ) -> Result<TrainingMetadata> {
-    let (metadata, assignments, rng, state) =
-        prepare_training_records(tensors, model, optimizer, limits)?;
+    let prepared = prepare_training_records(tensors, model, optimizer, limits)?;
+    apply_training_records(prepared, model, optimizer)
+}
+fn apply_training_records(
+    (metadata, assignments, rng, state): PreparedTraining,
+    model: &(impl Module + ?Sized),
+    optimizer: &mut (impl Optimizer + ?Sized),
+) -> Result<TrainingMetadata> {
     if let Some(best) = &metadata.best_snapshot {
         validate_best_snapshot_for(best, model, optimizer)?;
     }
@@ -1016,16 +1043,7 @@ fn metadata_tensors(
         values.push(("metadata/loader".into(), bytes_tensor(&bytes)?));
     }
     if let Some(state) = &metadata.scheduler {
-        state.validate()?;
-        let mut bytes = BlobWriter::default();
-        bytes.0.push(scheduler_kind_tag(&state.kind));
-        bytes.u64(state.steps);
-        bytes.optional(state.best)?;
-        bytes.u64(state.bad_epochs);
-        bytes.vector(&state.base_lrs)?;
-        bytes.vector(&state.current_lrs)?;
-        bytes.vector(&state.config)?;
-        values.push(("metadata/scheduler".into(), bytes_tensor(&bytes.0)?));
+        values.push(("metadata/scheduler".into(), state.to_tensor()?));
     }
     if metadata.scheduler_interval == crate::train::SchedulerInterval::OptimizerStep {
         if metadata
@@ -1087,22 +1105,7 @@ fn parse_metadata_tensors(values: NamedTensors) -> Result<TrainingMetadata> {
                 metadata.loader = Some(crate::data::DataLoaderState::from_bytes(&bytes)?);
             }
             "metadata/scheduler" => {
-                let kind = parse_scheduler_kind(reader.byte()?)?;
-                let steps = reader.u64()?;
-                let best = reader.optional()?;
-                let bad_epochs = reader.u64()?;
-                let state = crate::scheduler::SchedulerState {
-                    kind,
-                    steps,
-                    best,
-                    bad_epochs,
-                    base_lrs: reader.vector()?,
-                    current_lrs: reader.vector()?,
-                    config: reader.vector()?,
-                };
-                reader.finish()?;
-                state.validate()?;
-                metadata.scheduler = Some(state);
+                metadata.scheduler = Some(crate::scheduler::SchedulerState::from_reader(reader)?);
             }
             "metadata/scheduler_interval" => {
                 metadata.scheduler_interval = match reader.byte()? {
@@ -1327,6 +1330,45 @@ impl<'a> BlobReader<'a> {
         Ok(())
     }
 }
+impl crate::scheduler::SchedulerState {
+    /// A single named tensor suitable for a device checkpoint's extra state.
+    pub fn to_tensor(&self) -> Result<Tensor> {
+        self.validate()?;
+        let mut bytes = BlobWriter::default();
+        bytes.0.push(scheduler_kind_tag(&self.kind));
+        bytes.u64(self.steps);
+        bytes.optional(self.best)?;
+        bytes.u64(self.bad_epochs);
+        bytes.vector(&self.base_lrs)?;
+        bytes.vector(&self.current_lrs)?;
+        bytes.vector(&self.config)?;
+        bytes_tensor(&bytes.0)
+    }
+
+    /// Validate and restore a scheduler snapshot encoded by [Self::to_tensor].
+    pub fn from_tensor(value: &Tensor) -> Result<Self> {
+        Self::from_reader(BlobReader::new(&tensor_bytes(value)?))
+    }
+    fn from_reader(mut reader: BlobReader<'_>) -> Result<Self> {
+        let kind = parse_scheduler_kind(reader.byte()?)?;
+        let steps = reader.u64()?;
+        let best = reader.optional()?;
+        let bad_epochs = reader.u64()?;
+        let state = crate::scheduler::SchedulerState {
+            kind,
+            steps,
+            best,
+            bad_epochs,
+            base_lrs: reader.vector()?,
+            current_lrs: reader.vector()?,
+            config: reader.vector()?,
+        };
+        reader.finish()?;
+        state.validate()?;
+        Ok(state)
+    }
+}
+
 fn scheduler_kind_tag(kind: &crate::scheduler::SchedulerKind) -> u8 {
     use crate::scheduler::SchedulerKind::*;
     match kind {

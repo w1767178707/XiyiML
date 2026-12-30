@@ -25,29 +25,25 @@ where
     let need_x = x.requires_grad();
     let need_y = y.requires_grad();
     let differences = a.iter().zip(b).map(|(&p, &t)| p - t);
-    // Keep residuals in their source dtype. The original sub and powf each
-    // round to the dtype before the mean accumulates in F64.
-    let saved = (crate::is_grad_enabled() && (need_x || need_y))
-        .then(|| differences.clone().collect::<Vec<_>>());
-    let square = |v: T| (v * v).into();
-    let mean = match &saved {
-        Some(d) => mean_values(d.iter().copied().map(square), n),
-        None => mean_values(differences.map(square), n),
-    };
+    // Subtraction and squaring round in the input dtype before reduction.
+    // Both operands are version checked by the tape. Recreate the residual
+    // at the point of use instead of retaining another batch-sized vector.
+    let mean = mean_values(differences.map(|v| (v * v).into()), n);
     // Finite inputs can legitimately overflow the squared error. Check the
     // original input contract only when the reduction signals an exception.
     if !mean.is_finite() && (!x.all_finite() || !y.all_finite()) {
         return Err(Error::InvalidArgument("loss inputs must be finite".into()));
     }
-    let Some(differences) = saved else {
+    if !(crate::is_grad_enabled() && (need_x || need_y)) {
         return Tensor::new_with_dtype(vec![mean], vec![], x.dtype());
-    };
+    }
     let reciprocal = 1.0 / n as f64;
     // Tensor-valued functional VJPs round each intermediate cotangent to F32.
     // Ordinary backward retains F64 cotangents. A scalar reduction node keeps
     // that rounding boundary without allocating either original vector node.
     let separate_mean = x.dtype() == DType::F32;
     let (lhs, rhs) = (x.clone(), y.clone());
+    let (prediction, target) = (x.clone(), y.clone());
     let reduced = Tensor::operation_with_optional_vjp(
         // The F32 scalar only carries the unnormalized cotangent. Keeping its
         // primal centered at the mean avoids an artificial overflowing sum.
@@ -62,10 +58,15 @@ where
                 seed[0] * reciprocal
             };
             let gradient = |sign: f64| {
-                differences
-                    .iter()
-                    .map(|&d| sign * (scale * (2.0 * d.into())))
-                    .collect()
+                if separate_mean {
+                    prediction.with_f32_data(|a| {
+                        target.with_f32_data(|b| residual_vjp(a, b, scale, sign))
+                    })
+                } else {
+                    prediction.with_f64_data(|a| {
+                        target.with_f64_data(|b| residual_vjp(a, b, scale, sign))
+                    })
+                }
             };
             Ok(vec![
                 need_x.then(|| gradient(1.0)),
@@ -89,4 +90,17 @@ where
     } else {
         Ok(reduced)
     }
+}
+
+fn residual_vjp<T: Copy + Sub<Output = T> + Into<f64>>(
+    a: &[T],
+    b: &[T],
+    scale: f64,
+    sign: f64,
+) -> Vec<f64> {
+    Tensor::collect_gradient(
+        a.iter()
+            .zip(b)
+            .map(|(&p, &t)| sign * (scale * (2.0 * (p - t).into()))),
+    )
 }

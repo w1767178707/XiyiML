@@ -52,7 +52,16 @@ impl GpuTensor {
             }
             return Ok(dy.unwrap_or(self).clone());
         }
-        self.rows(&self.shape, self.reduction_axis(dim)?, [op, 0, 0], dy, y)
+        let axis = self.reduction_axis(dim)?;
+        let run = || self.rows(&self.shape, axis, [op, 0, 0], dy, y);
+        if backward.is_none() && self.tokens.is_none() && self.numel() <= 65_536 {
+            return self
+                .gpu
+                .0
+                .point_ops
+                .run(&self.gpu, &[self], &[op, axis as u32], run);
+        }
+        run()
     }
     pub(super) fn scan_sum(&self, axis: isize, reverse: bool) -> Result<Self> {
         let dim = self.reduction_axis(axis)?;
@@ -81,16 +90,13 @@ impl GpuTensor {
         dy: &Self,
     ) -> Result<Self> {
         let a = self.reduction_axis(axis)?;
-        if y.shape != dy.shape
-            || dy.numel() != self.numel() / self.shape[a]
-            || correction >= self.shape[a]
-        {
+        if y.shape != dy.shape || dy.numel() != self.numel() / self.shape[a] {
             return Err(invalid("invalid reduction gradient"));
         }
         self.rows(
             &self.shape,
             a,
-            [op, 0, correction as u32],
+            [op, 0, correction.min(self.shape[a]) as u32],
             Some(dy),
             Some(y),
         )
@@ -128,11 +134,8 @@ impl GpuTensor {
     fn reduce_dim(&self, axis: isize, keep: bool, op: u32, correction: usize) -> Result<Self> {
         let axis = self.reduction_axis(axis)?;
         let mut shape = self.shape.clone();
-        if correction >= shape[axis] {
-            return Err(Error::InvalidShape(
-                "invalid reduction axis or correction".into(),
-            ));
-        }
+        // Variance uses max(0, N - correction), including correction > u32::MAX.
+        let correction = correction.min(shape[axis]);
         if keep {
             shape[axis] = 1;
         } else {
@@ -146,6 +149,9 @@ impl GpuTensor {
                 "softmax axis or gradient shape mismatch".into(),
             ));
         }
+        if self.shape[axis] >= 32 {
+            return normalized_row(self, axis, op, grad);
+        }
         self.rows(&self.shape, axis, [op, 0, 0], grad, None)
     }
 
@@ -156,7 +162,7 @@ impl GpuTensor {
         bias: Option<&Self>,
         eps: f32,
     ) -> Result<Self> {
-        self.normalize(normalized_shape, weight, bias, eps, 6)
+        self.normalize_features(normalized_shape, weight, bias, eps, 6)
     }
     pub fn rms_norm(
         &self,
@@ -164,9 +170,9 @@ impl GpuTensor {
         weight: Option<&Self>,
         eps: f32,
     ) -> Result<Self> {
-        self.normalize(normalized_shape, weight, None, eps, 7)
+        self.normalize_features(normalized_shape, weight, None, eps, 7)
     }
-    fn normalize(
+    fn normalize_features(
         &self,
         dims: &[usize],
         weight: Option<&Self>,
@@ -243,4 +249,55 @@ impl GpuTensor {
             Ok(out)
         })
     }
+}
+
+// Shared operation codes match the general F32 row kernel. For F64, fuse
+// the VJP's elementwise operations and reduction in a single dispatch.
+pub(crate) fn normalized_row<T: crate::cable::CableTensor>(
+    x: &T,
+    axis: usize,
+    op: u32,
+    grad: Option<&T>,
+) -> Result<T> {
+    let gpu = x.gpu();
+    let other = grad.unwrap_or(x);
+    other.check(gpu)?;
+    if x.token_info().is_some() || other.token_info().is_some() || x.shape() != other.shape() {
+        return Err(invalid("expected matching floating softmax operands"));
+    }
+    let width = x.shape()[axis];
+    let stride = x.shape()[axis + 1..].iter().product::<usize>();
+    let rows = x.numel() / width;
+    let source = if T::DOUBLE {
+        concat!(
+            include_str!("hh_real64.wgsl"),
+            "\n",
+            include_str!("cable/math64.wgsl"),
+            "\nfn normalizer_log(x:Real)->Real{return log64(x);}\n",
+            include_str!("softmax.wgsl")
+        )
+    } else {
+        concat!(
+            include_str!("hh_real.wgsl"),
+            "\nfn normalizer_log(x:Real)->Real{return log(x);}\n",
+            include_str!("softmax.wgsl")
+        )
+    };
+    let pipelines = gpu.cached_program(
+        &gpu.0.normalized_rows[T::DOUBLE as usize],
+        ["normalized_row"],
+        &[],
+        source,
+    )?;
+    let out = T::allocate(gpu, x.shape())?;
+    gpu.record(|enc| {
+        gpu.dispatch(
+            enc,
+            &pipelines[0],
+            &[rows as u32, width as u32, stride as u32, op],
+            &[x.buffer(), other.buffer(), out.buffer()],
+            [rows.min(65535) as u32, rows.div_ceil(65535) as u32],
+        )?;
+        Ok(out)
+    })
 }

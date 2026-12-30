@@ -170,15 +170,15 @@ fn class_weights(classes: usize, options: &CrossEntropyOptions) -> Result<Vec<f6
         ));
     }
     let weights = options.weight.clone().unwrap_or_else(|| vec![1.0; classes]);
-    if weights.len() != classes || weights.iter().any(|v| !v.is_finite() || *v < 0.0) {
+    if weights.len() != classes || weights.iter().any(|v| !v.is_finite()) {
         return Err(Error::InvalidArgument(
-            "class weights must be finite, nonnegative and match the class count".into(),
+            "class weights must be finite and match the class count".into(),
         ));
     }
     Ok(weights)
 }
 /// Generalized CE for `[C]`, `[N,C]` or `[N,C,d1,...]`; labels omit the class axis.
-/// A mean with zero total valid target weight is rejected rather than emitting NaN.
+/// Ignoring every target gives a NaN mean and a zero gradient, as in PyTorch.
 pub fn cross_entropy_with_options(
     logits: &Tensor,
     targets: &[isize],
@@ -293,29 +293,116 @@ fn classification_indices(
         }
     }
     let count = positions;
-    let raw = Tensor::operation(losses, target_shape, vec![logits.clone()], move |g| {
-        let mut result = dx.clone();
-        if result.is_empty() {
-            return Ok(vec![result]);
-        }
-        for (n, row) in result.chunks_mut(classes * spatial).enumerate() {
-            for channel in row.chunks_mut(spatial) {
-                for (p, value) in channel.iter_mut().enumerate() {
-                    *value *= g[n * spatial + p];
+    let singular = denominator == 0. && options.reduction == Reduction::Mean;
+    // In a singular mean, ignored positions and unselected NLL channels have
+    // no incoming edge. Multiplying a dense zero mask by infinity loses this.
+    if singular && track {
+        for (row, &target) in targets.iter().enumerate() {
+            if Some(target) == options.ignore_index {
+                continue;
+            }
+            let target = target as usize;
+            let factor = weights[target] / denominator;
+            let index = |c: usize| ((row / spatial) * classes + c) * spatial + row % spatial;
+            if nll {
+                dx[index(target)] = -factor;
+            } else {
+                for c in 0..classes {
+                    dx[index(c)] = if c == target || uniform != 0. {
+                        f64::NAN
+                    } else {
+                        factor
+                    };
                 }
             }
         }
-        Ok(vec![result])
-    })?;
-    match options.reduction {
-        Reduction::Mean => {
-            if denominator <= 0.0 {
-                return Err(Error::InvalidArgument(
-                    "mean classification loss has zero target weight".into(),
-                ));
+    }
+    let graph_logits = logits.clone();
+    let graph_labels = targets.to_vec();
+    let graph_options = options.clone();
+    let graph_dx = (nll || singular).then(|| dx.clone());
+    let raw = Tensor::operation_with_graph(
+        losses,
+        target_shape,
+        vec![logits.clone()],
+        move |g| {
+            let mut result = dx.clone();
+            if result.is_empty() {
+                return Ok(vec![result]);
             }
-            raw.scale(1.0 / denominator)?.sum()
+            for (n, row) in result.chunks_mut(classes * spatial).enumerate() {
+                for channel in row.chunks_mut(spatial) {
+                    for (p, value) in channel.iter_mut().enumerate() {
+                        *value *= g[n * spatial + p];
+                    }
+                }
+            }
+            Ok(vec![result])
+        },
+        move |g| {
+            let axis = usize::from(graph_logits.ndim() > 1);
+            let dtype = graph_logits.dtype();
+            let shape = graph_logits.shape();
+            let derivative = if let Some(ref dx) = graph_dx {
+                Tensor::new_with_dtype(dx.clone(), shape, dtype)?
+            } else {
+                let mut q = vec![0.; graph_logits.numel()];
+                for (row, &target) in graph_labels.iter().enumerate() {
+                    if Some(target) == graph_options.ignore_index {
+                        continue;
+                    }
+                    for (c, &weight) in weights.iter().enumerate() {
+                        let i = ((row / spatial) * classes + c) * spatial + row % spatial;
+                        q[i] = weight
+                            * (uniform
+                                + f64::from(c == target as usize)
+                                    * (1. - graph_options.label_smoothing));
+                    }
+                }
+                let q = Tensor::new_with_dtype(q, shape, dtype)?;
+                graph_logits
+                    .softmax(axis)?
+                    .mul(&q.sum_axis(axis, true)?)?
+                    .sub(&q)?
+            };
+            Ok(vec![derivative.mul(&g.unsqueeze(axis as isize)?)?])
+        },
+    )?;
+    match options.reduction {
+        Reduction::Mean if singular => {
+            let sum = raw.sum()?;
+            // The native smoothed objective divides hard and uniform losses
+            // independently. Cancelling signed weights make that observable.
+            let value = if uniform != 0. && !nll {
+                let mut hard = 0.;
+                let mut smooth = 0.;
+                for (row, &target) in targets.iter().enumerate() {
+                    if Some(target) == options.ignore_index {
+                        continue;
+                    }
+                    let index =
+                        |c: usize| ((row / spatial) * classes + c) * spatial + row % spatial;
+                    let max = (0..classes)
+                        .map(|c| values[index(c)])
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let total = (0..classes)
+                        .map(|c| (values[index(c)] - max).exp())
+                        .sum::<f64>()
+                        .ln();
+                    let nll = |c| (max - values[index(c)]) + total;
+                    let target = target as usize;
+                    let w = |c: usize| options.weight.as_ref().map_or(1., |v| v[c]);
+                    hard += w(target) * nll(target);
+                    smooth += (0..classes).map(|c| w(c) * nll(c)).sum::<f64>();
+                }
+                (1. - options.label_smoothing) * (hard / denominator)
+                    + uniform * (smooth / denominator)
+            } else {
+                sum.item()? / denominator
+            };
+            scale_seed(sum, value, 1.)
         }
+        Reduction::Mean => raw.scale(1.0 / denominator)?.sum(),
         Reduction::BatchMean => raw.scale(1.0 / batch as f64)?.sum(),
         Reduction::Sum => raw.sum(),
         Reduction::None => {
@@ -325,7 +412,8 @@ fn classification_indices(
     }
 }
 /// Cross entropy with probability targets of the same shape as logits.
-/// Soft-target mean divides by the number of spatial positions, as in PyTorch.
+/// Finite targets are used as supplied. Invalid probabilities may produce
+/// misleading losses or gradients. The soft-target mean divides by the number of spatial positions, as in PyTorch.
 pub fn cross_entropy_soft_targets(
     logits: &Tensor,
     targets: &Tensor,
@@ -340,6 +428,14 @@ pub fn cross_entropy_soft_targets(
             )
         });
     }
+    if !logits.dtype().is_floating()
+        || !targets.dtype().is_floating()
+        || options.ignore_index.is_some_and(|i| i >= 0)
+    {
+        return Err(Error::InvalidArgument(
+            "soft targets require floating tensors and a negative ignore_index".into(),
+        ));
+    }
     matching(logits, targets)?;
     let (batch, classes, spatial, target_shape) = layout(logits)?;
     let weights = class_weights(classes, options)?;
@@ -352,12 +448,6 @@ pub fn cross_entropy_soft_targets(
         let n = row / spatial;
         let p = row % spatial;
         let index = |c: usize| (n * classes + c) * spatial + p;
-        let sum = (0..classes).map(|c| y[index(c)]).sum::<f64>();
-        if (sum - 1.0).abs() > 1e-6 || (0..classes).any(|c| y[index(c)] < 0.0) {
-            return Err(Error::InvalidArgument(
-                "soft targets must be probability distributions".into(),
-            ));
-        }
         let maximum = (0..classes)
             .map(|c| x[index(c)])
             .fold(f64::NEG_INFINITY, f64::max);
@@ -382,7 +472,10 @@ pub fn cross_entropy_soft_targets(
             dy[i] = -(1.0 - options.label_smoothing) * w * logp;
         }
     }
-    let raw = Tensor::operation(
+    let x = logits.clone();
+    let t = targets.clone();
+    let smooth = options.label_smoothing;
+    let raw = Tensor::operation_with_graph(
         losses,
         target_shape,
         vec![logits.clone(), targets.clone()],
@@ -394,6 +487,28 @@ pub fn cross_entropy_soft_targets(
                     .collect()
             };
             Ok(vec![scale(&dx), scale(&dy)])
+        },
+        move |g| {
+            let axis = usize::from(x.ndim() > 1);
+            let mut weight_shape = vec![1; x.ndim()];
+            weight_shape[axis] = classes;
+            let w = Tensor::new_with_dtype(weights.clone(), weight_shape, g.dtype())?;
+            let q = t
+                .scale(1. - smooth)?
+                .add_scalar(smooth / classes as f64)?
+                .mul(&w)?;
+            let seed = g.unsqueeze(axis as isize)?;
+            let gx = x
+                .softmax(axis)?
+                .mul(&q.sum_axis(axis, true)?)?
+                .sub(&q)?
+                .mul(&seed)?;
+            let gt = x
+                .log_softmax(axis)?
+                .mul(&w)?
+                .scale(smooth - 1.)?
+                .mul(&seed)?;
+            Ok(vec![gx, gt])
         },
     )?;
     reduce(raw, options.reduction)
@@ -697,9 +812,12 @@ pub fn margin_ranking_loss(
     }
     finite(first)?;
     finite(second)?;
-    if !margin.is_finite() || targets.data().iter().any(|v| v.abs() != 1.0) {
+    // PyTorch uses the target directly as a multiplier. A zero target
+    // contributes max(margin, 0) with zero gradient for either score.
+    finite(targets)?;
+    if !margin.is_finite() {
         return Err(Error::InvalidArgument(
-            "ranking targets must be -1 or 1 and margin finite".into(),
+            "ranking margin must be finite".into(),
         ));
     }
     reduce(

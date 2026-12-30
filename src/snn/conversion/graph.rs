@@ -40,6 +40,7 @@ impl<'a> Layer<'a> {
 enum Operation<'a> {
     Apply(String, Layer<'a>),
     Add,
+    External(super::external::FxOp),
     Concat(usize),
 }
 #[derive(Debug)]
@@ -127,6 +128,14 @@ impl<'a> ConversionGraph<'a> {
         Ok(self.push(Operation::Concat(axis), sources))
     }
 
+    pub(super) fn external(&mut self, op: super::external::FxOp, inputs: &[Node]) -> Result<Node> {
+        let sources = inputs
+            .iter()
+            .map(|&n| self.check(n))
+            .collect::<Result<_>>()?;
+        Ok(self.push(Operation::External(op), sources))
+    }
+
     fn visit<V>(
         &self,
         output: Node,
@@ -170,6 +179,7 @@ impl<'a> ConversionGraph<'a> {
                     }
                     layer.forward(first)
                 }
+                Operation::External(op) => op.forward(|i| &values[sources[i]]),
                 Operation::Add => first.add(&values[sources[1]]),
                 Operation::Concat(axis) => Tensor::concat(
                     &sources
@@ -190,6 +200,13 @@ impl<'a> ConversionGraph<'a> {
             id += 1;
             match op {
                 Operation::Apply(name, layer) => graph.trace_layer(name.clone(), x, *layer),
+                Operation::External(op) => {
+                    let op = *op;
+                    let args: Vec<_> = sources.iter().map(|&j| values[j]).collect();
+                    graph.apply(format!(".fx{id}"), &args, StageKind::Other, move |v| {
+                        op.forward(|i| &v[i])
+                    })
+                }
                 Operation::Add => graph.add(format!(".add{id}"), x, values[sources[1]]),
                 Operation::Concat(axis) => {
                     let axis = *axis;
@@ -235,6 +252,10 @@ impl<'a> ConversionGraph<'a> {
                         net.register(layer.module())?;
                         net.compile(*layer, name, src(0))
                     }
+                    Operation::External(op) => Ok(net.emit(
+                        Op::External(*op),
+                        sources.iter().map(|&n| values[n]).collect(),
+                    )),
                     Operation::Add => Ok(net.emit(Op::Add, vec![src(0), src(1)])),
                     Operation::Concat(axis) => Ok(net.emit(
                         Op::Concat(*axis),

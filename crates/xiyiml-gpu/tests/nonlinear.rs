@@ -119,6 +119,11 @@ fn random_slopes_consume_only_nonpositive_draws_across_replays() -> Result<()> {
         bound.write_input(data)?;
         close(&bound.predict()?, &layer.forward(data)?.data());
     }
+    let resident = gpu.upload(&x)?;
+    for _ in 0..3 {
+        let y = net.forward_multi(&[&resident])?.remove(0);
+        close(&y.to_cpu()?, &layer.forward(&x)?.data());
+    }
     let rng = layer.rng_states();
     net.sync_to_cpu()?;
     assert_eq!(rng, layer.rng_states());

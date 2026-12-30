@@ -1,5 +1,94 @@
 # Transformer 脉冲转换与生成
 
+## 从 PyTorch 的评估图导入
+
+在项目根目录运行 Python 导出端，需要 PyTorch 和 safetensors。传入你信任的已构造模型，FX 跟踪会实际调用模型代码。文件中只保存权重和描述节点连接的元数据，Rust 端无需 Python 或 pickle。
+
+```python
+from tools.snn_bridge import export_ann
+export_ann(model.eval(), "classifier.safetensors")
+```
+
+```rust
+use xiyiml::{Result, Tensor, snn::conversion::{Calibration, ExternalAnn}};
+
+fn compare(samples: &Tensor) -> Result<(Tensor, Tensor)> {
+    let model = ExternalAnn::load("classifier.safetensors")?;
+    let reference = model.forward(samples)?;
+    let converted = model.convert(samples, Calibration::Max)?;
+    let spikes = converted.rate(samples, 128)?;
+    Ok((reference, spikes))
+}
+```
+
+先用同一批预处理样本核对 `reference` 和 PyTorch 输出，再检查发放率近似误差。需要按批次校准时调用 `model.graph()?` 获取 `ConversionGraph` 和输出节点。
+
+### 评估图覆盖范围
+
+输入和输出各一个张量，参数和运行统计使用统一的 F32 或 F64。导出器不需要样例输入，也不会用样例批量和分辨率替换输入形状。一个模块被多次调用时，每次调用分别保存权重快照。旧版卷积与池化描述仍可读入。
+
+| 类别 | 可用操作 |
+| --- | --- |
+| 仿射层 | Linear，Conv1d、Conv2d、Conv3d，含分组、膨胀、对称填充、`same` 和 `valid` |
+| 归一化 | BatchNorm1d、BatchNorm2d、BatchNorm3d，使用训练后保存的均值和方差 |
+| 激活和形状 | 非原地 ReLU、ReLU6，Flatten，静态正尺寸 Unflatten，ChannelShuffle，PixelShuffle 和 PixelUnshuffle |
+| 池化和空间变换 | 部分 MaxPool2d、AvgPool2d，一至三维自适应平均和最大池化，四维 NCHW 最近邻及双线性插值 |
+| 多路径图 | 广播加减乘、右侧常数加减乘、沿非批次正轴的 `torch.cat`、评估态 Identity 和 Dropout |
+| 条件选择 | 可嵌套的 `torch.cond`，支持输入或中间张量的均值、总和、单轴长度与常数比较 |
+
+### 可变空间尺寸
+
+例如，在编码器和解码器合并之前，按旁路特征的当前尺寸插值。下面的 `skip.shape[-2:]` 在 Rust 执行时读取，每次调用可以传入不同的高和宽。
+
+```python
+class Merge(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.pool = torch.nn.MaxPool2d(2)
+
+    def forward(self, x):
+        skip = torch.relu(x)
+        branch = torch.nn.functional.interpolate(
+            self.pool(skip), size=skip.shape[-2:], mode="bilinear", align_corners=False
+        )
+        return torch.cat((skip, branch), dim=1)
+```
+
+可指定固定输出尺寸、正整数缩放倍数或 `other.shape[-2:]`。不接受会改变取整语义的非整数缩放和抗锯齿。用 `y.reshape(y.shape[0], -1)` 或 `y.view(y.size(0), -1)` 展平批次之外的轴时，使用运行时批量。固定输入特征数的 Linear 层仍要求最后一维与权重相匹配。
+
+### 动态条件
+
+```python
+import torch
+from tools.snn_bridge import export_ann
+
+class SelectByMean(torch.nn.Module):
+    def forward(self, x):
+        return torch.cond(
+            x.mean() > 0,
+            lambda t: torch.relu(t + 0.125),
+            lambda t: torch.relu(t * 0.5 - 0.25),
+            (x,),
+        )
+
+export_ann(SelectByMean().eval(), "select.safetensors")
+```
+
+- 允许 `x.mean()`、`x.sum()`、`x.size(d)` 或 `x.shape[d]` 使用 `>`、`>=`、`<`、`<=`、`==`、`!=` 与常数比较。`x` 可以是图输入或中间张量。归约覆盖整个张量，每批选择一次分支。尺寸比较使用整数常数，支持负轴。每次运行按当前输入选择结果，校准样本不会固定该选择。
+- 两条分支都必须只包含受支持的纯张量运算，并且对每个允许的输入均可求值。Rust 计算两个分支后选择同形、同类型的结果。ANN 反向仅沿选中的分支传递输出梯度。脉冲转换时两条分支各自校准和推进膜电位，因此不适用于依赖惰性执行或条件副作用的模型。
+- 嵌套条件同样在运行时判断。转换为发放率模型后，如果判断依赖已脉冲化的中间激活，就会读到当前时间步的脉冲，两条路径可能随时间交替。需要稳定路由时，可把判定放在脉冲层之前。
+- 不支持基于运行数据的 Python `if`、逐样本分支、任意循环和分支内写操作。FX 跟踪不能保留表达式时导出会报错。请检查每条路径，尤其是接近判定阈值时，浮点归约次序可能改变比较结果。
+
+### 复现评估对照
+
+```powershell
+python tools/generate_snn_external.py
+python tools/generate_snn_external_dynamic.py
+cargo test --test snn_external --test snn_external_dynamic
+```
+
+仓库包含两组离线对照数据。动态用例覆盖两种输入分辨率、不同批量、运行时反转条件、跨分支梯度和校准后重新选择路径。`Nested` 用例通过改变中间张量的均值和总和，依次触发外层分支及内层两条路径。PyTorch 只在重新生成数据时需要。
+
 ## 从已有模型转换
 
 先把源网络切换到评估模式。时间差分图的输入为连续的增量，形状为 `[时间步, 批量, token 数, 特征数]`。设前 t 步输入的和为 X，图在该步输出 f(X) 与前一步累计输出之差。对时间求和可恢复原网络在累计输入上的输出。精确模式保留自动微分。
@@ -59,10 +148,46 @@ fn main() -> Result<()> {
 
 - `ExactTd` 合并零增量的时间尾部，适合与原网络核对。`SignedIf` 显式执行逐层的离线多步脉冲计算。`QcfsSg` 提供带替代梯度的计数重建。
 - 位置由有效 token 的累计数量决定。`logits` 输入当前块的 I64 token 和可选布尔掩码，true 表示有效。缓存只保存各层末帧的 K、V 与有效位置。当权重、模式或校准对象改变时必须清空缓存。调用 `generate` 使用左填充与贪心解码。
-- 当前模型采用完整因果注意力、分组查询、标准分半 RoPE、RMSNorm 与 SwiGLU。滑动窗口、MRoPE、分词器及分片权重自动装配不在该接口范围内。
+- 当前模型采用完整因果注意力、分组查询、标准分半 RoPE、RMSNorm 与 SwiGLU。滑动窗口、MRoPE 和分词器不在该接口范围内。
+
+## 导入本地 Hugging Face 模型
+
+在工程根目录运行 Python。输入可以是调用过 `eval()` 的模型，也可以是含 `config.json` 和 SafeTensors 权重的本地目录。目录支持单文件以及带 `model.safetensors.index.json` 的分片。转换时 Python 将分片汇总为一个文件，请预留内存与磁盘空间，使用独立的输出路径。无需下载模型或执行远程模型代码。
+
+```python
+from tools.snn_bridge import export_qwen2, export_hf_classifier
+
+export_qwen2("./my-qwen2", "qwen2.safetensors")
+export_hf_classifier("./my-vit", "vision.safetensors")
+export_hf_classifier("./my-roberta", "text.safetensors")
+```
+
+Rust 端用 `Qwen2::load_hf("qwen2.safetensors")?` 代替上例的随机初始化，之后照常校准。已有完整的单文件标准权重和显式配置时，也可直接调用 `Qwen2::from_hf_file(config, SafeTensorFile::open(path)?)?`。词表共享时只存一份嵌入权重。分类模型的 `logits` 可先核对原始输出，`prepare` 和 `temporal` 用于逐层校准与分块运行。
+
+```rust,no_run
+use xiyiml::{Result, Tensor, snn::conversion::transformer::{HfClassifier, StaConfig}};
+
+fn classify(tokens: &Tensor) -> Result<Tensor> {
+    let model = HfClassifier::load("text.safetensors")?;
+    let (input, blocked) = model.prepare(tokens)?;
+    let graph = model.temporal(blocked.as_ref())?
+        .calibrate_sta([[input.clone()]], StaConfig::default())?;
+    // 单帧示范。多步运行时，各帧应传递增量。
+    let (_, state) = graph.run(&[input.unsqueeze(0)?], None)?;
+    Ok(state.cumulative_output().clone())
+}
+```
+
+| 支持模型 | 输入与约束 |
+| --- | --- |
+| `Qwen2ForCausalLM` | 完整因果注意力、标准 RoPE、SiLU、可共享词嵌入。 |
+| `ViTForImageClassification` | 已预处理的 NCHW 张量，固定正方形图像和整除图像的正方形 patch，带 QKV 偏置，GELU。 |
+| `RobertaForSequenceClassification` | I64 批量 token，绝对位置、GELU、token type 0。自动按 pad ID 跳过填充位置，不接受全填充样本。传给 `temporal` 的布尔掩码中 true 表示屏蔽，与 Qwen2 的有效位掩码不同。 |
+
+三种入口均要求统一的浮点权重类型。F16、BF16 读入后升为 F32，F32 和 F64 保持原类型。大型可信文件通过 `Qwen2::load_hf_with_limits` 或 `HfClassifier::load_with_limits` 显式调整 `SafeTensorLimits` 中的文件大小、元素数和张量数量等上限。图像预处理、分词和额外任务头由调用端负责。使用 `transformers==4.57.3`、PyTorch 和 safetensors 执行 `python tools/generate_snn_hf.py` 可离线重建随机小模型参考结果，随后执行 `cargo test --test snn_hf`。
 
 ## English
 
 Use an evaluation-mode source for conversion. Feed time-major increments, and use an independent state for each stream. The first example checks exact temporal differences against a dense encoder, then calibrates per-channel STA thresholds and runs two chunks. Use representative static batches for calibration. The graph extracts native encoder and decoder blocks, nested sequential containers and explicit branches. Register custom pure operations with `apply`. STA and SpikeZIP are inference paths.
 
-The second example exercises a small randomly initialized Qwen2 decoder. Configure dimensions and load matching weights before real calibration. Supply I64 tokens and an optional boolean keep mask for the current chunk. Use `ExactTd` for reference, `SignedIf` for layerwise multi-step spiking inference and `QcfsSg` for differentiable reconstruction. Cache entries depend on the source weights, calibration and mode. Greedy generation expects left padding. Tokenization and sharded weight assembly remain external.
+The second example exercises a small randomly initialized Qwen2 decoder. Configure dimensions and load matching weights before real calibration. Supply I64 tokens and an optional boolean keep mask for the current chunk. Use `ExactTd` for reference, `SignedIf` for layerwise multi-step spiking inference and `QcfsSg` for differentiable reconstruction. Cache entries depend on the source weights, calibration and mode. Greedy generation expects left padding. Use `export_qwen2` or `export_hf_classifier` from `tools/snn_bridge.py` to bundle a local model, including indexed SafeTensors shards. Load with `Qwen2::load_hf` or `HfClassifier::load`. The classifier bridge supports standard ViT image and RoBERTa sequence classification with a GELU encoder. Tokenization and image preprocessing remain external.

@@ -140,6 +140,9 @@ impl<'a> TemporalGraph<'a> {
             TransformerActivation::Gelu => {
                 self.apply(name, &[h], StageKind::Gelu, |s| s[0].gelu())?
             }
+            TransformerActivation::Custom(f) => {
+                self.apply(name, &[h], StageKind::Other, move |s| f(&s[0]))?
+            }
         };
         self.layer(format!("{path}.linear2"), z, second)
     }
@@ -159,7 +162,7 @@ impl<'a> TemporalGraph<'a> {
         }
         Ok(x)
     }
-    fn trace_encoder_layer(
+    pub(super) fn trace_encoder_layer(
         &mut self,
         name: &str,
         mut x: Signal,

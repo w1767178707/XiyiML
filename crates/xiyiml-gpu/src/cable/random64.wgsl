@@ -36,8 +36,17 @@ struct Params {
 fn dropout64(@builtin(global_invocation_id) id:vec3u) {
     let i=id.x+id.y*65535u*256u;
     if i>=arrayLength(&x) {return;}
-    let frame=i/(p.stride*p.extent)*p.stride+i%p.stride;
-    let r=random_bits(advance(seed[0],frame/p.spatial+1u));
+    var index:u32;
+    if p.spatial==0u {
+        // Match the CPU's batch-first draw order without transposing the data.
+        let row=i/p.stride;
+        let steps=p.count/p.stride/p.extent;
+        index=((row%p.extent)*steps+row/p.extent)*p.stride+i%p.stride;
+    }else{
+        let frame=i/(p.stride*p.extent)*p.stride+i%p.stride;
+        index=frame/p.spatial;
+    }
+    let r=random_bits(advance(seed[0],index+1u));
     let keep=r.y<p.cutoff.y || (r.y==p.cutoff.y && (r.x>>11u)<p.cutoff.x);
     slopes[i]=select(0.,p.scale,keep);
     let masked=x[i]*select(f64(0.),f64(1.),keep);

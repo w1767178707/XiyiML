@@ -63,7 +63,7 @@ fn scores64(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_id) tid:ve
         let row=qi+tid.y+i*8u;
         let idx=(head*p.rows+row)*p.n+ki+tid.x;
         var value=qk[i]*p.scale;
-        if p.has_mask!=0u {
+        if p.mask_mode==1u {
             let addr=mask_base(head)+(p.first+row)*p.mask_row+(ki+tid.x)*p.mask_col;
             value+=vec2f(bias[addr],bias[addr+16u*p.mask_col]);
         }

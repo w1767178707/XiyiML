@@ -1,5 +1,7 @@
 use crate::{Result, Tensor};
 use std::cell::Cell;
+mod varlen;
+pub use varlen::*;
 
 /// CPU implementation policy for scaled dot-product attention.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

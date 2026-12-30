@@ -179,15 +179,21 @@ impl Module for Hardtanh {
         Vec::new()
     }
 }
+fn hard_gate(x: &Tensor, slope: f64) -> Result<Tensor> {
+    piecewise_linear(
+        x,
+        |x| (x + 3.0).clamp(0.0, 6.0) / 6.0,
+        |x| if x > -3.0 && x < 3.0 { slope } else { 0.0 },
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hardsigmoid;
 impl Module for Hardsigmoid {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        piecewise_linear(
-            x,
-            |x| (x + 3.0).clamp(0.0, 6.0) / 6.0,
-            |x| if x > -3.0 && x < 3.0 { 1.0 / 6.0 } else { 0.0 },
-        )
+        // PyTorch CPU promotes its single-precision backward constant even
+        // for double inputs. Hardswish uses its own full-precision slope.
+        hard_gate(x, f64::from(1.0_f32 / 6.0))
     }
     fn parameters(&self) -> Vec<Tensor> {
         Vec::new()
@@ -197,7 +203,7 @@ impl Module for Hardsigmoid {
 pub struct Hardswish;
 impl Module for Hardswish {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        x.mul(&Hardsigmoid.forward(x)?)
+        x.mul(&hard_gate(x, 1.0 / 6.0)?)
     }
     fn parameters(&self) -> Vec<Tensor> {
         Vec::new()
@@ -325,10 +331,21 @@ pub fn prelu(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
 
 /// Drop full channels with a single Bernoulli mask per batch/channel.
 #[derive(Debug)]
-pub struct ChannelDropout {
+pub struct ChannelDropoutNd<const D: usize> {
     dropout: Dropout,
 }
-impl ChannelDropout {
+impl<const D: usize> ChannelDropoutNd<D> {
+    /// Leading axes with independent draws. PyTorch treats rank-three Dropout2d
+    /// as `[N,C,L]` and rank-four Dropout3d as unbatched `[C,D,H,W]`.
+    pub fn mask_axes(rank: usize) -> Result<usize> {
+        match (D, rank) {
+            (0, 3..) | (2, 3..=4) => Ok(2),
+            (1, 2..=3) | (3, 4..=5) => Ok(rank - D),
+            _ => Err(Error::InvalidShape(
+                "invalid spatial rank for channel dropout".into(),
+            )),
+        }
+    }
     pub fn probability(&self) -> f64 {
         self.dropout.probability()
     }
@@ -342,17 +359,16 @@ impl ChannelDropout {
         x: &Tensor,
         mask: impl FnOnce(&Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
-        if x.ndim() < 3 {
-            return Err(Error::InvalidShape(
-                "channel dropout expects [N,C,spatial...]".into(),
-            ));
+        let axes = Self::mask_axes(x.ndim())?;
+        if x.numel() == 0 {
+            return Ok(x.clone());
         }
         let mut shape = x.shape();
-        shape[2..].fill(1);
+        shape[axes..].fill(1);
         x.mul(&mask(&Tensor::ones(&shape)?.to_dtype(x.dtype())?)?)
     }
 }
-impl Module for ChannelDropout {
+impl<const D: usize> Module for ChannelDropoutNd<D> {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         self.with_mask(x, |ones| self.dropout.forward(ones))
     }
@@ -390,9 +406,11 @@ impl Module for ChannelDropout {
         self.dropout.is_training()
     }
 }
-pub type Dropout1d = ChannelDropout;
-pub type Dropout2d = ChannelDropout;
-pub type Dropout3d = ChannelDropout;
+/// Channel dropout with an arbitrary number of batched spatial axes.
+pub type ChannelDropout = ChannelDropoutNd<0>;
+pub type Dropout1d = ChannelDropoutNd<1>;
+pub type Dropout2d = ChannelDropoutNd<2>;
+pub type Dropout3d = ChannelDropoutNd<3>;
 
 /// A residual block that preserves both branches' gradients.
 #[derive(Debug)]

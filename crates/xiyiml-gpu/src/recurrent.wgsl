@@ -6,17 +6,17 @@ struct Config {
     bias:u32, projection:u32, save:u32, stride:u32,
 }
 @group(0) @binding(0) var<uniform> p:Config;
-@group(0) @binding(1) var<storage,read> x:array<f32>;
-@group(0) @binding(2) var<storage,read> wh:array<f32>;
-@group(0) @binding(3) var<storage,read> bias_or_history:array<f32>;
-@group(0) @binding(4) var<storage,read> projection:array<f32>;
-@group(0) @binding(5) var<storage,read_write> state:array<f32>;
-@group(0) @binding(6) var<storage,read_write> y:array<f32>;
-@group(0) @binding(7) var<storage,read_write> tape:array<f32>;
-@group(0) @binding(8) var<storage,read_write> extra:array<f32>;
+@group(0) @binding(1) var<storage,read> x:array<Real>;
+@group(0) @binding(2) var<storage,read> wh:array<Real>;
+@group(0) @binding(3) var<storage,read> bias_or_history:array<Real>;
+@group(0) @binding(4) var<storage,read> projection:array<Real>;
+@group(0) @binding(5) var<storage,read_write> state:array<Real>;
+@group(0) @binding(6) var<storage,read_write> y:array<Real>;
+@group(0) @binding(7) var<storage,read_write> tape:array<Real>;
+@group(0) @binding(8) var<storage,read_write> extra:array<Real>;
 
-fn sigmoid(t:f32)->f32 {
-    let a = exp(-abs(t));
+fn sigmoid(t:Real)->Real {
+    let a = real_exp(-abs(t));
     return select(a,1.,t>=0.)/(1.+a);
 }
 
@@ -25,7 +25,7 @@ fn state_offset(b:u32)->u32 {
 }
 
 // The state tail holds original batch indices, lengths and row offsets.
-fn index_word(i:u32)->u32 {return bitcast<u32>(state[state_offset(p.batches)+i]);}
+fn index_word(i:u32)->u32 {return decode_row(state[state_offset(p.batches)+i]);}
 fn origin(b:u32)->u32 {
     if PACKED {return index_word(b);}
     return b;
@@ -52,9 +52,9 @@ fn reset(base:u32,lane:u32) {
 
 // One group owns the full GRU state. Split recurrent dot products across
 // 2 or 4 sets of lanes. Adjacent lanes load adjacent weight columns.
-var<workgroup> hidden:array<f32,128>;
-var<workgroup> parts:array<vec4f,256>;
-var<workgroup> derivatives:array<f32,384>;
+var<workgroup> hidden:array<Real,128>;
+var<workgroup> parts:array<R4,256>;
+var<workgroup> derivatives:array<Real,384>;
 
 fn gru_scan(b:u32,lane:u32) {
     let h=p.hidden;
@@ -67,24 +67,24 @@ fn gru_scan(b:u32,lane:u32) {
     let end=min(h,begin+step);
     let len=length_of(b,lane);
     let base=origin(b)*h;
-    var old=0.;
-    var bias=vec3f(0.);
+    var old:Real=0.;
+    var bias=R3(0.);
     if lane<h {
         if (p.reverse&2u)!=0u {old=state[base+lane];}
         if p.bias!=0u {
-            bias=vec3f(bias_or_history[lane],bias_or_history[h+lane],bias_or_history[2u*h+lane]);
+            bias=R3(bias_or_history[lane],bias_or_history[h+lane],bias_or_history[2u*h+lane]);
         }
         hidden[lane]=old;
     }
     for(var t=0u;t<len;t++){
         workgroupBarrier();
-        var z=vec3f(0.);
+        var z=R3(0.);
         if j<h {
             for(var i=begin;i<end;i++){
                 let w=i*p.gates+j;
-                z+=hidden[i]*vec3f(wh[w],wh[w+h],wh[w+2u*h]);
+                z+=hidden[i]*R3(wh[w],wh[w+h],wh[w+2u*h]);
             }
-            parts[lane]=vec4f(z,0.);
+            parts[lane]=R4(z,0.);
         }
         workgroupBarrier();
         if lane<h {
@@ -95,7 +95,7 @@ fn gru_scan(b:u32,lane:u32) {
             z+=bias;
             let r=sigmoid(x[a]+z.x);
             let update=sigmoid(x[a+h]+z.y);
-            let n=tanh(x[a+2u*h]+r*z.z);
+            let n=recurrent_tanh(x[a+2u*h]+r*z.z);
             if p.save!=0u {
                 let off=row*p.stride+j;
                 tape[off]=r;
@@ -123,7 +123,7 @@ fn gru_bptt(b:u32,lane:u32) {
     let end=min(p.gates,begin+step);
     let len=length_of(b,lane);
     let base=origin(b)*h;
-    var carry=0.;
+    var carry:Real=0.;
     if lane<h && (p.reverse&2u)!=0u {carry=state[base+lane];}
     for(var t=len;t>0u;t--){
         if lane<h {
@@ -151,7 +151,7 @@ fn gru_bptt(b:u32,lane:u32) {
             carry=dh*z;
         }
         workgroupBarrier();
-        var sum=0.;
+        var sum:Real=0.;
         if j<h {
             var i=begin;
             for(;i+3u<end;i+=4u){
@@ -189,7 +189,7 @@ fn scan(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lan
         let prev=position(b,max(1u,t)-1u,len);
         let off=row*p.stride;
         for(var j=lane;j<h;j+=256u){
-            var z=vec4f(0.);
+            var z=R4(0.);
             for(var i=0u;i<p.out;i++){
                 var v=state[base+i];
                 if t>0u {v=y[prev*p.out+i];}
@@ -217,13 +217,13 @@ fn scan(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lan
             let a=row*p.gates+j;
             let u=x[a]+z.x;
             if p.kind<2u {
-                let next=select(tanh(u),max(0.,u),p.kind==1u);
+                let next=select(recurrent_tanh(u),max(0.,u),p.kind==1u);
                 y[row*h+j]=next;
                 if p.save!=0u {tape[off+j]=next;}
             } else if p.kind==2u {
                 let r=sigmoid(u);
                 let update=sigmoid(x[a+h]+z.y);
-                let n=tanh(x[a+2u*h]+r*z.z);
+                let n=recurrent_tanh(x[a+2u*h]+r*z.z);
                 var old=state[base+j];
                 if t>0u {old=y[prev*h+j];}
                 y[row*h+j]=(1.-update)*n+update*old;
@@ -236,11 +236,11 @@ fn scan(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lan
             } else {
                 let i=sigmoid(u);
                 let f=sigmoid(x[a+h]+z.y);
-                let g=tanh(x[a+2u*h]+z.z);
+                let g=recurrent_tanh(x[a+2u*h]+z.z);
                 let o=sigmoid(x[a+3u*h]+z.w);
                 let old=state[base+p.out+j];
                 let c=f*old+i*g;
-                let raw=o*tanh(c);
+                let raw=o*recurrent_tanh(c);
                 state[base+p.out+j]=c;
                 if p.projection==0u {y[row*h+j]=raw;}
                 if p.save!=0u {
@@ -258,7 +258,7 @@ fn scan(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lan
         if p.projection!=0u {
             let at=select(b*h,off+6u*h,p.save!=0u);
             for(var j=lane;j<p.out;j+=256u){
-                var v=0.;
+                var v:Real=0.;
                 for(var i=0u;i<h;i++){v+=projection[j*h+i]*tape[at+i];}
                 y[row*p.out+j]=v;
             }
@@ -288,14 +288,14 @@ fn bptt(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lan
             storageBarrier();
         }
         for(var j=lane;j<h;j+=256u){
-            var dh=0.;
+            var dh:Real=0.;
             if p.projection!=0u {
                 for(var i=0u;i<p.out;i++){dh+=projection[i*h+j]*extra[at+i];}
             } else { dh=x[at+j]+state[base+j]; }
             let a=row*p.gates+j;
             let v=tape[off+j];
             if p.kind<2u {
-                let slope=select(1.-v*v,select(0.,1.,v>0.),p.kind==1u);
+                let slope=select(1.-v*v,select(Real(0.),Real(1.),v>0.),p.kind==1u);
                 y[a]=dh*slope;
             } else if p.kind==2u {
                 let r=v;
@@ -317,7 +317,7 @@ fn bptt(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lan
                 let g=tape[off+2u*h+j];
                 let o=tape[off+3u*h+j];
                 let old=tape[off+4u*h+j];
-                let c=tanh(tape[off+5u*h+j]);
+                let c=recurrent_tanh(tape[off+5u*h+j]);
                 let dc=state[base+p.out+j]+dh*o*(1.-c*c);
                 y[a]=dc*g*i*(1.-i);
                 y[a+h]=dc*old*f*(1.-f);
@@ -328,7 +328,7 @@ fn bptt(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lan
         }
         storageBarrier();
         for(var j=lane;j<p.out;j+=256u){
-            var d=0.;
+            var d:Real=0.;
             if p.kind==2u {
                 d=(x[at+j]+state[base+j])*tape[off+h+j];
                 for(var i=0u;i<p.gates;i++){d+=extra[row*p.gates+i]*wh[i*p.out+j];}

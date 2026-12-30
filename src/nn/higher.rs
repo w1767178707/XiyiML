@@ -62,3 +62,34 @@ pub(super) fn linear_operation(
         move |g| Ok(vec![linear_adjoint(g, &edges, &input_shape)?]),
     )
 }
+
+/// Replay a reference expression only when a differentiable VJP is requested.
+/// A fresh view per slot isolates partial derivatives even for f(x, x) or
+/// f(x, g(x)). The outer traversal accumulates those contributions once.
+pub(super) fn replay_vjp(
+    parents: &[Tensor],
+    seed: &Tensor,
+    expression: impl FnOnce(&[Tensor]) -> Result<Tensor>,
+) -> Result<Vec<Option<Tensor>>> {
+    let slots = parents
+        .iter()
+        .map(|x| x.reshape(x.shape_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let active: Vec<_> = slots
+        .iter()
+        .filter(|v| v.requires_grad())
+        .cloned()
+        .collect();
+    let out = expression(&slots)?;
+    let mut gradients = out.local_gradients(&active, seed, true)?.into_iter();
+    Ok(slots
+        .iter()
+        .map(|v| {
+            if v.requires_grad() {
+                gradients.next().flatten()
+            } else {
+                None
+            }
+        })
+        .collect())
+}

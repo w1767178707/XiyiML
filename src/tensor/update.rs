@@ -61,17 +61,21 @@ impl Tensor {
         let finite = match &*storage {
             Buffer::F32(values) => {
                 let out = candidate.f32_buffer(gradient.len());
+                let mut valid = true;
                 for ((dst, &v), &g) in out.iter_mut().zip(&values[span]).zip(gradient) {
                     *dst = update(f64::from(v), g) as f32;
+                    valid &= dst.is_finite();
                 }
-                out.iter().fold(true, |valid, x| valid & x.is_finite())
+                valid
             }
             Buffer::F64(values) => {
                 let out = candidate.f64_buffer(gradient.len());
+                let mut valid = true;
                 for ((dst, &v), &g) in out.iter_mut().zip(&values[span]).zip(gradient) {
                     *dst = update(v, g);
+                    valid &= dst.is_finite();
                 }
-                out.iter().fold(true, |valid, x| valid & x.is_finite())
+                valid
             }
             _ => unreachable!("contiguous SGD requires F32 or F64"),
         };

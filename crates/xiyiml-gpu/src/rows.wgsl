@@ -101,6 +101,14 @@ fn rows(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32
     }
     let mean=select(0.,total/n,centered);
     if p.op==15u || p.op==16u {
+        if p.width==p.correction {
+            for(var j=lane;j<p.width;j+=128u){
+                let i=base+j*p.stride;
+                let infinite = p.op==15u && (input_values[i]-pivot)!=mean;
+                result[i] = aux[row] * bitcast<f32>(select(0x7fc00000u, 0x7f800000u, infinite));
+            }
+            return;
+        }
         var scale=aux[row]/f32(p.width-p.correction);
         if p.op==15u {scale*=2.;} else {scale=select(scale/bias[row],0.,bias[row]==0.);}
         for(var j=lane;j<p.width;j+=128u){
@@ -124,7 +132,10 @@ fn rows(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32
         return;
     }
     if p.op==10u || p.op==11u {
-        let variance=denominator/f32(p.width-p.correction);
+        var variance=denominator/f32(p.width-p.correction);
+        if p.width==p.correction {
+            variance=bitcast<f32>(select(0x7fc00000u,0x7f800000u,denominator>0.));
+        }
         if lane==0u {result[row]=select(variance,sqrt(variance),p.op==11u);}
         return;
     }

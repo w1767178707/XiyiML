@@ -461,3 +461,35 @@ fn fused_mse_preserves_finite_overflow_empty_aliases_and_stale_targets() -> Resu
     assert_eq!(xiyiml::loss::mse(&large, &zero)?.item()?, expected);
     Ok(())
 }
+
+#[test]
+fn mse_reuses_only_dead_adjoint_storage_across_training_batches() -> Result<()> {
+    use xiyiml::{DType, Tensor, loss};
+    for kind in [DType::F32, DType::F64] {
+        let x = Tensor::full(&[65536], 2., kind)?;
+        x.set_requires_grad(true)?;
+        let output = x.scale(2.)?;
+        output.retain_grad();
+        let y = Tensor::full(&[65536], 3., kind)?;
+        let objective = loss::mse(&output, &y)?;
+        objective.backward()?;
+        let expected = vec![2. / 65536.; 65536];
+        assert_eq!(output.grad().as_deref(), Some(expected.as_slice()));
+        for (width, target) in [(65536, 7.), (65537, 3.), (65536, -2.)] {
+            let input = Tensor::full(&[width], 1., kind)?;
+            input.set_requires_grad(true)?;
+            let target = Tensor::full(&[width], target, kind)?;
+            loss::mse(&input.scale(3.)?, &target)?.backward()?;
+            let g = input.grad().unwrap();
+            let value = (2. / width as f64) * (3. - target.data()[0]) * 3.;
+            assert!(g.iter().all(|&v| (v - value).abs() < 1e-13));
+        }
+        assert_eq!(output.grad().as_deref(), Some(expected.as_slice()));
+        x.zero_grad();
+        objective.backward()?;
+        assert!(x.grad().unwrap().iter().all(|&v| v == 4. / 65536.));
+        y.assign(&vec![9.; 65536])?;
+        assert!(objective.backward().is_err());
+    }
+    Ok(())
+}

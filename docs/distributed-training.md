@@ -10,7 +10,89 @@
 | 每个进程有一张或多张 GPU | `DataParallel::with_sharded_optimizer` | 在 CPU 上分片更新 SGD、Adam 或 AdamW，再把更新后的权重写回设备 |
 | 单次前向或反向占用过大 | `train_batch_microbatched` | 限制每卡每轮样本数，整个批次只做一次更新 |
 
-GPU 接口位于完整源码中的独立 crate `crates/xiyiml-gpu`。GPU 训练使用 F32 权重。所有模式下，前向和反向仍需要完整的模型副本。
+GPU 接口位于完整源码中的独立 crate `crates/xiyiml-gpu`。使用 `DataParallel` 管理 F32 副本，使用 `DataParallel64` 管理 F64 副本。前向和反向仍需要完整的模型副本。
+
+## 在部署机器上验证训练
+
+从仓库根目录运行以下命令。工具仅依赖 Python 3 标准库，默认由 Cargo 编译并运行指定的 Rust 测试。命令互相独立。只有一张卡时也可以执行精度检查。
+
+`inventory` 可在编译前查看本机 Vulkan 驱动声明的精度特性和同型号设备候选。这个可选命令需要系统已安装 `vulkaninfo`，不会启动训练或连接其他主机。
+
+```powershell
+python tools/check_training_hardware.py --report inventory.json inventory
+```
+
+- `status=observed` 表示已枚举硬件。`declared_features` 只记录驱动明确列出的值，缺少的字段表示未知。`matrix_extensions` 记录相关 Vulkan 扩展，`cooperative_matrix_stages` 在可读取时给出协作矩阵支持的着色器阶段。排查时一并检查驱动版本和子组大小。即使 `shaderBFloat16CooperativeMatrix` 为真，仍需确认目标矩阵尺寸、输入与累加类型组合以及实际执行结果。查询或测试中报告 `VK_ERROR_DEVICE_LOST` 时，该次结果标记为失败，即使子进程退出码为零。
+- `inventory` 和 `precision` 报告的 `precision_execution` 只描述本次命令。只读枚举时三个字段均为 `not_tested`。在 `precision` 中，`shader_f16` 可为 `passed`、`failed` 或 `unverified`。紧凑 BF16、FP8 测试不会执行原生协作矩阵，所以 `native_bf16_matrix` 和 `native_fp8_matrix` 保持 `not_tested`。历史实验结果需要单独核对。
+- `same_model_candidates` 按厂商编号、设备编号、类型和名称分组，只将具有不同有效设备 UUID 的适配器列为候选。报告不保存 UUID。候选为空时可能缺少足够的身份信息，可继续执行 `pair`。候选编号来自 `vulkaninfo`，与 XiyiML 优先独显的设备顺序可能不同，请勿直接作为 `rank --device` 参数。
+
+用以下命令实际运行 XiyiML 的训练和精度检查。
+
+```powershell
+python tools/check_training_hardware.py precision
+python tools/check_training_hardware.py pair --model NVIDIA
+python tools/check_training_hardware.py loopback
+```
+
+- `precision` 在首选硬件上检查 Vulkan 的 `SHADER_F16` 特性并实际运行半精度矩阵乘法，再检查 F16、BF16 的紧凑存储和 FP8 编解码及乘法。没有 `SHADER_F16` 时，即使 Rust 的拒绝用例通过，原生 F16 仍标为未验证。紧凑格式通过只确认数值与存储语义，原生 BF16、FP8 矩阵指令和专用硬件吞吐仍需额外实测。
+- `pair` 需要两个不同且型号相同的 Vulkan 适配器，省略 `--model` 时接受任意同型号组合。它会核对分片训练、分类和多输出更新。
+- `loopback` 在回环地址启动两个进程，各用本机设备 0、1。可使用异构设备。该结果只覆盖单机。
+
+退出码 0 表示所选测试通过、设备枚举成功或离线报告一致，1 表示编译或验证出错，2 表示参数无效或必要的工具、设备、特性缺失。输出中的 `UNVERIFIED` 项不能作为通过证据。原生 BF16 和 FP8 指令是额外列出的未验证项，不影响 `precision` 已执行项目的退出码。
+
+在子命令前加 `--report 文件名` 可保存带版本的 JSON 报告，例如 `python tools/check_training_hardware.py --report precision.json precision`。读取报告时检查本次退出码、`schema`（`xiyiml.training-hardware.v1`）、`mode` 和 `status`。各项结果在 `checks` 中，`unverified` 列出当前模式无法证明的能力。缺少同型号双卡会得到 `unverified`，编译错误或结果不符会得到 `failed`。命令行参数错误发生在生成报告前。
+
+已预编译测试程序时，可把二进制文件按套件名放入同一目录，在子命令前传入 `--bin-dir <目录>`。例如 Windows 的 `pair` 读取 `data_parallel.exe`，`precision` 读取 `amp.exe`、`packed16.exe` 和 `quantization.exe`，`loopback` 与 `rank` 读取 `sharded_training.exe`。请使用同一源码版本的可信构建。
+
+### 双机分片训练
+
+先在每台机器运行 `python tools/check_training_hardware.py --help` 并准备同一版本的源码与依赖。也可以提前在每台机器执行 `cargo test --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --test sharded_training --no-run`，避免首轮编译耗时超过 90 秒的会合超时。
+
+仅在互信、隔离的网络上使用 `--trusted`。进程组传输明文且不认证对端。将下面两条命令中的 `192.0.2.10` 都替换为秩 0 主机的具体内网 IP，端口须相同。先在秩 0 主机运行第一条命令，再在另一台机器运行第二条。每条命令只启动本机一个训练进程。
+
+```powershell
+python tools/check_training_hardware.py --report rank0.json rank --rank 0 --device 0 --coordinator 192.0.2.10:29450 --trusted --run-id trial-001
+python tools/check_training_hardware.py --report rank1.json rank --rank 1 --device 0 --coordinator 192.0.2.10:29450 --trusted --run-id trial-001
+```
+
+两个进程以 9 和 5 个样本训练，检查无效标签回滚和三步分片 AdamW 的损失、参数与预测，参照为 CPU 全批量结果。若在同一台机器的两个终端分别运行，改用 `127.0.0.1:29450` 并去掉 `--trusted`，秩 1 可改用本机设备 1。单机测试只确认本地路径。
+
+双机对照前同步时钟，每次运行给两端指定同一个全新的 `--run-id`。将两个 JSON 文件放到同一目录后，在该目录下指定脚本路径运行离线核对。例如文件在仓库根目录时执行
+
+```powershell
+python tools/check_training_hardware.py --report comparison.json compare-ranks rank0.json rank1.json
+```
+
+每个 `rank` 进程应只输出一次该秩的设备名称和一次匹配的完成确认。重复、冲突或空白设备记录会导致核验失败。`compare-ranks` 仅读取本地报告，要求同次运行、同一非回环协调地址、两个不同主机名、执行时间重叠、秩 0 和 1 分别通过。主机名采用不区分大小写的短名称，完整 IP 地址按地址值比较，拒绝回环地址。输出文件不能覆盖任一输入，包括通过硬链接指向的同一文件。
+
+退出码 0 和 `consistent` 只表示记录一致。`unverified` 仍包含 `distinct_physical_hosts`。容器也可使用不同主机名，请结合真实机器清单和运行日志确认后再记录双机实测结果。报告含主机名、地址及设备型号，分享前请检查内容。可以用 `python -B tools/test_check_training_hardware.py -v` 离线检查报告逻辑。
+
+## 选择同型号 GPU
+
+`Gpu::available_devices()?` 只枚举设备。调用 `Gpu::matching_group("RTX", 2)?` 可一次打开两个型号相同、名称包含 RTX 的 Vulkan 适配器。名称条件不区分大小写，空字符串接受任意型号。匹配同时检查厂商编号、设备编号、名称及设备类型。设备不足会返回可用设备列表，不会重复打开同一个适配器填补空位。
+
+在有同型号双卡的 Windows 主机上，可用以下 PowerShell 命令验证不等长分片、参数同步、多输出训练与分类更新。设置 `XIYIML_SAME_GPU` 会强制要求同型号适配器，默认测试使用前两个 Vulkan 适配器，允许型号不同。
+
+```powershell
+$env:XIYIML_SAME_GPU = 'RTX'
+try {
+    cargo test --locked --manifest-path crates/xiyiml-gpu/Cargo.toml --test data_parallel -- --ignored --nocapture
+} finally {
+    Remove-Item Env:XIYIML_SAME_GPU
+}
+```
+
+## 在各设备上保留推理结果
+
+使用现有副本处理单输入、单输出模型时，先按设备顺序在各自的 GPU 上放置输入。各分片可以有不同的批量大小。
+
+```rust
+let parallel = xiyiml_gpu::DataParallel::new(&model, &devices)?;
+let inputs = [devices[0].upload(&first)?, devices[1].upload(&second)?];
+let outputs = parallel.forward_shards(&[&inputs[0], &inputs[1]])?;
+```
+
+返回值按设备顺序排列，每个张量留在原来的 GPU。若已经分别绑定了 F32 模型，可直接调用 `xiyiml_gpu::data_parallel(replicas, inputs)`。函数会先校验分片数和设备归属，副本之间的权重一致性由调用方维护。F64 用 `upload_f64` 配合 `DataParallel64::forward_shards`。
 
 ## 进程组与集合通信
 

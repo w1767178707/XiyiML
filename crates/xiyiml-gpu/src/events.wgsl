@@ -67,6 +67,72 @@ fn spike_linear(@builtin(global_invocation_id) id:vec3u) {
     dst[i]=sum;
 }
 
+// Read two selected columns per iteration while preserving the order of
+// additions and avoiding even a speculative weight load for silent inputs.
+fn add_word(mask:u32,base:u32,output:u32,initial:f32)->f32 {
+    var bits=mask;
+    var sum=initial;
+    while bits!=0u {
+        let a=weight[(base+firstTrailingBit(bits))*p.outputs+output];
+        bits&=bits-1u;
+        if bits==0u {sum+=a;break;}
+        let b=weight[(base+firstTrailingBit(bits))*p.outputs+output];
+        bits&=bits-1u;
+        sum+=a;
+        sum+=b;
+    }
+    return sum;
+}
+
+// The host selects this entry only for sparse, 128-bit aligned input rows.
+@group(0) @binding(1) var<storage,read> packs:array<vec4u>;
+@compute @workgroup_size(128)
+fn spike_linear_sparse(@builtin(global_invocation_id) id:vec3u) {
+    let i=index(id);
+    if i>=p.count {return;}
+    let output=i%p.outputs;
+    let groups=p.inputs>>7u;
+    let start=(i/p.outputs)*groups;
+    var sums=vec4f(0.);
+    for(var j=0u;j<groups;j++){
+        let v=packs[start+j];
+        if !any(v!=vec4u(0u)){continue;}
+        let base=j*128u;
+        sums.x=add_word(v.x,base,output,sums.x);
+        sums.y=add_word(v.y,base+32u,output,sums.y);
+        sums.z=add_word(v.z,base+64u,output,sums.z);
+        sums.w=add_word(v.w,base+96u,output,sums.w);
+    }
+    // Same four partial sums as the workgroup version below.
+    var sum=(sums.x+sums.y)+(sums.z+sums.w);
+    if p.bias!=0u {sum+=bias[output];}
+    dst[i]=sum;
+}
+
+// Word-aligned [rows,K] and [K,N]. Each set bit reads 32 adjacent weights.
+// Split K into four stripes so even a row of all ones has short dependency chains.
+var<workgroup> sums:array<f32,128>;
+@compute @workgroup_size(128)
+fn spike_linear_wide(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32) {
+    let tile=(group.x+group.y*65535u)*32u;
+    if tile>=p.count {return;}
+    let i=tile+(lane&31u);
+    let output=i%p.outputs;
+    let words=p.inputs>>5u;
+    let start=(i/p.outputs)*words;
+    var sum=0.;
+    for(var word=lane>>5u;word<words;word+=4u) {
+        sum=add_word(spikes[start+word],word*32u,output,sum);
+    }
+    sums[lane]=sum;
+    workgroupBarrier();
+    if lane<32u {
+        sum=(sum+sums[lane+32u])+(sums[lane+64u]+sums[lane+96u]);
+        if p.bias!=0u {sum+=bias[output];}
+        dst[i]=sum;
+    }
+}
+
 // Each invocation owns eight input weights for one output. Read an output
 // gradient only for nonempty groups. Frame padding differs from flat uploads.
 @compute @workgroup_size(128)

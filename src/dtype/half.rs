@@ -1,4 +1,4 @@
-//! Safe binary16/bfloat16 conversion with the PyTorch CPU F32 narrowing step.
+//! Safe single-round binary16 and bfloat16 conversion.
 use super::DType;
 
 fn round_shift(value: u64, shift: u32) -> u64 {
@@ -14,9 +14,8 @@ fn round_shift(value: u64, shift: u32) -> u64 {
     upper + u64::from(remainder > midpoint || remainder == midpoint && upper & 1 != 0)
 }
 pub fn encode(value: f64, bfloat: bool) -> u16 {
-    // Native CPU F64 -> half casts narrow through F32, including double-round
-    // boundary behavior. The following integer conversion performs RNE.
-    let bits = f64::from(value as f32).to_bits();
+    // Rounding via f32 loses the side of a tie for nearby f64 inputs.
+    let bits = value.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
     let exp = ((bits >> 52) & 0x7ff) as i32;
     let frac = bits & ((1u64 << 52) - 1);

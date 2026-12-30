@@ -14,19 +14,52 @@ enum Mode {
 #[derive(Debug, Clone)]
 pub(crate) struct Dropout<'a> {
     source: &'a dyn Module,
+    training: bool,
     probability: f64,
     channel: bool,
+    mask_axes: Option<fn(usize) -> Result<usize>>,
     alpha: bool,
     pub(crate) stream: Buffer,
     saved: RefCell<Option<Buffer>>,
 }
 
 impl<'a> Dropout<'a> {
+    pub(super) fn set_training(&mut self, training: bool) {
+        self.training = training;
+        self.saved.get_mut().take();
+    }
+
+    pub(crate) fn belongs_to(&self, source: &dyn Module) -> bool {
+        std::ptr::addr_eq(self.source, source)
+    }
+
+    pub(crate) fn dense(gpu: &Gpu, source: &'a dyn Module, probability: f64) -> Result<Self> {
+        Ok(Self {
+            source,
+            probability,
+            channel: false,
+            mask_axes: None,
+            alpha: false,
+            training: source.is_training(),
+            stream: gpu.rng_stream(source)?,
+            saved: RefCell::default(),
+        })
+    }
     pub(crate) fn lower(gpu: &Gpu, any: &'a dyn Any) -> Result<Option<Self>> {
+        let mut mask_axes: Option<fn(usize) -> Result<usize>> = None;
         let (source, probability, channel, alpha): (&dyn Module, _, _, _) =
             if let Some(d) = any.downcast_ref::<nn::Dropout>() {
                 (d, d.probability(), false, false)
             } else if let Some(d) = any.downcast_ref::<nn::ChannelDropout>() {
+                (d, d.probability(), true, false)
+            } else if let Some(d) = any.downcast_ref::<nn::Dropout1d>() {
+                mask_axes = Some(nn::Dropout1d::mask_axes);
+                (d, d.probability(), true, false)
+            } else if let Some(d) = any.downcast_ref::<nn::Dropout2d>() {
+                mask_axes = Some(nn::Dropout2d::mask_axes);
+                (d, d.probability(), true, false)
+            } else if let Some(d) = any.downcast_ref::<nn::Dropout3d>() {
+                mask_axes = Some(nn::Dropout3d::mask_axes);
                 (d, d.probability(), true, false)
             } else if let Some(d) = any.downcast_ref::<nn::AlphaDropout>() {
                 (d, d.probability(), false, true)
@@ -46,13 +79,15 @@ impl<'a> Dropout<'a> {
             source,
             probability,
             channel,
+            mask_axes,
             alpha,
+            training: source.is_training(),
             stream: gpu.rng_stream(source)?,
             saved: RefCell::default(),
         }))
     }
 
-    pub(super) fn checkpoint_stream(&self) -> (&Buffer, String) {
+    pub(crate) fn checkpoint_stream(&self) -> (&Buffer, String) {
         (
             &self.stream,
             format!(
@@ -61,13 +96,13 @@ impl<'a> Dropout<'a> {
                 self.channel,
                 self.alpha,
                 self.source.step_mode(),
-                self.source.is_training()
+                self.training
             ),
         )
     }
 
     pub(crate) fn sync_rng(&self, gpu: &Gpu) -> Result<()> {
-        if !self.source.is_training() || self.probability == 0. || self.probability == 1. {
+        if self.probability == 0. || self.probability == 1. {
             return Ok(());
         }
         gpu.sync_rng_stream(self.source, &self.stream)
@@ -89,6 +124,12 @@ impl<'a> Dropout<'a> {
     pub(super) fn sampled(&self, x: &GpuTensor) -> Result<(GpuTensor, GpuTensor)> {
         let local = self.clone();
         Ok((local.run(x, false)?, local.apply(x, Mode::Slope)?))
+    }
+
+    /// Reconstruct the derivative from a tape's seed, without consuming it
+    /// or advancing the shared random stream.
+    pub(super) fn retained_slope(&self, x: &GpuTensor) -> Result<GpuTensor> {
+        self.clone().apply(x, Mode::Slope)
     }
 
     pub(crate) fn distribution(&self, shape: &[usize], n: usize) -> Result<Option<Distribution>> {
@@ -114,7 +155,9 @@ impl<'a> Dropout<'a> {
         } else {
             (n, 1)
         };
-        let spatial = if self.channel {
+        let spatial = if let Some(axes) = self.mask_axes {
+            frame[axes(frame.len())?..].iter().product::<usize>()
+        } else if self.channel {
             let min = if self.alpha || self.source.step_mode().is_some() {
                 2
             } else {
@@ -127,22 +170,52 @@ impl<'a> Dropout<'a> {
         } else {
             1
         };
-        let prob = self.probability;
-        if !self.source.is_training() || prob == 0. {
+        if !self.training || self.probability == 0. {
             return Ok(None);
         }
+        Ok(Some(Distribution::new(
+            self.probability,
+            self.alpha,
+            n,
+            stride,
+            extent,
+            spatial,
+        )))
+    }
+
+    fn apply(&self, x: &GpuTensor, mode: Mode) -> Result<GpuTensor> {
+        let Some(distribution) = self.distribution(x.shape(), x.numel())? else {
+            return if mode == Mode::Slope {
+                x.affine(0., 1.)
+            } else {
+                Ok(x.clone())
+            };
+        };
+        distribution.apply(x, mode, &self.stream, &mut self.saved.borrow_mut())
+    }
+}
+
+impl Distribution {
+    fn new(
+        prob: f64,
+        is_alpha: bool,
+        n: usize,
+        stride: usize,
+        extent: usize,
+        spatial: usize,
+    ) -> Self {
         if prob == 1. {
-            return Ok(Some(Distribution {
+            return Self {
                 params: [0; 6],
                 scale: 0.,
                 alpha: 0.,
                 bias: 0.,
-            }));
+            };
         }
         let keep = 1. - prob;
         let cutoff = (keep * (1u64 << 53) as f64).ceil() as u64;
-        let alpha = if self.alpha { -1.7580993408473766 } else { 0. };
-        let scale = if self.alpha {
+        let alpha = if is_alpha { -1.7580993408473766 } else { 0. };
+        let scale = if is_alpha {
             1. / (keep * (1. + prob * alpha * alpha)).sqrt()
         } else {
             keep.recip()
@@ -160,27 +233,59 @@ impl<'a> Dropout<'a> {
             },
             (cutoff >> 21).min(u32::MAX as u64) as u32,
         ];
-        Ok(Some(Distribution {
+        Self {
             params,
             scale,
             alpha,
             bias,
-        }))
+        }
     }
-    fn apply(&self, x: &GpuTensor, mode: Mode) -> Result<GpuTensor> {
-        let Some(Distribution {
+
+    /// The dense CPU recurrence draws masks in batch-major order, even for
+    /// sequence-first inputs. Packed sequences already have the correct order.
+    pub(crate) fn recurrent(
+        probability: f64,
+        n: usize,
+        width: usize,
+        time_major_batch: Option<usize>,
+    ) -> Self {
+        let mut dist = Self::new(probability, false, n, n, 1, 1);
+        if let Some(batch) = time_major_batch {
+            dist.params[1..4].copy_from_slice(&[width as u32, batch as u32, 0]);
+        }
+        dist
+    }
+
+    pub(crate) fn interlayer(
+        x: &GpuTensor,
+        probability: f64,
+        time_major_batch: Option<usize>,
+        stream: &Buffer,
+        seed: &mut Option<Buffer>,
+        reverse: bool,
+    ) -> Result<GpuTensor> {
+        let dist = Self::recurrent(probability, x.numel(), x.shape()[1], time_major_batch);
+        let mode = if reverse {
+            Mode::Backward
+        } else {
+            Mode::Forward
+        };
+        dist.apply(x, mode, stream, seed)
+    }
+
+    fn apply(
+        self,
+        x: &GpuTensor,
+        mode: Mode,
+        stream: &Buffer,
+        saved: &mut Option<Buffer>,
+    ) -> Result<GpuTensor> {
+        let Distribution {
             params: header,
             scale,
             alpha,
             bias,
-        }) = self.distribution(x.shape(), x.numel())?
-        else {
-            return if mode == Mode::Slope {
-                x.affine(0., 1.)
-            } else {
-                Ok(x.clone())
-            };
-        };
+        } = self;
         if scale == 0. {
             return x.scale(0.);
         }
@@ -197,19 +302,13 @@ impl<'a> Dropout<'a> {
         let groups = (x.numel() as u32).div_ceil(256);
         gpu.record(|enc| {
             let seed = if mode != Mode::Forward {
-                self.saved
+                saved
                     .take()
                     .ok_or_else(|| invalid("dropout forward missing"))?
             } else {
                 let seed = (*gpu.allocate(&[2])?.buffer).clone();
-                gpu.dispatch(
-                    enc,
-                    &gpu.0.dropout[0],
-                    &params,
-                    &[&seed, &self.stream],
-                    [1, 1],
-                )?;
-                self.saved.replace(Some(seed.clone()));
+                gpu.dispatch(enc, &gpu.0.dropout[0], &params, &[&seed, stream], [1, 1])?;
+                saved.replace(seed.clone());
                 seed
             };
             gpu.dispatch(

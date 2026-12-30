@@ -188,13 +188,8 @@ fn activation_boundaries_nonfinite_values_and_masked_seed_selection() -> Result<
         .sum()?
         .gradients(std::slice::from_ref(&x), None, true)?
         .remove(0);
-    close(&numeric.data()[..6], &fixture()["elu.limits_g"][..6], 1e-12);
+    close(&numeric.data(), &fixture()["elu.limits_g"], 1e-12);
     close(&graph.data(), &numeric.data(), 1e-12);
-    // Preserve the pre-existing ELU numeric rule at NaN (NaN slope). Native
-    // Torch selects its positive derivative there; no NaN-input AD parity is
-    // claimed for this older Tensor operation.
-    assert!(numeric.data()[6].is_nan());
-    assert_eq!(fixture()["elu.limits_g"][6], 1.);
     let zeros = Tensor::parameter(vec![-0.5, 0., 0.5], vec![3])?;
     for y in [
         functional::threshold(&zeros, 0.5, -1.)?,
@@ -212,7 +207,7 @@ fn activation_boundaries_nonfinite_values_and_masked_seed_selection() -> Result<
         );
     }
     let soft = functional::softshrink(&zeros, 0.5)?.data();
-    assert!(soft[0].is_sign_negative());
+    assert!(!soft[0].is_sign_negative());
     assert!(!soft[1].is_sign_negative());
     Ok(())
 }
@@ -482,5 +477,170 @@ fn sequential_layers_train_and_keep_parameter_registration() -> Result<()> {
             .iter()
             .all(|v| v.is_finite())
     );
+    Ok(())
+}
+
+#[test]
+fn gelu_blocks_match_scalar_values_slopes_and_graph_on_strided_views() -> Result<()> {
+    let mut values = (0..257)
+        .map(|i| (i as f64 - 128.) * (2.5 / 128.))
+        .collect::<Vec<_>>();
+    values.extend([-8., -3.1, -0., 0., 2.50001, 4., 8.]);
+    for dtype in [DType::F32, DType::F64, DType::F16, DType::BF16] {
+        let x = param(values.clone(), vec![8, 33], dtype)?.transpose_dim(0, 1)?;
+        let tol = match dtype {
+            DType::F64 => 2e-13,
+            DType::F32 => 3e-7,
+            DType::F16 => 0.004,
+            _ => 0.025,
+        };
+        for gelu in [Tensor::gelu, Tensor::gelu_tanh] {
+            let y = gelu(&x)?;
+            let mut expected = Vec::new();
+            let mut slopes = Vec::new();
+            // Singletons take the scalar tail path, including for F32/F64.
+            for v in x.data() {
+                let scalar = param(vec![v], vec![1], dtype)?;
+                let z = gelu(&scalar)?;
+                z.backward()?;
+                expected.push(z.item()?);
+                slopes.push(scalar.grad().unwrap()[0]);
+            }
+            close(
+                &y.data(),
+                &expected,
+                if dtype == DType::F64 { 2e-14 } else { 0. },
+            );
+            assert_eq!(y.data(), gelu(&x.detach())?.data());
+            let loss = y.sum()?;
+            let grad = loss.gradients(std::slice::from_ref(&x), None, false)?;
+            let replay = loss.gradients(std::slice::from_ref(&x), None, true)?;
+            close(&grad[0].data(), &slopes, tol);
+            close(&grad[0].data(), &replay[0].data(), tol);
+            let hvp = loss.hvp(&x, &x.ones_like()?, false)?;
+            assert!(hvp.data().iter().all(|v| v.is_finite()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gelu_center_and_mixed_tail_blocks_preserve_f32_rounding() -> Result<()> {
+    let xs = [
+        0.0f32,
+        -0.0,
+        f32::from_bits(1),
+        -f32::MIN_POSITIVE,
+        -1.25,
+        -1.25f32.next_down(),
+        1.25,
+        1.25f32.next_down(),
+        -1.25f32.next_up(),
+        1.25f32.next_up(),
+        -2.5,
+        2.5,
+        8.,
+        -1.0,
+        0.7,
+        2.5f32.next_up(),
+        -8.,
+        0.3,
+        -2.,
+    ];
+    let x = Tensor::from_f32_values(xs.to_vec(), vec![xs.len()])?;
+    x.set_requires_grad(true)?;
+    let y = x.gelu()?;
+    let seed = (1..=xs.len()).map(|i| 0.125 * i as f64).collect::<Vec<_>>();
+    y.backward_with_grad(&seed)?;
+    let values = y.data_f32_bits()?;
+    let adjoints = x.grad().unwrap();
+    for (i, v) in xs.into_iter().enumerate() {
+        let scalar = Tensor::from_f32_values(vec![v], vec![1])?;
+        scalar.set_requires_grad(true)?;
+        let y = scalar.gelu()?;
+        y.backward_with_grad(&[seed[i]])?;
+        assert_eq!(values[i], y.data_f32_bits()?[0], "GELU at {v}");
+        assert!((adjoints[i] - scalar.grad().unwrap()[0]).abs() < 2e-7);
+    }
+    Ok(())
+}
+
+#[test]
+fn gelu_f32_dense_tiles_match_short_blocks_with_and_without_grad() -> Result<()> {
+    let mut xs = (1..=259)
+        .map(|i| ((f64::from(i) * 0.3).sin() + 0.12) as f32)
+        .collect::<Vec<_>>();
+    xs[32] = 0.002965; // Near a rounding midpoint, forcing a tile retry.
+    xs[63] = -0.0;
+    xs[87] = -1.25;
+    xs[110] = 2.5f32.next_up(); // A mixed tile before two full central tiles.
+    xs[192] = -2.5f32.next_up();
+    xs[229] = 0.002965; // Retry in the last full tile before a scalar tail.
+    let seed = (1..=xs.len()).map(|i| 0.125 * i as f64).collect::<Vec<_>>();
+    let x = Tensor::from_f32_values(xs.clone(), vec![xs.len()])?;
+    x.set_requires_grad(true)?;
+    let y = x.gelu()?;
+    y.backward_with_grad(&seed)?;
+    let values = y.data_f32_bits()?;
+    let grad = x.grad().unwrap();
+    assert_eq!(values, x.detach().gelu()?.data_f32_bits()?);
+    for (i, block) in xs.chunks(16).enumerate() {
+        let range = i * 16..i * 16 + block.len();
+        let a = Tensor::from_f32_values(block.to_vec(), vec![block.len()])?;
+        a.set_requires_grad(true)?;
+        let b = a.gelu()?;
+        b.backward_with_grad(&seed[range.clone()])?;
+        assert_eq!(values[range.clone()], b.data_f32_bits()?[..]);
+        assert_eq!(grad[range], a.grad().unwrap()[..]);
+    }
+    Ok(())
+}
+
+#[test]
+fn gelu_typed_vjp_rounds_once_and_merges_other_branches() -> Result<()> {
+    let shape = vec![3, 1031];
+    let n = shape.iter().product();
+    let seed = Tensor::new_with_dtype(
+        (0..n).map(|i| (i as f64 - 730.) / 31.).collect(),
+        vec![1031, 3],
+        DType::F32,
+    )?
+    .transpose(0, 1)?;
+    for tanh in [false, true] {
+        let x = param(
+            (0..n).map(|i| (i as f64 - 1200.) / 175.).collect(),
+            shape.clone(),
+            DType::F32,
+        )?;
+        let y = if tanh { x.gelu_tanh()? } else { x.gelu()? };
+        y.backward_with_grad(&seed.data())?;
+        let expected: Vec<_> = x
+            .grad()
+            .unwrap()
+            .into_iter()
+            .map(|v| f64::from(v as f32))
+            .collect();
+        for _ in 0..2 {
+            let dx = y
+                .gradients(std::slice::from_ref(&x), Some(&seed), false)?
+                .remove(0);
+            assert_eq!(dx.dtype(), DType::F32);
+            close(&dx.data(), &expected, 0.);
+        }
+
+        // Use two roots so one branch gets a typed seed and the other
+        // leaves its partial gradient on the intermediate, in either order.
+        let h = x.square()?;
+        let a = if tanh { h.gelu_tanh()? } else { h.gelu()? };
+        let b = h.square()?;
+        let inputs = std::slice::from_ref(&x);
+        let da = a.gradients(inputs, Some(&seed), false)?.remove(0);
+        let db = b.gradients(inputs, Some(&seed), false)?.remove(0);
+        for outputs in [[a.clone(), b.clone()], [b, a]] {
+            let both =
+                xiyiml::autograd::gradients(&outputs, inputs, &[Some(&seed), Some(&seed)], false)?;
+            close(&both[0].data(), &da.add(&db)?.data(), 3e-7);
+        }
+    }
     Ok(())
 }

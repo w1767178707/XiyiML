@@ -277,6 +277,60 @@ fn check_draws<M: Module + 'static>(gpu: &Gpu, layer: M) -> Result<()> {
     Ok(())
 }
 #[test]
+#[ignore = "requires Vulkan compute with shader_float64"]
+fn replayable_random_layers_draw_once_per_request_across_all_inference_routes() -> Result<()> {
+    let gpu = Gpu::new()?;
+    if !gpu.supports_cable_f64() {
+        return Ok(());
+    }
+    let layer = Sequential::new()
+        .add(nn::Dropout::new(0.25, 411)?)
+        .add(nn::ChannelDropout::new(0.125, 312)?)
+        .add(nn::RRelu::new(0.1, 0.31, 78)?);
+    let cpu = Device::Cpu.bind_f64(&layer)?;
+    let dev = Device::Gpu(&gpu).bind_f64(&layer)?;
+    let x = input(&[3, 8, 23], 4)?;
+    let y = x.scale(-1.)?;
+    let gx = gpu.upload_f64(&x)?;
+    // Retain a view while the other output is recycled by the resident cache.
+    let old = dev.forward_resident_f64(&[&gx])?.remove(0);
+    let expected = cpu.predict(&x)?;
+    for _ in 0..4 {
+        let out = dev.forward_resident_f64(&[&gx])?.remove(0);
+        close(&cpu.predict(&x)?, &out.to_cpu()?, 3e-13);
+    }
+    close(&expected, &old.to_cpu()?, 3e-13);
+    for t in [&x, &y, &x] {
+        close(&cpu.predict(t)?, &dev.predict(t)?, 3e-13);
+    }
+    let mut stream = dev.bind_inference(&x)?;
+    assert!(stream.predict_many(&[x.clone(), y.unsqueeze(0)?]).is_err());
+    close(&cpu.predict(&x)?, &stream.predict()?, 3e-13);
+    for group in [[x.clone(), y.clone()], [y.clone(), x.clone()]] {
+        let start = gpu.transfer_stats();
+        let output = stream.predict_many(&group)?;
+        let delta = gpu.transfer_stats().since(start);
+        assert_eq!((delta.submissions, delta.waits), (1, 1));
+        close(&cpu.predict_many(&group)?, &output, 3e-13);
+        close(&cpu.predict(&group[1])?, &stream.predict()?, 3e-13);
+    }
+    // A following VJP must sample a fresh mask, and sync must include
+    // precisely the draws used in every command stream above.
+    let a = cpu.vjp(&[&x], &[&y])?;
+    let b = dev.vjp(&[&x], &[&y])?;
+    close(&a.outputs[0], &b.outputs[0], 3e-13);
+    close(
+        a.inputs[0].as_ref().unwrap(),
+        b.inputs[0].as_ref().unwrap(),
+        3e-13,
+    );
+    let state = layer.rng_states();
+    dev.sync_to_cpu()?;
+    assert_eq!(state, layer.rng_states());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires Vulkan compute"]
 fn double_random_layers_replay_derivatives_and_sync_streams() -> Result<()> {
     let gpu = Gpu::new()?;

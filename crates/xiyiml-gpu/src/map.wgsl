@@ -79,7 +79,13 @@ fn norm_pair(a:f32,b:f32)->f32 {
 }
 fn scalar(t:f32, d:bool, op:u32, pa:f32, pb:f32)->f32 {
     switch op {
-        case 0u: { return select(max(0.,t),select(0.,1.,t>0.),d); }
+        case 0u: {
+            // Preserve both signed zeros and NaNs even on drivers that contract
+            // a floating select into a maximum operation.
+            let bits=bitcast<u32>(t);
+            let negative=bits>0x80000000u && bits<=0xff800000u;
+            return select(bitcast<f32>(select(bits,0u,negative)),select(1.,0.,t<=0.),d);
+        }
         case 1u: { let s=sigmoid(t); return select(s,s*(1.-s),d); }
         case 2u: { let s=tanh(t); return select(s,1.-s*s,d); }
         case 3u: { let s=sigmoid(t); return select(t*s,s*(1.+t*(1.-s)),d); }
@@ -93,11 +99,15 @@ fn scalar(t:f32, d:bool, op:u32, pa:f32, pb:f32)->f32 {
             let f=tanh(k*t*(1.+z));
             return select(0.5*t*(1.+f),0.5*(1.+f+t*(1.-f*f)*k*(1.+3.*z)),d);
         }
-        case 6u: { return select(clamp(t,pa,pb),select(0.,1.,t>pa && t<pb),d); }
+        case 6u: {
+            let nan=(bitcast<u32>(t)&0x7fffffffu)>0x7f800000u;
+            let bounded=select(clamp(t,pa,pb),t,nan);
+            return select(bounded,select(0.,1.,t>pa && t<pb),d);
+        }
         case 7u: { let s=select(pa,1.,t>0.); return select(t*s,s,d); }
         case 8u: {
             if t > 0. {return select(t,1.,d)*pb;}
-            return pb*pa*select(exp(t)-1.,exp(t),d);
+            return pb*pa*select(exp_minus_one(t),exp(t),d);
         }
         case 9u: {
             let v=pa*t;

@@ -29,9 +29,9 @@ fn features(n: usize, d: usize) -> Result<Tensor> {
     )
 }
 
-fn train(group: CpuProcessGroup) -> Result<()> {
+fn train(group: CpuProcessGroup, device: usize) -> Result<()> {
     let rank = group.rank();
-    let gpu = Gpu::at_index(rank)?;
+    let gpu = Gpu::at_index(device)?;
     eprintln!("rank {rank} runs on {}", gpu.name());
     let model = Linear::new(2, 3, true, &mut Rng::new(13 + rank as u64))?;
     let reference = Linear::new(2, 3, true, &mut Rng::new(13))?;
@@ -94,10 +94,33 @@ fn train(group: CpuProcessGroup) -> Result<()> {
 fn two_process_two_adapters_offloaded_adamw() -> Result<()> {
     const ADDRESS: &str = "XIYIML_TEST_SHARDED_GPU";
     let timeout = Duration::from_secs(90);
+    // tools/check_training_hardware.py can launch one rank per process.
+    // A local device index does not have to equal the global rank.
+    if let Ok(raw) = std::env::var("XIYIML_VERIFY_COORDINATOR") {
+        let addr = raw.parse::<std::net::SocketAddr>().unwrap();
+        let rank = std::env::var("XIYIML_VERIFY_RANK")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let device = std::env::var("XIYIML_VERIFY_DEVICE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(addr.port() > 0);
+        let group = if addr.ip().is_loopback() {
+            CpuProcessGroup::connect(addr, rank, 2, timeout)?
+        } else {
+            assert_eq!(std::env::var("XIYIML_VERIFY_TRUSTED").as_deref(), Ok("1"));
+            CpuProcessGroup::connect_trusted(addr, rank, 2, timeout)?
+        };
+        train(group, device)?;
+        eprintln!("verified rank={rank} device={device}");
+        return Ok(());
+    }
     if let Ok(raw) = std::env::var(ADDRESS) {
         let addr = raw.parse::<std::net::SocketAddr>().unwrap();
         assert!(addr.ip().is_loopback());
-        return train(CpuProcessGroup::connect_trusted(addr, 1, 2, timeout)?);
+        return train(CpuProcessGroup::connect(addr, 1, 2, timeout)?, 1);
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut child = Command::new(std::env::current_exe()?)
@@ -109,7 +132,7 @@ fn two_process_two_adapters_offloaded_adamw() -> Result<()> {
         ])
         .env(ADDRESS, listener.local_addr()?.to_string())
         .spawn()?;
-    let result = CpuProcessGroup::from_trusted_listener(listener, 2, timeout).and_then(train);
+    let result = CpuProcessGroup::from_listener(listener, 2, timeout).and_then(|g| train(g, 0));
     let child = child.wait()?;
     result?;
     assert!(child.success());

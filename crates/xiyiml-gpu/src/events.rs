@@ -1,5 +1,11 @@
 use super::*;
+mod compact;
+mod fused;
+mod scatter;
 mod training;
+pub use compact::{GpuSpikeLinear16, PackedLinearGrad16};
+pub use fused::SpikeLinearVjp;
+pub use scatter::GpuSpikeEvents;
 pub use training::PackedLinearGrad;
 use xiyiml::snn::{
     events::{Binning, EventStream},
@@ -118,17 +124,25 @@ impl Gpu {
         self.bytes(packed.shape())?;
         let (words, tail) = packed.bytes().as_chunks::<4>();
         let mut data = Vec::with_capacity(packed.bytes().len().div_ceil(4));
-        data.extend(words.iter().copied().map(u32::from_le_bytes));
+        let mut count = 0usize;
+        data.extend(words.iter().map(|&bytes| {
+            let word = u32::from_le_bytes(bytes);
+            count += word.count_ones() as usize;
+            word
+        }));
         if !tail.is_empty() {
             let mut last = [0u8; 4];
             last[..tail.len()].copy_from_slice(tail);
-            data.push(u32::from_le_bytes(last));
+            let word = u32::from_le_bytes(last);
+            count += word.count_ones() as usize;
+            data.push(word);
         }
         Ok(GpuPackedSpikes {
             gpu: self.clone(),
-            buffer: self.init(&data, Usage::STORAGE),
+            buffer: self.init(&data, Usage::STORAGE).into(),
             shape: packed.shape().to_vec(),
             frame: 0,
+            known_count: Some(count),
         })
     }
 
@@ -148,12 +162,33 @@ impl Gpu {
     }
 }
 
+// The cache key must describe logical shapes, not just byte lengths.
+// References held by the cache never include a GPU context.
+pub(super) fn projection_inputs<'a>(
+    input: (&'a storage::Storage, &'a [usize]),
+    weight: &'a GpuTensor,
+    bias: Option<&'a GpuTensor>,
+    seed: Option<&'a GpuTensor>,
+) -> impl ExactSizeIterator<Item = (&'a storage::Storage, &'a [usize])> + Clone {
+    let binding = |t: &'a GpuTensor| (&t.buffer, t.shape());
+    let w = binding(weight);
+    [
+        input,
+        w,
+        seed.or(bias).map_or(w, binding),
+        bias.map_or(w, binding),
+    ]
+    .into_iter()
+    .take(2 + usize::from(seed.is_some()) + usize::from(bias.is_some()))
+}
+
 #[derive(Debug, Clone)]
 pub struct GpuPackedSpikes {
-    gpu: Gpu,
-    buffer: Buffer,
+    pub(super) gpu: Gpu,
+    pub(super) buffer: storage::Storage,
     shape: Vec<usize>,
-    frame: u32,
+    pub(super) frame: u32,
+    known_count: Option<usize>,
 }
 
 impl GpuPackedSpikes {
@@ -161,8 +196,9 @@ impl GpuPackedSpikes {
         let width = shape[1..].iter().product::<usize>();
         Self {
             gpu: words.gpu,
-            buffer: (*words.buffer).clone(),
+            buffer: words.buffer,
             shape: shape.to_vec(),
+            known_count: None,
             frame: if width.is_multiple_of(32) {
                 0
             } else {
@@ -171,11 +207,32 @@ impl GpuPackedSpikes {
         }
     }
 
+    /// Number of set bits if it is already known. Uploaded rasters are
+    /// immutable. Device-produced rasters can change at each replay and
+    /// return None without a synchronization or download.
+    pub fn known_count(&self) -> Option<usize> {
+        self.known_count
+    }
+
     pub fn storage_bytes(&self) -> u64 {
         self.buffer.size()
     }
     pub fn shape(&self) -> &[usize] {
         &self.shape
+    }
+
+    /// Treat [time, batch, ...] as independent [time * batch, ...] frames.
+    /// Preserve the device word padding between original time steps.
+    pub fn flatten_time_batch(&self) -> Result<Self> {
+        if self.shape.len() < 3 {
+            return Err(invalid("packed spikes need time, batch and feature axes"));
+        }
+        let mut view = self.clone();
+        view.shape.remove(0);
+        view.shape[0] = self.shape[0]
+            .checked_mul(self.shape[1])
+            .ok_or_else(|| invalid("packed batch overflow"))?;
+        Ok(view)
     }
 
     /// Expand the bitstream into a resident F32 tensor.
@@ -212,36 +269,65 @@ impl GpuPackedSpikes {
         }
         let [a, b] = weight.matrix()?;
         let (out, width) = if transposed { (b, a) } else { (a, b) };
-        let mut shape = self.shape.clone();
-        if shape.last() != Some(&width) || bias.is_some_and(|b| b.shape() != [out]) {
+        if self.shape.last() != Some(&width) || bias.is_some_and(|b| b.shape() != [out]) {
             return Err(invalid("packed spike input or bias width mismatch"));
         }
-        *shape.last_mut().unwrap() = out;
-        let y = gpu.allocate(&shape)?;
-        gpu.record(|e| {
-            gpu.dispatch(
-                e,
-                &gpu.0.events[3],
-                &[
-                    y.numel() as u32,
-                    width as u32,
-                    out as u32,
-                    bias.is_some() as u32,
-                    self.frame,
-                    transposed as u32,
-                    0,
-                    0,
-                ],
-                &[
-                    &self.buffer,
-                    &y.buffer,
-                    &weight.buffer,
-                    bias.map_or(&gpu.0.dummy, |b| &b.buffer),
-                ],
-                grid_128(y.numel()),
-            )?;
-            Ok(y)
-        })
+        gpu.0.projections.run_bindings(
+            gpu,
+            projection_inputs((&self.buffer, self.shape()), weight, bias, None),
+            &[self.frame, transposed as u32],
+            || {
+                let mut shape = self.shape.clone();
+                *shape.last_mut().unwrap() = out;
+                let y = gpu.allocate(&shape)?;
+                // Four independent word streams share one 32-column output tile.
+                let wide = transposed
+                    && width >= 256
+                    && width.is_multiple_of(32)
+                    && out.is_multiple_of(32)
+                    && self.frame == 0
+                    && y.numel() <= u32::MAX as usize / 4;
+                // At most one spike per two 128-bit packs on average. No readback
+                // to make this choice for device scans with changing firing rates.
+                let sparse = transposed
+                    && width.is_multiple_of(128)
+                    && self.frame == 0
+                    && self
+                        .known_count
+                        .is_some_and(|n| n <= self.shape.iter().product::<usize>() / 256);
+                let (kernel, lanes) = if sparse {
+                    (6, 1)
+                } else if wide {
+                    (5, 4)
+                } else {
+                    (3, 1)
+                };
+                gpu.record(|e| {
+                    gpu.dispatch(
+                        e,
+                        &gpu.0.events[kernel],
+                        &[
+                            y.numel() as u32,
+                            width as u32,
+                            out as u32,
+                            bias.is_some() as u32,
+                            self.frame,
+                            transposed as u32,
+                            0,
+                            0,
+                        ],
+                        &[
+                            &self.buffer,
+                            &y.buffer,
+                            &weight.buffer,
+                            bias.map_or(&gpu.0.dummy, |b| &b.buffer),
+                        ],
+                        grid_128(y.numel() * lanes),
+                    )?;
+                    Ok(y)
+                })
+            },
+        )
     }
 }
 
@@ -269,6 +355,21 @@ impl GpuSpikeLinear {
             let (spikes, voltage) = neuron.packed_forward(input, initial)?;
             Ok((self.forward(&spikes)?, voltage))
         })
+    }
+
+    /// Single-dispatch alternative to [Self::forward_neuron]. No global
+    /// spike raster is produced. Each row is owned by one workgroup.
+    /// Supply a matching [M,K] initial state for a single [M,K] batch.
+    pub fn forward_neuron_fused(
+        &self,
+        neuron: &GpuNeuron,
+        input: &GpuTensor,
+        initial: Option<&GpuTensor>,
+    ) -> Result<(GpuTensor, GpuTensor)> {
+        let (seq, single) = fused::sequence_input(input, initial)?;
+        let (y, v) =
+            neuron.project_fused(&seq, initial, &self.weight, self.bias.as_ref(), false)?;
+        Ok((fused::restore(y, single)?, v))
     }
     pub fn predict(&self, x: &Tensor) -> Result<Tensor> {
         let spikes = self.weight.gpu.upload_spikes(&PackedSpikes::pack(x)?)?;

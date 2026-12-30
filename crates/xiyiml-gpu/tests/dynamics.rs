@@ -118,6 +118,81 @@ fn compare<M: Model<N>, const N: usize>(
 
 #[test]
 #[ignore = "requires hardware Vulkan compute"]
+fn izhikevich_midpoint_rate_matches_explicit_spike_seeds() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let cell = Neuron::izhikevich(IzhikevichConfig::default())?
+        .with_solver(Solver::Midpoint, 2)?
+        .with_detach_reset(true);
+    let device = GpuStatefulNeuron::from_cpu(&gpu, &cell)?;
+    let (steps, width) = (31, 5);
+    let x = data(vec![35.; steps * width], &[steps, width])?;
+    let seed = data(vec![0.25, -1., 0., 1., -0.5], &[width])?;
+    x.set_requires_grad(true)?;
+    let (events, _) = cell.multi_step_with_state(&x, None)?;
+    let seeds: Vec<_> = seed
+        .data()
+        .repeat(steps)
+        .iter()
+        .map(|v| v / steps as f64)
+        .collect();
+    events.backward_with_grad(&seeds)?;
+    let pass = device.spike_rate_vjp(&gpu.upload(&x)?, None, &gpu.upload(&seed)?, None)?;
+    close(
+        &pass.grad_input.to_cpu()?,
+        &x.grad().unwrap(),
+        "rate gradient",
+    );
+    compare(&gpu, cell, 100.)
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn izhikevich_long_traces_match_cpu_after_repeated_resets() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let cell = Neuron::izhikevich(IzhikevichConfig::default())?
+        .with_surrogate(Surrogate::ATan { alpha: 0.05 })?;
+    let device = GpuStatefulNeuron::from_cpu(&gpu, &cell)?;
+    for (steps, lanes) in [(128, 256), (512, 32), (2048, 32)] {
+        let count = steps * lanes;
+        let x = data(
+            (0..count)
+                .map(|i| 35. * (1. + (i % 7) as f64 / 256.))
+                .collect(),
+            &[steps, lanes],
+        )?;
+        let seed = data(
+            (0..count).map(|i| (i % 17) as f64 / 8. - 1.).collect(),
+            &[steps, lanes],
+        )?;
+        x.set_requires_grad(true)?;
+        let (spikes, state) = cell.multi_step_with_state(&x, None)?;
+        spikes.backward_with_grad(&seed.data())?;
+        let gx = gpu.upload(&x)?;
+        let (events, terminal) = device.multi_step_with_state(&gx, None)?;
+        let pass = device.spikes_vjp(&gx, None, &gpu.upload(&seed)?, None)?;
+        let expected = spikes.data();
+        assert!(expected.iter().sum::<f64>() > 2. * lanes as f64);
+        assert_eq!(events.to_cpu()?.data(), expected);
+        assert_eq!(pass.spikes.to_cpu()?.data(), expected);
+        let end = terminal.to_cpu()?;
+        let saved = pass.state.to_cpu()?;
+        let dx = pass.grad_input.to_cpu()?;
+        close(&saved, &end.data(), "forward and training state");
+        assert!(dx.data().iter().all(|v| v.is_finite()));
+        // The portable FP32 integrator is covered by the short reference
+        // traces. Its per-stage rounding can compound over hundreds of steps.
+        if gpu.supports_f64() {
+            let cpu = Tensor::stack(&state, 0)?.data();
+            close(&end, &cpu, "Izhikevich final state");
+            close(&saved, &cpu, "Izhikevich training state");
+            close(&dx, &x.grad().unwrap(), "Izhikevich input gradient");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
 fn ionic_and_reset_dynamics() -> Result<()> {
     let g = Gpu::new()?;
     compare(&g, Neuron::adex(AdExConfig::default())?, 1400.)?;

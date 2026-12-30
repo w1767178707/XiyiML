@@ -6,13 +6,13 @@ use xiyiml::{optim::AdamConfig, snn::HhParameterTransfer};
 #[derive(Debug)]
 pub struct GpuCableAdam64 {
     optimizer: AdamConfig,
-    step: u64,
+    pub(super) step: u64,
     owner: Vec<Buffer>,
-    moments: Vec<GpuCableTensor64>,
+    pub(super) moments: Vec<GpuCableTensor64>,
 }
 
 fn validate(c: &AdamConfig) -> Result<()> {
-    if !(c.learning_rate > 0.
+    if !(c.learning_rate >= 0.
         && c.learning_rate.is_finite()
         && c.epsilon > 0.
         && c.epsilon.is_finite()

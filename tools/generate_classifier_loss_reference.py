@@ -70,6 +70,45 @@ for dtype, suffix in [(torch.float64,"f64"),(torch.float32,"f32")]:
             dot=dot+(g*v).sum()
         for i,h in enumerate(torch.autograd.grad(dot,[a,p,n])):emit(name+f".h{i}",h)
 
+for i, (weight, labels) in enumerate([
+    ([1., 2.], [-100, -100]), ([0., 1.], [0, -100]), ([-2., .5], [0, 1]), ([1., -1.], [0, 1])
+]):
+    x = torch.tensor([[1., -2.], [3., 5.]], dtype=torch.float64, requires_grad=True)
+    y = torch.tensor(labels)
+    w = torch.tensor(weight, dtype=x.dtype)
+    for name, objective in [
+        ("nll", F.nll_loss(x, y, weight=w)),
+        ("ce", F.cross_entropy(x, y, weight=w, label_smoothing=.1)),
+        ("linear", F.linear_cross_entropy(x, torch.eye(2, dtype=x.dtype), y,
+                                          weight=w, label_smoothing=.1)),
+    ]:
+        emit(f"edge{i}.{name}", objective)
+        emit(f"edge{i}.{name}.dx", torch.autograd.grad(objective, x)[0])
+
+for i, target in enumerate([[[2.,1.],[-.2,.1]], [[0.,0.],[0.,0.]]]):
+    x = torch.tensor([[1., -2.], [3., 5.]], dtype=torch.float64, requires_grad=True)
+    y = torch.tensor(target, dtype=x.dtype, requires_grad=True)
+    w = torch.tensor([1., -1.], dtype=x.dtype)
+    for name, objective in [
+        ("ce", F.cross_entropy(x, y, weight=w, label_smoothing=.1)),
+        ("linear", F.linear_cross_entropy(x, torch.eye(2, dtype=x.dtype), y,
+                                          weight=w, label_smoothing=.1)),
+    ]:
+        emit(f"raw{i}.{name}", objective)
+        grads = torch.autograd.grad(objective, (x, y), create_graph=True)
+        hvps = torch.autograd.grad(grads[0].square().sum()+grads[1].square().sum(), (x, y))
+        for j, grad in enumerate([*grads, *hvps]):
+            emit(f"raw{i}.{name}.{j}", grad)
+
+x = torch.tensor([0., 1e-15, .2, .9, 1.], dtype=torch.float64, requires_grad=True)
+y = torch.full_like(x, .4, requires_grad=True)
+bce = F.binary_cross_entropy(x, y, reduction="sum")
+dx, dy = torch.autograd.grad(bce, (x, y), create_graph=True)
+emit("bce.dx", dx)
+emit("bce.dy", dy)
+for i, t in enumerate(torch.autograd.grad(dx.sum(), (x, y))):
+    emit(f"bce.h{i}", t)
+
 path=Path(__file__).resolve().parents[1]/"tests/fixtures/classifier_loss_cpu.txt"
 path.write_text("\n".join(rows)+"\n",encoding="utf-8")
 print(f"wrote {len(rows)-2} arrays to {path}")

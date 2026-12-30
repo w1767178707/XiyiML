@@ -149,10 +149,6 @@ fn rhs(x: vec4f, current: f32, g: vec3f) -> Derivative {
         return derivative(dv,((u-p.b)*p.f-w)/p.e,
                           vec2f((activation/p.d-p.a)*enabled,-1.0)/p.cap,vec2f(p.f*enabled,-1.0)/p.e);
     }
-    if model == 1u {
-        return derivative(v*v*0.04+v*5.0+140.0-w+current,(v*p.b-w)*p.a,
-                          vec2f(0.08*v+5.0,-1.0),vec2f(p.a*p.b,-p.a));
-    }
     if model == 2u {
         let enabled = v>p.e;
         let h = select(0.0,p.c,enabled);
@@ -183,6 +179,8 @@ fn rhs(x: vec4f, current: f32, g: vec3f) -> Derivative {
 }
 struct Stages {
     next: vec4f,
+    // Izhikevich applies the reset before rounding its next state to FP32.
+    izh_fired: bool,
     j1: mat4x4f, j2: mat4x4f, j3: mat4x4f, j4: mat4x4f,
     channel: mat4x3f,
 }
@@ -197,6 +195,12 @@ fn can_fire(x: vec4f) -> bool {
 
 fn integrate(x: vec4f, current: f32, g: vec3f) -> Stages {
     var s: Stages;
+    if model == 1u {
+        let izh = izh_integrate(x.xy, current);
+        s.next = vec4f(izh.next,0.0,0.0);
+        s.izh_fired = izh.fired;
+        return s;
+    }
     let dt = p.dt;
     if model == 4u {
         if can_fire(x) {
@@ -212,9 +216,6 @@ fn integrate(x: vec4f, current: f32, g: vec3f) -> Stages {
     s.channel[0] = k1.channel;
     if solver == 0u {
         s.next = x+k1.value*dt;
-        if model == 1u && p.e != 0.0 {
-            s.next.y = x.y+(s.next.x*p.b-x.y)*(dt*p.a);
-        }
         return s;
     }
     let k2 = rhs(x+k1.value*(dt*0.5),current,g);
@@ -266,14 +267,8 @@ fn pullback(s: Stages, q: vec4f, x: vec4f, current: f32) -> Pullback {
         return Pullback(vec4f(q.x,select(0.0,q.y,x.y>dt+refractory_margin()),0.0,0.0),0.0,vec3f(0.0));
     }
     if solver == 0u {
-        var prior = q;
-        var k = q*dt;
-        if model == 1u && p.e != 0.0 {
-            prior.x += q.y*p.a*dt*p.b;
-            prior.y *= 1.0-p.a*dt;
-            k = vec4f(prior.x*dt,0.0,0.0,0.0);
-        }
-        return finish(s,prior+apply_adjoint(s.j1,k),vec4f(k.x,0.0,0.0,0.0));
+        let k = q*dt;
+        return finish(s,q+apply_adjoint(s.j1,k),vec4f(k.x,0.0,0.0,0.0));
     }
     if solver == 1u {
         let k2 = q*dt;
@@ -291,13 +286,8 @@ fn pullback(s: Stages, q: vec4f, x: vec4f, current: f32) -> Pullback {
     return finish(s,q+u4+u3+u2+apply_adjoint(s.j1,k1),vec4f(k1.x,k2.x,k3.x,k4.x));
 }
 
-fn reset_voltage() -> f32 {
-    return select(p.h,p.c,model==1u);
-}
-
 fn jump() -> f32 {
     if model == 0u { return p.g; }
-    if model == 1u { return p.d; }
     if model == 4u { return p.b; }
     return 0.0;
 }
@@ -352,13 +342,17 @@ fn scan(@builtin(global_invocation_id) gid: vec3u) {
                     history[(start+k)*p.width+i] = select(nan,x[k],legal);
                 }
             }
-            let next = integrate(x,current,g).next;
+            let stages = integrate(x,current,g);
+            let next = stages.next;
             let fire = next.x>=p.threshold && can_fire(x);
-            if model < 5u {
+            if model == 1u {
+                x = next;
+                count += select(0.0,1.0,stages.izh_fired);
+            } else if model < 5u {
                 x = next;
                 if fire {
                     count += 1.0;
-                    let v = reset_voltage();
+                    let v = p.h;
                     x.x = select(v,x.x-(p.threshold-v),p.soft!=0u);
                     x.y += jump();
                 }
@@ -388,6 +382,7 @@ fn read_state(step: u32, lane: u32) -> vec4f {
 fn reverse_scan(@builtin(global_invocation_id) gid: vec3u) {
     let i = gid.x + gid.y*65535u*128u;
     if i >= p.width { return; }
+    if model == 1u { izh_reverse(i); return; }
     var carry = vec4f(0.0);
     let g = conductances();
     let voltage = model == 5u && hh_mode == 2u;
@@ -438,7 +433,7 @@ fn reverse_scan(@builtin(global_invocation_id) gid: vec3u) {
             if model < 5u {
                 var event_grad = dy;
                 if p.detach_reset == 0u {
-                    let dv = reset_voltage()-select(v,p.threshold,p.soft!=0u);
+                    let dv = p.h-select(v,p.threshold,p.soft!=0u);
                     event_grad += carry.x*dv + carry.y*jump();
                 }
                 if p.soft==0u && fire { carry.x = 0.0; }

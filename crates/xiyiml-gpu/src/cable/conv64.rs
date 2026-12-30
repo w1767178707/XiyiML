@@ -17,6 +17,10 @@ pub(super) struct Conv {
 }
 
 impl Conv {
+    pub(super) fn checkpoint_config(&self) -> String {
+        format!("conv/{:?}/{:?}/{}", self.cfg, self.border, self.batched)
+    }
+
     pub(super) fn lower(gpu: &Gpu, any: &dyn Any) -> Result<Option<Self>> {
         fn configured<const D: usize>(
             l: &nn::ConfiguredConv<D>,
@@ -100,37 +104,67 @@ impl Conv {
         let Some((widths, mode)) = &self.border else {
             return Ok(x.clone());
         };
+        Self::pad64(x, original, reverse, widths, *mode)
+    }
+
+    pub(super) fn pad64(
+        x: &V,
+        original: &[usize],
+        reverse: bool,
+        widths: &[isize],
+        mode: PaddingMode,
+    ) -> Result<V> {
+        if !widths.len().is_multiple_of(2) || widths.len() / 2 > original.len() {
+            return Err(invalid(
+                "padding requires at most one pair per input dimension",
+            ));
+        }
         let gpu = x.gpu();
         let kind = match mode {
-            PaddingMode::Constant(0.) => 0,
+            PaddingMode::Constant(_) => 0,
             PaddingMode::Reflect => 1,
             PaddingMode::Replicate => 2,
             PaddingMode::Circular => 3,
-            _ => return Err(invalid("expected zero convolution fill")),
         };
         let kernels = gpu.cached_program(
             &gpu.0.pad64,
             ["pad_axis"],
             &[],
             concat!(
-                "enable wgpu_f64;\nalias PadReal=f64;\n",
+                "enable wgpu_f64;\nalias PadReal=f64; alias PadFill=f64;\n",
                 include_str!("../padding.wgsl")
             ),
         )?;
+        let fill = if let PaddingMode::Constant(v) = mode {
+            v.to_bits()
+        } else {
+            0
+        };
         let mut src = x.clone();
         let pairs = widths.as_chunks::<2>().0;
+        if reverse
+            && (src.shape().len() != original.len()
+                || src.shape()[..original.len() - pairs.len()]
+                    != original[..original.len() - pairs.len()])
+        {
+            return Err(invalid("padding gradient shape mismatch"));
+        }
         for i in 0..pairs.len() {
             let j = if reverse { pairs.len() - 1 - i } else { i };
             let [lo, hi] = pairs[j];
-            if lo == 0 && hi == 0 {
-                continue;
-            }
             let axis = original.len() - 1 - j;
             let n = original[axis];
             let spec = mode.axis_layout(n, lo, hi)?;
-            if n.max(spec.output) > i32::MAX as usize / 3 || (kind == 3 && lo.max(hi) as usize > n)
+            if reverse && src.shape()[axis] != spec.output {
+                return Err(invalid("padding gradient shape mismatch"));
+            }
+            if lo == 0 && hi == 0 {
+                continue;
+            }
+            if n.max(spec.output) > i32::MAX as usize / 3
+                || spec.left.unsigned_abs() > i32::MAX as usize / 3
             {
-                return Err(invalid("F64 convolution padding exceeds supported range"));
+                return Err(invalid("F64 padding exceeds supported range"));
             }
             let mut shape = src.shape().to_vec();
             shape[axis] = if reverse { n } else { spec.output };
@@ -143,6 +177,8 @@ impl Conv {
                 shape[axis + 1..].iter().product::<usize>() as u32,
                 kind,
                 0,
+                fill as u32,
+                (fill >> 32) as u32,
                 reverse as u32,
                 spec.start as u32,
                 spec.extent as u32,

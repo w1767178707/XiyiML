@@ -19,7 +19,9 @@ struct Kernels {
 }
 
 /// GPU snapshot of a continuous-time cell. State tensors are stacked on axis 0
-/// in CPU state_names() order. Integration and BPTT use FP32, including PIF timers.
+/// in CPU state_names() order. Storage uses FP32, including PIF timers.
+/// Izhikevich cells integrate, reset and propagate adjoints in FP64 on capable
+/// adapters to limit long-trace drift. Other cells and adapters use FP32.
 /// Invalid device values propagate NaN without triggering a host readback.
 #[derive(Debug, Clone)]
 pub struct GpuStatefulNeuron {
@@ -236,6 +238,26 @@ impl GpuStatefulNeuron {
         for (dst, value) in params[20..].iter_mut().zip(constants) {
             *dst = fp(value)?;
         }
+        if model == 1 && gpu.supports_f64() {
+            // Only two state components are used. Keep the low part of the
+            // ATan coefficient in initial.z for the wide surrogate slope.
+            if let xiyiml::snn::Surrogate::ATan { alpha } = cell.surrogate() {
+                params[18] = ((alpha - f64::from(alpha as f32)) as f32).to_bits();
+            }
+            // The Izhikevich cell has six unused uniform slots. Keep the low
+            // parts of dt, a, b, c, d and threshold for the wide integrator.
+            let values = [
+                m.dt() / cell.substeps() as f64,
+                constants[1],
+                constants[2],
+                constants[3],
+                constants[4],
+                m.threshold(),
+            ];
+            for (dst, value) in params[26..].iter_mut().zip(values) {
+                *dst = ((value - f64::from(value as f32)) as f32).to_bits();
+            }
+        }
         if M::RESET
             && f32::from_bits(params[if model == 1 { 23 } else { 28 }])
                 >= f32::from_bits(params[12])
@@ -318,20 +340,30 @@ impl GpuStatefulNeuron {
         }
         let device = &self.gpu.0.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(entry),
-            source: wgpu::ShaderSource::Wgsl(
+        macro_rules! shader {
+            ($precision:literal) => {
                 concat!(
+                    $precision,
                     include_str!("hh_real.wgsl"),
                     "\n",
                     include_str!("hh_rates.wgsl"),
                     "\n",
                     include_str!("dynamics.wgsl"),
                     "\n",
+                    include_str!("dynamics/izhikevich.wgsl"),
+                    "\n",
                     include_str!("surrogate.wgsl")
                 )
-                .into(),
-            ),
+            };
+        }
+        let source = if self.kernels.model == 1 && self.gpu.supports_f64() {
+            shader!("enable wgpu_f64;\nalias IzhReal = f64;\n")
+        } else {
+            shader!("alias IzhReal = f32;\n")
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(entry),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(entry),

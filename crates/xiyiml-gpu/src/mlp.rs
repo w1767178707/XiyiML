@@ -29,7 +29,8 @@ pub struct GpuMlp {
 pub enum Target<'a> {
     /// Mean squared error over every output element.
     Mse(&'a GpuTensor),
-    /// One class index per example. Mean cross entropy from logits.
+    /// Mean cross entropy from `[C]` or `[N,C,...]` logits. Supply one flattened
+    /// label per non-class position, in the order of [N,...].
     Classes(&'a [usize]),
     /// Class indices already stored on this device.
     Resident(&'a GpuLabels),
@@ -562,7 +563,7 @@ impl Plan {
         } else {
             gpu.allocate(x.shape())?
         };
-        let (result, mut gradient, objective) = x.prepare_objective(&target.buffer, classes)?;
+        let (result, mut gradient, objective) = x.prepare_objective(&target.buffer, classes, 1)?;
         ops.extend(objective);
         let rows = rows as u32;
         let first = layers
@@ -631,6 +632,7 @@ impl GpuTensor {
         &self,
         labels: &Buffer,
         classes: bool,
+        class_stride: usize,
     ) -> Result<(Self, Self, [Dispatch; 2])> {
         let gpu = &self.gpu;
         let [rows, cols] = self.matrix()?.map(|v| v as u32);
@@ -644,14 +646,19 @@ impl GpuTensor {
                     [blocks.min(65535), blocks.div_ceil(65535)],
                 )
             } else {
-                (&gpu.0.objective, rows, [rows.div_ceil(128), 1])
+                (&gpu.0.objective, rows, grid_128(rows as usize))
             };
         let gradient = gpu.allocate(self.shape())?;
         let partial = gpu.allocate(&[count as usize])?;
         let loss = gpu.allocate(&[])?;
         let seed = gpu.prepare(
             pipeline,
-            &[rows, cols, classes as u32, count],
+            &[
+                rows,
+                cols,
+                classes as u32,
+                if classes { class_stride as u32 } else { count },
+            ],
             &[&self.buffer, labels, &gradient.buffer, &partial.buffer],
             grid,
         )?;
@@ -683,10 +690,16 @@ impl GpuTensor {
         let gpu = &self.gpu;
         let losses = gpu.allocate(&[count])?;
         let schedule = opt.schedule(gpu, count)?;
-        gpu.record(|enc| {
+        // Split standalone training into bounded chunks. A surrounding
+        // batch owns the commit decision, including on an error exit.
+        let chunk = count > 16 && SEGMENT.with_borrow(Option::is_none);
+        let encode = |enc: &mut CommandEncoder| -> Result<Self> {
+            // The prepared host runner owns a one-shot live encoder too.
+            // Preserve its 16-step chunks and attach the readback to the last.
+            let split = matches!(enc, CommandEncoder::Live(pending) if !pending.batch);
             setup(enc);
             for i in 0..count {
-                if i > 0 && i.is_multiple_of(16) && matches!(enc, CommandEncoder::Live(_)) {
+                if split && i > 0 && i.is_multiple_of(16) {
                     gpu.submit(std::mem::replace(enc, CommandEncoder::new(gpu)));
                 }
                 opt.set_step(enc, schedule.as_ref(), i);
@@ -694,7 +707,15 @@ impl GpuTensor {
                 enc.copy_buffer_to_buffer(&self.buffer, 0, &losses.buffer, i as u64 * 4, 4);
             }
             Ok(losses)
-        })
+        };
+        if chunk {
+            let mut encoder = CommandEncoder::new(gpu);
+            let result = encode(&mut encoder)?;
+            gpu.submit(encoder);
+            Ok(result)
+        } else {
+            gpu.record(encode)
+        }
     }
 
     pub(super) fn copy_from(&self, enc: &mut CommandEncoder, other: &Buffer) {

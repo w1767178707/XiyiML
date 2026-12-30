@@ -1,26 +1,39 @@
-//! The device-wide tensor API is F32. Keep double storage opaque so it can
+//! Keep double precision storage separate from GpuTensor so it can
 //! never be passed to a kernel expecting a buffer of single-precision values.
 use super::*;
 use xiyiml::DType;
 
-/// Double precision HH state, current, parameters or gradient, resident on the GPU.
+/// Double precision data, parameters or gradients, resident on the GPU.
 #[derive(Clone, Debug)]
 pub struct GpuCableTensor64 {
-    gpu: Gpu,
-    buffer: Buffer,
-    shape: Vec<usize>,
+    pub(crate) tokens: Option<crate::embedding::TokenInfo>,
+    pub(crate) gpu: Gpu,
+    pub(crate) buffer: crate::storage::Storage,
+    pub(crate) shape: Vec<usize>,
 }
 
 impl Gpu {
-    pub(super) fn check_cable_shape(&self, shape: &[usize]) -> Result<()> {
+    pub(crate) fn check_cable_shape(&self, shape: &[usize]) -> Result<()> {
         let bytes = self.bytes(shape)?;
         self.bytes(&[bytes as usize / 4, 2]).map(drop)
+    }
+    /// Read a group of double precision tensors with one synchronization
+    /// per staging buffer.
+    pub fn download_f64(&self, tensors: &[&GpuCableTensor64]) -> Result<Vec<Tensor>> {
+        for t in tensors {
+            t.check(self)?;
+        }
+        graph64::download(self, tensors)
+    }
+    /// Upload a double precision tensor for resident graph and tensor operations.
+    pub fn upload_f64(&self, t: &Tensor) -> Result<GpuCableTensor64> {
+        self.upload_cable_f64(t)
     }
     /// Upload an F64 tensor without narrowing. Strided CPU views are supported.
     pub fn upload_cable_f64(&self, t: &Tensor) -> Result<GpuCableTensor64> {
         if !self.supports_cable_f64() || t.dtype() != DType::F64 {
             return Err(invalid(
-                "HH double upload requires SHADER_F64 and an F64 tensor",
+                "double upload requires SHADER_F64 and an F64 tensor",
             ));
         }
         let shape = t.shape();
@@ -35,8 +48,9 @@ impl Gpu {
             },
         )??;
         Ok(GpuCableTensor64 {
+            tokens: None,
             gpu: self.clone(),
-            buffer,
+            buffer: buffer.into(),
             shape,
         })
     }
@@ -52,20 +66,9 @@ impl GpuCableTensor64 {
 
     /// Synchronize and return a detached F64 CPU tensor.
     pub fn to_cpu(&self) -> Result<Tensor> {
-        self.gpu.readback(
-            self.buffer.size(),
-            |enc, staging| {
-                enc.copy_buffer_to_buffer(&self.buffer, 0, staging, 0, self.buffer.size())
-            },
-            |bytes| {
-                Tensor::new(
-                    bytemuck::try_cast_slice::<u8, f64>(bytes)
-                        .map_err(backend)?
-                        .to_vec(),
-                    self.shape.clone(),
-                )
-            },
-        )
+        // A staging copy keeps no future binding to the source. Use the
+        // snapshot path so a simple download doesn't retire its output lease.
+        self.to_cpu_async()?.wait()
     }
 
     /// Zero-copy view with the same number of elements.
@@ -75,7 +78,9 @@ impl GpuCableTensor64 {
         }
         Ok(Self {
             shape: shape.to_vec(),
-            ..self.clone()
+            gpu: self.gpu.clone(),
+            buffer: self.buffer.clone(),
+            tokens: self.tokens,
         })
     }
 }
@@ -85,9 +90,12 @@ impl GpuCableTensor64 {
 pub trait CableTensor: Clone {
     const DOUBLE: bool;
     fn upload(gpu: &Gpu, t: &Tensor) -> Result<Self>;
+    fn download(gpu: &Gpu, tensors: &[&Self]) -> Result<Vec<Tensor>>;
     fn allocate(gpu: &Gpu, shape: &[usize]) -> Result<Self>;
     fn check(&self, gpu: &Gpu) -> Result<()>;
+    fn token_info(&self) -> Option<(usize, bool)>;
     fn buffer(&self) -> &Buffer;
+    fn readback_buffer(&self) -> &Buffer;
     fn shape(&self) -> &[usize];
     fn numel(&self) -> usize {
         self.shape().iter().product()
@@ -178,6 +186,9 @@ fn scan<'a, T: CableTensor + 'a>(
 
 impl CableTensor for GpuTensor {
     const DOUBLE: bool = false;
+    fn download(gpu: &Gpu, tensors: &[&Self]) -> Result<Vec<Tensor>> {
+        gpu.download(tensors)
+    }
     fn upload(gpu: &Gpu, t: &Tensor) -> Result<Self> {
         gpu.upload(t)
     }
@@ -191,8 +202,14 @@ impl CableTensor for GpuTensor {
         }
         Ok(())
     }
+    fn token_info(&self) -> Option<(usize, bool)> {
+        self.tokens.map(|i| (i.max, i.integer))
+    }
     fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+    fn readback_buffer(&self) -> &Buffer {
+        self.buffer.readback_buffer()
     }
     fn shape(&self) -> &[usize] {
         self.shape()
@@ -207,6 +224,9 @@ impl CableTensor for GpuTensor {
 
 impl CableTensor for GpuCableTensor64 {
     const DOUBLE: bool = true;
+    fn download(gpu: &Gpu, tensors: &[&Self]) -> Result<Vec<Tensor>> {
+        gpu.download_f64(tensors)
+    }
     fn upload(gpu: &Gpu, t: &Tensor) -> Result<Self> {
         gpu.upload_cable_f64(t)
     }
@@ -214,8 +234,9 @@ impl CableTensor for GpuCableTensor64 {
         let bytes = gpu.bytes(shape)?;
         let buffer = gpu.allocate(&[bytes as usize / 4, 2])?;
         Ok(Self {
+            tokens: None,
             gpu: gpu.clone(),
-            buffer: (*buffer.buffer).clone(),
+            buffer: buffer.buffer,
             shape: shape.to_vec(),
         })
     }
@@ -225,8 +246,14 @@ impl CableTensor for GpuCableTensor64 {
         }
         Ok(())
     }
+    fn token_info(&self) -> Option<(usize, bool)> {
+        self.tokens.map(|i| (i.max, i.integer))
+    }
     fn buffer(&self) -> &Buffer {
         &self.buffer
+    }
+    fn readback_buffer(&self) -> &Buffer {
+        self.buffer.readback_buffer()
     }
     fn shape(&self) -> &[usize] {
         self.shape()

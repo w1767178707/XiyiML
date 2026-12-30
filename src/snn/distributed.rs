@@ -16,6 +16,13 @@ fn agree<T>(group: &CpuProcessGroup, tag: &str, local: Result<T>) -> Result<T> {
     local
 }
 
+fn synchronized<T>(group: Option<&CpuProcessGroup>, tag: &str, r: Result<T>) -> Result<T> {
+    match group {
+        Some(g) => agree(g, tag, r),
+        None => r,
+    }
+}
+
 /// Pack `[T,B,S,H]` as contiguous `[S,T*B,H]` without folding the token axis.
 pub fn pack_time_batch(x: &Tensor) -> Result<Tensor> {
     let [t, b, s, h] = x.shape()[..] else {
@@ -209,12 +216,17 @@ pub fn parallel_sequence(
 mod channel;
 mod launch;
 pub use channel::{ChannelMode, ChannelShardBatchNorm, ChannelShardConv};
-pub use launch::{local_ranks, run_schedule};
+pub use launch::{TcpRank, local_ranks, run_schedule};
 mod planning;
 pub use planning::{
     Objective, RankSchedule, Topology, TrainingPlan, TrainingShape, TransformerShape, plan_training,
 };
+mod language;
 mod metrics;
 mod vision;
+pub use language::{
+    DistributedLanguage, LanguageBatch, LanguageDecoder, LanguageModelConfig, LanguageRequest,
+    LanguageUpdate, ParallelLanguage, ParallelLanguageUpdate,
+};
 pub use metrics::{LanguageMetrics, LossTotals, language_metrics};
 pub use vision::{Classification, ClassificationMetrics, ImageLayout, classification_logits};

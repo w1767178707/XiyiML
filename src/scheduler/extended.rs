@@ -74,7 +74,7 @@ impl LrScheduler {
     /// Linear multiplicative factors, initialized at `start_factor`.
     /// Call `apply` once before the first optimizer update.
     pub fn linear(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleRates,
         start_factor: f64,
         end_factor: f64,
         total_iters: u64,
@@ -85,14 +85,18 @@ impl LrScheduler {
             vec![start_factor, end_factor, total_iters as f64],
         )
     }
-    pub fn polynomial(optimizer: &impl Optimizer, total_iters: u64, power: f64) -> Result<Self> {
+    pub fn polynomial(
+        optimizer: &impl ScheduleRates,
+        total_iters: u64,
+        power: f64,
+    ) -> Result<Self> {
         Self::new_initialized(
             optimizer,
             SchedulerKind::Polynomial,
             vec![total_iters as f64, power],
         )
     }
-    pub fn constant(optimizer: &impl Optimizer, factor: f64, total_iters: u64) -> Result<Self> {
+    pub fn constant(optimizer: &impl ScheduleRates, factor: f64, total_iters: u64) -> Result<Self> {
         Self::new_initialized(
             optimizer,
             SchedulerKind::Constant,
@@ -102,7 +106,7 @@ impl LrScheduler {
     /// Warm restarts at integer scheduling intervals. Fractional epoch stepping
     /// is not represented by this API; call once per chosen scheduling interval.
     pub fn cosine_warm_restarts(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleRates,
         t_0: u64,
         t_mult: u64,
         eta_min: f64,
@@ -114,13 +118,13 @@ impl LrScheduler {
         )
     }
     pub fn one_cycle(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleRates,
         max_lr: f64,
         config: OneCycleConfig,
     ) -> Result<Self> {
         Self::one_cycle_groups(
             optimizer,
-            &scalar_groups(max_lr, optimizer.parameter_groups().len()),
+            &scalar_groups(max_lr, optimizer.schedule_rates().len()),
             config,
         )
     }
@@ -128,7 +132,7 @@ impl LrScheduler {
     /// first optimizer update, then advance after each update. The generic
     /// trainer's default scheduler interval is an epoch, not an optimizer step.
     pub fn one_cycle_groups(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleRates,
         max_lrs: &[f64],
         config: OneCycleConfig,
     ) -> Result<Self> {
@@ -147,12 +151,12 @@ impl LrScheduler {
         Ok(out)
     }
     pub fn cyclic(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleRates,
         base_lr: f64,
         max_lr: f64,
         config: CyclicConfig,
     ) -> Result<Self> {
-        let count = optimizer.parameter_groups().len();
+        let count = optimizer.schedule_rates().len();
         Self::cyclic_groups(
             optimizer,
             &scalar_groups(base_lr, count),
@@ -161,7 +165,7 @@ impl LrScheduler {
         )
     }
     pub fn cyclic_groups(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleRates,
         base_lrs: &[f64],
         max_lrs: &[f64],
         config: CyclicConfig,
@@ -233,7 +237,7 @@ impl LrScheduler {
         Ok(out)
     }
     fn new_initialized(
-        optimizer: &impl Optimizer,
+        optimizer: &impl ScheduleRates,
         kind: SchedulerKind,
         config: Vec<f64>,
     ) -> Result<Self> {

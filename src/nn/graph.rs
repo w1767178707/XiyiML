@@ -124,6 +124,8 @@ pub enum GraphFunction {
     LogSoftmax(usize),
     Softmin(isize),
     Glu(isize),
+    GridSample(super::GridSampleMode, super::GridPaddingMode, bool),
+    AffineGrid(Vec<usize>, bool),
     Pad(Vec<isize>, super::PaddingMode),
     Interpolate(super::Upsample),
     InterpolateAntialias([usize; 2], super::InterpolationMode, bool),
@@ -169,6 +171,13 @@ pub enum GraphOp<'a> {
         value: usize,
         options: super::AttentionOptions,
         mask: Tensor,
+    },
+    ConfiguredAttention {
+        value: usize,
+        options: super::AttentionOptions,
+        mask: Option<Tensor>,
+        dropout: &'a super::Dropout,
+        extras: Option<&'a super::MultiheadAttention>,
     },
 }
 
@@ -552,6 +561,33 @@ impl<'a> ForwardGraph<'a> {
     pub fn softmin(&mut self, x: GraphValue, axis: isize) -> Result<GraphValue> {
         self.push(x, None, GraphOp::Function(GraphFunction::Softmin(axis)))
     }
+    /// Sample images or volumes with a differentiable coordinate grid.
+    pub fn grid_sample(
+        &mut self,
+        x: GraphValue,
+        grid: GraphValue,
+        mode: super::GridSampleMode,
+        padding: super::GridPaddingMode,
+        align_corners: bool,
+    ) -> Result<GraphValue> {
+        self.push(
+            x,
+            Some(grid),
+            GraphOp::Function(GraphFunction::GridSample(mode, padding, align_corners)),
+        )
+    }
+    pub fn affine_grid(
+        &mut self,
+        theta: GraphValue,
+        size: &[usize],
+        align_corners: bool,
+    ) -> Result<GraphValue> {
+        self.push(
+            theta,
+            None,
+            GraphOp::Function(GraphFunction::AffineGrid(size.to_vec(), align_corners)),
+        )
+    }
     pub fn pad(
         &mut self,
         x: GraphValue,
@@ -828,7 +864,7 @@ impl<'a> ForwardGraph<'a> {
         value: GraphValue,
         options: super::AttentionOptions,
     ) -> Result<GraphValue> {
-        self.attention_node(query, key, value, None, options)
+        self.attention_node([query, key, value], None, options, None, None)
     }
 
     /// Snapshot a constant boolean keep mask or floating additive bias.
@@ -841,24 +877,39 @@ impl<'a> ForwardGraph<'a> {
         mask: &Tensor,
         options: super::AttentionOptions,
     ) -> Result<GraphValue> {
-        if mask.requires_grad()
-            || !(mask.dtype() == crate::DType::Bool || mask.dtype().is_floating())
-        {
-            return Err(Error::InvalidArgument(
-                "expected a constant boolean or floating attention mask".into(),
-            ));
-        }
-        self.attention_node(query, key, value, Some(mask), options)
+        self.attention_node([query, key, value], Some(mask), options, None, None)
     }
 
-    fn attention_node(
+    /// Apply dropout to the attention probabilities before multiplying by V.
+    /// An inactive dropout preserves the fused inference path.
+    pub fn scaled_dot_product_attention_with_dropout(
         &mut self,
         query: GraphValue,
         key: GraphValue,
         value: GraphValue,
         mask: Option<&Tensor>,
         options: super::AttentionOptions,
+        dropout: &'a super::Dropout,
     ) -> Result<GraphValue> {
+        self.attention_node([query, key, value], mask, options, Some(dropout), None)
+    }
+
+    pub(super) fn attention_node(
+        &mut self,
+        [query, key, value]: [GraphValue; 3],
+        mask: Option<&Tensor>,
+        options: super::AttentionOptions,
+        dropout: Option<&'a super::Dropout>,
+        extras: Option<&'a super::MultiheadAttention>,
+    ) -> Result<GraphValue> {
+        if mask.is_some_and(|mask| {
+            mask.requires_grad()
+                || !(mask.dtype() == crate::DType::Bool || mask.dtype().is_floating())
+        }) {
+            return Err(Error::InvalidArgument(
+                "expected a constant boolean or floating attention mask".into(),
+            ));
+        }
         if value.graph != self.id {
             return Err(Error::InvalidArgument(
                 "attention value belongs to another graph".into(),
@@ -868,13 +919,20 @@ impl<'a> ForwardGraph<'a> {
         self.push(
             query,
             Some(key),
-            match mask {
-                Some(mask) => GraphOp::MaskedAttention {
+            match (dropout.filter(|d| d.is_active() || extras.is_some()), mask) {
+                (Some(dropout), mask) => GraphOp::ConfiguredAttention {
+                    value,
+                    options,
+                    mask: mask.map(Tensor::copy),
+                    extras,
+                    dropout,
+                },
+                (None, Some(mask)) => GraphOp::MaskedAttention {
                     value,
                     options,
                     mask: mask.copy(),
                 },
-                None => GraphOp::Attention { value, options },
+                (None, None) => GraphOp::Attention { value, options },
             },
         )
     }
@@ -936,7 +994,28 @@ impl<'a> ForwardGraph<'a> {
         Ok(self.outputs.iter().map(|&i| tape[i].clone()).collect())
     }
 
+    /// Evaluate each layer through a callback, preserving graph edges, ports
+    /// and state validation. The index is one-based, like `layer_name`.
+    /// Fusions are disabled in this pass to expose every layer exactly once.
+    pub fn forward_with_layer_hook(
+        &self,
+        inputs: &[&Tensor],
+        hook: impl FnMut(usize, &dyn Module, &Tensor) -> Result<Tensor>,
+    ) -> Result<Vec<Tensor>> {
+        let tape = self.evaluate_layers::<true>(inputs, &[], hook)?;
+        Ok(self.outputs.iter().map(|&i| tape[i].clone()).collect())
+    }
+
     fn evaluate(&self, inputs: &[&Tensor], uses: &[usize]) -> Result<Vec<Tensor>> {
+        self.evaluate_layers::<false>(inputs, uses, |_, layer, x| layer.forward(x))
+    }
+
+    fn evaluate_layers<const OBSERVE: bool>(
+        &self,
+        inputs: &[&Tensor],
+        uses: &[usize],
+        mut layer_forward: impl FnMut(usize, &dyn Module, &Tensor) -> Result<Tensor>,
+    ) -> Result<Vec<Tensor>> {
         use GraphFunction::*;
         if inputs.len() != self.inputs {
             return Err(Error::InvalidArgument(format!(
@@ -950,7 +1029,8 @@ impl<'a> ForwardGraph<'a> {
         }
         let mut tape = Vec::with_capacity(self.ops.len() + self.inputs);
         tape.extend(inputs.iter().copied().cloned());
-        let pointwise = !crate::profiler::is_enabled() && !crate::amp::is_autocast_enabled();
+        let pointwise =
+            !OBSERVE && !crate::profiler::is_enabled() && !crate::amp::is_autocast_enabled();
         let mut index = 0;
         while index < self.ops.len() {
             let (i, j, op) = &self.ops[index];
@@ -961,7 +1041,7 @@ impl<'a> ForwardGraph<'a> {
             };
             if let Some(result) = fused.or_else(|| match op {
                 GraphOp::Function(Sub) if pointwise => self.try_mse(index, uses, &tape),
-                GraphOp::Layer(layer, any) if uses[index + self.inputs] == 1 => {
+                GraphOp::Layer(layer, any) if !OBSERVE && uses[index + self.inputs] == 1 => {
                     self.try_fuse(index, *layer, *any, uses, &tape)
                 }
                 _ => None,
@@ -978,7 +1058,7 @@ impl<'a> ForwardGraph<'a> {
             let y = || &tape[j.unwrap()];
             let out = match op {
                 GraphOp::Detach => x.detach(),
-                GraphOp::Layer(layer, _) => layer.forward(x)?,
+                GraphOp::Layer(layer, _) => layer_forward(index, *layer, x)?,
                 GraphOp::WherePositive { otherwise } => {
                     super::flow::where_positive(x, y(), &tape[*otherwise])?
                 }
@@ -987,6 +1067,26 @@ impl<'a> ForwardGraph<'a> {
                 }
                 GraphOp::Mamba3Angles { prior } => {
                     super::mamba3::mamba3_angles(x, y(), prior.map(|i| &tape[i]))?
+                }
+                GraphOp::ConfiguredAttention {
+                    value,
+                    options,
+                    mask,
+                    dropout,
+                    extras,
+                } => {
+                    if let Some(layer) = extras {
+                        layer.graph_with_tokens(x, y(), &tape[*value], *options)?
+                    } else {
+                        super::scaled_dot_product_attention_with_options(
+                            x,
+                            y(),
+                            &tape[*value],
+                            mask.as_ref(),
+                            *options,
+                            Some(dropout),
+                        )?
+                    }
                 }
                 GraphOp::Attention { value, options }
                 | GraphOp::MaskedAttention { value, options, .. } => {
@@ -1102,6 +1202,10 @@ impl<'a> ForwardGraph<'a> {
                     LogSoftmax(axis) => x.log_softmax(*axis)?,
                     Softmin(dim) => super::functional::softmin(x, *dim)?,
                     Glu(dim) => super::functional::glu(x, *dim)?,
+                    GridSample(mode, padding, align) => {
+                        super::grid_sample(x, y(), *mode, *padding, *align)?
+                    }
+                    AffineGrid(size, align) => super::affine_grid(x, size, *align)?,
                     Pad(padding, mode) => super::pad(x, padding, *mode)?,
                     Interpolate(layer) => layer.forward(x)?,
                     InterpolateAntialias(size, mode, align) => {
@@ -1225,6 +1329,10 @@ impl Module for ForwardGraph<'_> {
             .iter()
             .filter_map(|(_, _, op)| match op {
                 GraphOp::Layer(m, _) => Some(m.parameters()),
+                GraphOp::ConfiguredAttention {
+                    extras: Some(layer),
+                    ..
+                } => layer.bias_kv().map(|pair| pair.to_vec()),
                 _ => None,
             })
             .flatten()
@@ -1235,27 +1343,47 @@ impl Module for ForwardGraph<'_> {
             .iter()
             .enumerate()
             .filter_map(|(i, (_, _, op))| {
-                let GraphOp::Layer(m, _) = op else {
-                    return None;
+                let m: &dyn Module = match op {
+                    GraphOp::Layer(m, _) => *m,
+                    GraphOp::ConfiguredAttention { dropout, .. } => *dropout,
+                    _ => return None,
                 };
                 Some((
                     self.layer_name(i + 1)
                         .map(str::to_owned)
                         .unwrap_or_else(|| (i + 1).to_string()),
-                    *m,
+                    m,
                 ))
             })
             .collect()
     }
     fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        self.named_children()
-            .into_iter()
-            .flat_map(|(name, m)| {
-                m.named_parameters()
+        let mut out = Vec::new();
+        for (i, (_, _, op)) in self.module_ops().iter().enumerate() {
+            let params = match op {
+                GraphOp::Layer(m, _) => m.named_parameters(),
+                GraphOp::ConfiguredAttention {
+                    extras: Some(layer),
+                    ..
+                } => {
+                    let Some([k, v]) = layer.bias_kv() else {
+                        continue;
+                    };
+                    vec![("bias_k".into(), k.clone()), ("bias_v".into(), v.clone())]
+                }
+                _ => continue,
+            };
+            let name = self
+                .layer_name(i + 1)
+                .map(str::to_owned)
+                .unwrap_or_else(|| (i + 1).to_string());
+            out.extend(
+                params
                     .into_iter()
-                    .map(move |(key, t)| (format!("{name}.{key}"), t))
-            })
-            .collect()
+                    .map(|(key, t)| (format!("{name}.{key}"), t)),
+            );
+        }
+        out
     }
     fn named_buffers(&self) -> Vec<(String, Tensor)> {
         self.named_children()

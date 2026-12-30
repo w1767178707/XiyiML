@@ -81,18 +81,22 @@ impl Layout {
         Ok(())
     }
 
+    pub(super) fn matching_axes(&self, w: &[usize], a: &[usize], b: &[usize]) -> bool {
+        a.len() == w.len() + 1
+            && b.len() == a.len()
+            && a[..2] == b[..2]
+            && a[2] == w[1] * self.groups
+            && b[2] == w[0]
+    }
+
     pub fn prepare(&self, w: &[usize], pre: &Tensor, post: &Tensor) -> Result<(Tensor, Plan)> {
         let mut a = pre.shape();
         let b = post.shape();
         if !pre.dtype().is_floating()
             || !post.dtype().is_floating()
-            || a.len() != w.len() + 1
-            || b.len() != a.len()
             || a.contains(&0)
             || b.contains(&0)
-            || a[..2] != b[..2]
-            || a[2] != w[1] * self.groups
-            || b[2] != w[0]
+            || !self.matching_axes(w, &a, &b)
         {
             return Err(shape(
                 "expected matching nonempty floating [T,B,C,...] presynaptic and postsynaptic trains",

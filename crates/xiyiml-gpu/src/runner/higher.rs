@@ -76,10 +76,9 @@ impl ModelRunner<'_> {
                     .iter()
                     .map(|s| m.gpu().upload(s))
                     .collect::<Result<Vec<_>>>()?;
-                download_vjp(
-                    m,
-                    m.hessian_vector_product(xs, d, &seeds.iter().collect::<Vec<_>>())?,
-                )
+                download_vjp(m, || {
+                    m.hessian_vector_product(xs, d, &seeds.iter().collect::<Vec<_>>())
+                })
             }),
         }
     }
@@ -95,10 +94,9 @@ impl ModelRunner<'_> {
             Backend::Double(m) => m.hvp(inputs, d, &[target], true),
             Backend::Cpu(m, _) => module_mse_hessian_vector_product(*m, inputs, d, target),
             Backend::Gpu(m) => with_gpu_direction(m, inputs, d, |xs, d| {
-                download_vjp(
-                    m,
-                    m.mse_hessian_vector_product(xs, d, &m.gpu().upload(target)?)?,
-                )
+                download_vjp(m, || {
+                    m.mse_hessian_vector_product(xs, d, &m.gpu().upload(target)?)
+                })
             }),
         }
     }

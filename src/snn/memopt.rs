@@ -7,6 +7,9 @@ use crate::{Error, Result, Tensor, nn::Module, profiler};
 
 use std::{cell::OnceCell, rc::Rc};
 
+mod auto;
+pub use auto::{AutoCheckpoint, CheckpointedSequence};
+
 /// Checkpoint a module with explicit state. Replay restores registered buffers and RNG states.
 pub fn optimize_memory<M: Module + 'static>(module: M) -> CheckpointModule<M> {
     CheckpointModule::new(module)

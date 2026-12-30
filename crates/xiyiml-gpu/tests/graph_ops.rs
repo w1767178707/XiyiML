@@ -218,7 +218,13 @@ fn strided_scan_crosses_workgroup_size_and_logsumexp_is_stable() -> Result<()> {
         &v.logsumexp(-2, true)?.to_cpu()?,
     );
     assert!(v.cumsum(-4).is_err());
-    assert!(v.std_dim(2, 4, false).is_err());
+    assert!(
+        v.std_dim(2, 4, false)?
+            .to_cpu()?
+            .data()
+            .iter()
+            .all(|x| !x.is_finite())
+    );
     Ok(())
 }
 

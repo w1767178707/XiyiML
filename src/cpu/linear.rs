@@ -8,12 +8,14 @@ use std::{
     sync::{Arc, OnceLock},
 };
 mod single;
+pub(crate) use single::{matmul_vjp, tensor_vjp};
 pub(crate) mod workers;
 
-const LANES: usize = 8;
-// An AVX vector holds four doubles. A wider row tile can stay in registers
-// on that target; portable x86-64 builds use the narrower SSE2 tile.
-const TILE_ROWS: usize = if cfg!(target_feature = "avx") { 4 } else { 2 };
+// Both the 4x4 SSE2 tile and the 4x8 AVX tile use eight vector accumulators.
+// On SSE2, four rows reuse each RHS load twice as often as a 2x8 tile, and
+// a 512-element reduction streams a 16 KiB RHS panel instead of 32 KiB.
+const LANES: usize = if cfg!(target_feature = "avx") { 8 } else { 4 };
+const TILE_ROWS: usize = 4;
 const F32_TILE_ROWS: usize = if cfg!(target_feature = "fma") {
     6
 } else {
@@ -31,7 +33,10 @@ fn accumulate<const EXACT_FMA: bool>(sum: f64, a: f64, b: f64) -> f64 {
     }
 }
 
-#[inline(always)]
+// On SSE2 the separate kernel keeps the eight accumulators in registers
+// instead of spilling them into the surrounding packing and store loops.
+#[cfg_attr(target_feature = "avx", inline(always))]
+#[cfg_attr(not(target_feature = "avx"), inline(never))]
 fn panel_product<const R: usize, const EXACT_FMA: bool>(
     left: &[[f64; R]],
     panel: &[[f64; LANES]],
@@ -41,6 +46,28 @@ fn panel_product<const R: usize, const EXACT_FMA: bool>(
 
 #[inline(always)]
 fn panel_accumulate<const R: usize, const EXACT_FMA: bool>(
+    left: &[[f64; R]],
+    panel: &[[f64; LANES]],
+    mut sums: [[f64; LANES]; R],
+) -> [[f64; LANES]; R] {
+    debug_assert_eq!(left.len(), panel.len());
+    if cfg!(all(target_arch = "x86_64", not(target_feature = "avx"))) && R == 4 {
+        // Pair consecutive K steps to overlap loads while preserving the
+        // reduction order. Wider unrolling can spill or scalarize the
+        // eight SSE2 accumulators at release opt-level 3.
+        let (xs, x_tail) = left.as_chunks::<2>();
+        let (ws, w_tail) = panel.as_chunks::<2>();
+        for (x, w) in xs.iter().zip(ws) {
+            sums = panel_steps::<R, EXACT_FMA>(x, w, sums);
+        }
+        panel_steps::<R, EXACT_FMA>(x_tail, w_tail, sums)
+    } else {
+        panel_steps::<R, EXACT_FMA>(left, panel, sums)
+    }
+}
+
+#[inline(always)]
+fn panel_steps<const R: usize, const EXACT_FMA: bool>(
     left: &[[f64; R]],
     panel: &[[f64; LANES]],
     mut sums: [[f64; LANES]; R],
@@ -56,14 +83,76 @@ fn panel_accumulate<const R: usize, const EXACT_FMA: bool>(
     sums
 }
 
-// A 64-byte panel row streams through the cache once for several register
+// A packed panel row streams through the cache once for several register
 // tiles. Keep the full K dimension intact so every dot retains its order.
 fn block_panels(k: usize, n: usize) -> bool {
-    cfg!(target_feature = "fma") && (256..=2048).contains(&k) && n >= 256 && k * n >= 131_072
+    // Start sharing panels once the RHS outgrows the local cache.
+    if cfg!(target_feature = "fma") {
+        (256..=2048).contains(&k) && n >= 256 && k * n >= 131_072
+    } else {
+        (128..=2048).contains(&k) && n >= 96 && k * n >= 32_768
+    }
 }
 
-fn blocked<T: Copy + Default + From<f32>, U, const R: usize, const L: usize>(
-    x: &[f32],
+// Pack consecutive or transposed rows in reduction order. In a partial
+// tile, callers only store the rows that were actually packed.
+#[inline]
+fn pack_left<A: Copy + Into<T>, T, const R: usize>(
+    x: &[A],
+    tile: &mut [[T; R]],
+    start: usize,
+    count: usize,
+    transposed_stride: Option<usize>,
+) {
+    if let Some(stride) = transposed_stride {
+        let source = tile.iter_mut().zip(x.chunks_exact(stride));
+        if count == R {
+            for (dst, src) in source {
+                let part: &[A; R] = src[start..start + R].try_into().unwrap();
+                *dst = part.map(Into::into);
+            }
+        } else {
+            for (dst, src) in source {
+                for (a, &v) in dst.iter_mut().zip(&src[start..start + count]) {
+                    *a = v.into();
+                }
+            }
+        }
+    } else {
+        let k = tile.len();
+        for (i, row) in x[start * k..(start + count) * k]
+            .chunks_exact(k)
+            .enumerate()
+        {
+            for (value, &v) in tile.iter_mut().zip(row) {
+                value[i] = v.into();
+            }
+        }
+    }
+}
+
+// A dense worker packs many consecutive row ranges. Keep one small
+// workspace per precision on that worker, never references to tensors.
+trait PanelElement: Copy + Default + 'static {
+    fn workspace() -> &'static std::thread::LocalKey<Cell<Vec<Self>>>;
+}
+
+impl PanelElement for f64 {
+    fn workspace() -> &'static std::thread::LocalKey<Cell<Vec<Self>>> {
+        thread_local! { static LEFT: Cell<Vec<f64>> = const { Cell::new(Vec::new()) }; }
+        &LEFT
+    }
+}
+
+impl PanelElement for f32 {
+    fn workspace() -> &'static std::thread::LocalKey<Cell<Vec<Self>>> {
+        thread_local! { static LEFT: Cell<Vec<f32>> = const { Cell::new(Vec::new()) }; }
+        &LEFT
+    }
+}
+
+fn blocked<A: Copy + Into<T>, T: PanelElement, U, const R: usize, const L: usize>(
+    x: &[A],
     panels: (&[[T; L]], &[[T; L]]),
     out: &mut [U],
     [k, n]: [usize; 2],
@@ -82,30 +171,21 @@ fn blocked<T: Copy + Default + From<f32>, U, const R: usize, const L: usize>(
     let block = (bytes / (size_of::<T>() * R * k))
         .clamp(1, limit)
         .min((out.len() / n).div_ceil(R));
-    let mut left = vec![[T::default(); R]; block * k];
+    let mut storage = T::workspace().take();
+    let len = block * k * R;
+    if storage.len() < len {
+        storage.reserve_exact(len - storage.len());
+        storage.resize(len, T::default());
+    }
+    let left = storage[..len].as_chunks_mut::<R>().0;
     for (part, dest) in out.chunks_mut(block * R * n).enumerate() {
         let rows = dest.len() / n;
         let tiles = &mut left[..rows.div_ceil(R) * k];
         for (i, tile) in tiles.chunks_exact_mut(k).enumerate() {
             let first = (part * block + i) * R;
             let count = R.min(rows - i * R);
-            if let Some((offset, stride)) = transposed {
-                let start = offset + first;
-                for (dst, src) in tile.iter_mut().zip(x.chunks_exact(stride)) {
-                    for (a, &v) in dst.iter_mut().zip(&src[start..start + count]) {
-                        *a = T::from(v);
-                    }
-                }
-            } else {
-                for (i, row) in x[first * k..(first + count) * k]
-                    .chunks_exact(k)
-                    .enumerate()
-                {
-                    for (value, &v) in tile.iter_mut().zip(row) {
-                        value[i] = T::from(v);
-                    }
-                }
-            }
+            let start = first + transposed.map_or(0, |(offset, _)| offset);
+            pack_left(x, tile, start, count, transposed.map(|(_, stride)| stride));
         }
         let (full, tail) = panels;
         for (j, panel) in full.chunks_exact(k).chain(tail.chunks_exact(k)).enumerate() {
@@ -118,6 +198,9 @@ fn blocked<T: Copy + Default + From<f32>, U, const R: usize, const L: usize>(
                 }
             }
         }
+    }
+    if storage.capacity() <= (64 << 10) / size_of::<T>() {
+        T::workspace().set(storage);
     }
 }
 
@@ -169,8 +252,7 @@ thread_local! {
 }
 
 // Copy contiguous lane groups for a row-major RHS, or transpose a small
-// block of weight rows into the packed panel. Chunking the reduction axis
-// proves the bounds once for each block instead of once per scalar load.
+// block of weight rows into the packed panel.
 fn pack_row_panels<T: Copy + Into<U>, U: Copy, const L: usize>(
     rhs: &[T],
     outputs: usize,
@@ -191,9 +273,12 @@ fn pack_weight_panels<T: Copy + Into<U>, U: Copy, const L: usize>(
     packed: &mut Vec<[U; L]>,
 ) {
     const BLOCK: usize = 8;
+    // Four source rows can be transposed directly in a single streaming
+    // loop. Wider panels benefit from proving bounds once per input block.
+    let blocked = if L <= 4 { 0 } else { inputs / BLOCK * BLOCK };
     for block in weights[..full * inputs].chunks_exact(L * inputs) {
         let rows: [&[T]; L] = array::from_fn(|r| &block[r * inputs..(r + 1) * inputs]);
-        for start in (0..inputs / BLOCK * BLOCK).step_by(BLOCK) {
+        for start in (0..blocked).step_by(BLOCK) {
             let chunk: [&[T; BLOCK]; L] = array::from_fn(|r| {
                 rows[r][start..start + BLOCK]
                     .try_into()
@@ -201,11 +286,7 @@ fn pack_weight_panels<T: Copy + Into<U>, U: Copy, const L: usize>(
             });
             packed.extend((0..BLOCK).map(|p| array::from_fn(|r| chunk[r][p].into())));
         }
-        let tail = inputs / BLOCK * BLOCK;
-        for (offset, _) in rows[0][tail..].iter().enumerate() {
-            let p = tail + offset;
-            packed.push(array::from_fn(|r| rows[r][p].into()));
-        }
+        packed.extend((blocked..inputs).map(|p| array::from_fn(|r| rows[r][p].into())));
     }
 }
 // Locate contiguous leading and trailing zero rows in padded or masked batches.
@@ -249,10 +330,38 @@ impl Packed {
 
     pub(super) fn refill_rows<T: Copy + Into<f64>>(&mut self, rhs: &[T]) {
         self.finite.take();
-        self.panels.clear();
         self.tail.clear();
         let (inputs, outputs) = (self.inputs, self.outputs);
         let full = outputs / LANES * LANES;
+        // Refill neighbouring panels together so each input cache line is
+        // consumed in one pass. Only use already initialized storage: zeroing
+        // a fresh buffer costs more than the locality gain.
+        if inputs >= 256
+            && outputs >= 4 * LANES
+            && rhs.len() >= 65_536
+            && outputs.is_multiple_of(4 * LANES)
+            && self.panels.len() >= rhs.len() / LANES
+        {
+            self.panels.truncate(rhs.len() / LANES);
+            for (group, block) in self.panels.chunks_exact_mut(4 * inputs).enumerate() {
+                let (a, rest) = block.split_at_mut(inputs);
+                let (b, rest) = rest.split_at_mut(inputs);
+                let (c, d) = rest.split_at_mut(inputs);
+                let col = group * 4 * LANES;
+                for (row, (((a, b), c), d)) in rhs
+                    .chunks_exact(outputs)
+                    .zip(a.iter_mut().zip(b).zip(c).zip(d))
+                {
+                    let src = row[col..col + 4 * LANES].as_chunks::<LANES>().0;
+                    *a = src[0].map(Into::into);
+                    *b = src[1].map(Into::into);
+                    *c = src[2].map(Into::into);
+                    *d = src[3].map(Into::into);
+                }
+            }
+            return;
+        }
+        self.panels.clear();
         pack_row_panels(rhs, outputs, full, &mut self.panels);
         if outputs < LANES {
             for c in 0..outputs {
@@ -282,9 +391,8 @@ impl Packed {
         packed
     }
 
-    pub(super) fn recycle_gradient(mut self) {
+    pub(super) fn recycle_gradient(self) {
         if self.panels.capacity() <= (4 << 20) / size_of::<[f64; LANES]>() {
-            self.panels.clear();
             GRAD_PANEL.set(self.panels);
         }
     }
@@ -299,7 +407,7 @@ impl Packed {
     }
 
     fn with_panels(inputs: usize, outputs: usize, mut panels: Vec<[f64; LANES]>) -> Self {
-        panels.reserve_exact(outputs / LANES * inputs);
+        panels.reserve_exact((outputs / LANES * inputs).saturating_sub(panels.len()));
         Self {
             panels,
             tail: Vec::new(),
@@ -380,6 +488,9 @@ impl Packed {
     }
 
     fn rows<const R: usize, const EXACT_FMA: bool>(&self, x: &[f64], y: &mut [f64]) {
+        if block_panels(self.inputs, self.outputs) && y.len() / self.outputs >= R {
+            return self.blocked_rows::<_, R, EXACT_FMA>(x, y, None);
+        }
         let pack_left = R >= 2 && self.outputs >= 64 && y.len() / self.outputs >= R;
         let mut left = if pack_left {
             vec![[0.0; R]; self.inputs]
@@ -424,6 +535,25 @@ impl Packed {
                 }
             }
         }
+    }
+
+    // dX, dW and F64 forwards can use the same cache traversal. The weight
+    // adjoint reads successive columns of the upstream gradient directly.
+    fn blocked_rows<A: Copy + Into<f64>, const R: usize, const EXACT_FMA: bool>(
+        &self,
+        x: &[A],
+        out: &mut [f64],
+        transposed: Option<(usize, usize)>,
+    ) {
+        blocked(
+            x,
+            (&self.panels, self.tail.as_chunks::<LANES>().0),
+            out,
+            [self.inputs, self.outputs],
+            transposed,
+            panel_product::<R, EXACT_FMA>,
+            |dst, sum, _| dst.copy_from_slice(&sum[..dst.len()]),
+        );
     }
 
     fn packed_tile<const R: usize, const EXACT_FMA: bool, const ADD: bool>(
@@ -701,7 +831,10 @@ impl Packed {
         }
         // Balance medium panels dynamically. Extra splits on larger weights
         // force workers to stream the full RHS too often.
-        let schedule = if (262_144..524_288).contains(&(self.inputs * self.outputs)) {
+        let schedule = if (!cfg!(target_feature = "avx")
+            && out.len().saturating_mul(self.inputs) >= PANEL_WORK)
+            || (262_144..524_288).contains(&(self.inputs * self.outputs))
+        {
             panel_groups
         } else {
             row_groups
@@ -813,34 +946,23 @@ impl Packed {
     ) {
         debug_assert!(self.outputs >= LANES);
         let k = self.inputs;
+        if !ADD && block_panels(k, self.outputs) && out.len() / self.outputs >= 2 * R {
+            let source = if transposed_stride.is_some() {
+                x
+            } else {
+                &x[first * k..]
+            };
+            return self.blocked_rows::<_, R, EXACT_FMA>(
+                source,
+                out,
+                transposed_stride.map(|stride| (first, stride)),
+            );
+        }
         let mut left = vec![[0.; R]; k];
         for (i, rows) in out.chunks_mut(R * self.outputs).enumerate() {
             let start = first + i * R;
             let count = rows.len() / self.outputs;
-            if let Some(stride) = transposed_stride {
-                let source = left.iter_mut().zip(x.chunks_exact(stride));
-                if count == R {
-                    for (a, row) in source {
-                        let tile: &[T; R] = row[start..start + R].try_into().unwrap();
-                        *a = tile.map(Into::into);
-                    }
-                } else {
-                    for (a, row) in source {
-                        for (dst, &v) in a.iter_mut().zip(&row[start..start + count]) {
-                            *dst = v.into();
-                        }
-                    }
-                }
-            } else {
-                for (r, row) in x[start * k..(start + count) * k]
-                    .chunks_exact(k)
-                    .enumerate()
-                {
-                    for (a, &v) in left.iter_mut().zip(row) {
-                        a[r] = v.into();
-                    }
-                }
-            }
+            pack_left(x, &mut left, start, count, transposed_stride);
             self.packed_tile::<R, EXACT_FMA, ADD>(&left, rows);
         }
     }
@@ -858,16 +980,28 @@ impl Packed {
     }
 
     fn row_groups(&self, out: &mut [f64], compute: impl Fn(usize, &mut [f64]) + Sync) {
-        row_groups(
+        let schedule = if cfg!(target_feature = "avx") {
+            row_groups
+        } else {
+            panel_groups
+        };
+        schedule(
             out,
             self.inputs,
             self.outputs,
             TILE_ROWS,
-            4_194_304,
+            if cfg!(target_feature = "avx") {
+                4_194_304
+            } else {
+                2_097_152
+            },
             compute,
         )
     }
 }
+
+// Minimum work for distributing multiple row ranges to each worker.
+const PANEL_WORK: usize = 32 * 1024 * 1024;
 
 // CPU cores may complete panels at very different rates. Only the work queue
 // is shared. A worker owns complete rows and the full reduction dimension.
@@ -881,17 +1015,23 @@ pub(super) fn panel_groups<T: Send>(
 ) {
     let work = out.len().saturating_mul(inputs);
     let rows = out.len() / outputs;
-    if work < 32 * 1024 * 1024 {
+    if work < PANEL_WORK {
         return row_groups(out, inputs, outputs, tile, per_worker, compute);
     }
-    let workers = (work / per_worker).min(32).min(super::num_threads());
+    // Starting another scoped worker is expensive on short products.
+    // Scale past 16 in increments of 4 Mi multiply-adds per
+    // additional worker. The caller's configured budget is still an upper bound.
+    let team_limit = work.div_ceil(4 * 1024 * 1024).clamp(16, 32);
+    let workers = (work / per_worker)
+        .min(team_limit)
+        .min(super::num_threads());
     if workers < 2 || rows < workers * 3 * tile {
         return row_groups(out, inputs, outputs, tile, per_worker, compute);
     }
     let jobs_per_worker = if inputs >= 1024 && outputs >= 1024 {
         2
-    } else if inputs.saturating_mul(outputs) < 131_072 {
-        // Smaller matrices stay cache-resident as more workers share a batch.
+    } else if team_limit == 16 || inputs.saturating_mul(outputs) < 131_072 {
+        // More ranges help uneven row counts without splitting a dot product.
         6
     } else {
         4
@@ -899,18 +1039,43 @@ pub(super) fn panel_groups<T: Send>(
     let block = rows
         .div_ceil(workers * jobs_per_worker)
         .next_multiple_of(tile);
-    let jobs = std::sync::Mutex::new(out.chunks_mut(block * outputs).enumerate());
+    schedule(
+        workers,
+        out.chunks_mut(block * outputs).enumerate(),
+        |(i, chunk)| compute(i * block, chunk),
+    );
+}
+
+// A single scoped team can consume different disjoint output slices. All
+// borrows end when the final worker joins, without copying large operands.
+fn schedule<T: Send>(
+    workers: usize,
+    jobs: impl Iterator<Item = T> + Send,
+    compute: impl Fn(T) + Sync,
+) {
+    let jobs = std::sync::Mutex::new(jobs);
     let run = || {
         super::with_thread_budget(1, || {
             loop {
                 let job = jobs.lock().unwrap().next();
-                let Some((i, chunk)) = job else { break };
-                compute(i * block, chunk);
+                let Some(item) = job else { break };
+                compute(item);
             }
         })
     };
     std::thread::scope(|scope| {
-        for _ in 1..workers {
+        for started in 1..workers {
+            // Earlier workers can consume several ranges while the OS is
+            // starting the team. Avoid spawning more workers for the last few ranges.
+            if jobs
+                .lock()
+                .unwrap()
+                .size_hint()
+                .1
+                .is_some_and(|n| n <= started)
+            {
+                break;
+            }
             scope.spawn(run);
         }
         run();
@@ -1041,9 +1206,8 @@ pub(crate) fn parallel_feed_forward(
         let values = input.data();
         let left = first.cache.inference(first.weight, first.bias);
         let right = second.cache.inference(second.weight, second.bias);
-        let result = workers::collect(rows, outputs, TILE_ROWS, team, move |range| {
+        let result = workers::WIDE.collect(rows, outputs, TILE_ROWS, team, move |range, output| {
             let mut activation = vec![0.; range.len() * hidden];
-            let mut output = vec![0.; range.len() * outputs];
             left(
                 &values[range.start * inputs..range.end * inputs],
                 &mut activation,
@@ -1051,28 +1215,26 @@ pub(crate) fn parallel_feed_forward(
             for v in &mut activation {
                 *v = crate::tensor::positive_part(*v);
             }
-            right(&activation, &mut output);
-            output
+            right(&activation, output);
         });
         return Some(Tensor::new(result, shape));
     }
     let values = input.with_f32_data(<[f32]>::to_vec);
     let (left, left_bias) = first.prepare();
     let (right, right_bias) = second.prepare();
-    let result = workers::collect(rows, outputs, F32_TILE_ROWS, team, move |range| {
-        let mut activation = vec![0.; range.len() * hidden];
-        let mut output = vec![0.; range.len() * outputs];
-        left.run_f32_output(
-            &values[range.start * inputs..range.end * inputs],
-            &mut activation,
-            left_bias.as_deref(),
-        );
-        for v in &mut activation {
-            *v = crate::tensor::positive_part_f32(*v);
-        }
-        right.run_f32_output(&activation, &mut output, right_bias.as_deref());
-        output
-    });
+    let result =
+        workers::SINGLE.collect(rows, outputs, F32_TILE_ROWS, team, move |range, output| {
+            let mut activation = vec![0.; range.len() * hidden];
+            left.run_f32_output(
+                &values[range.start * inputs..range.end * inputs],
+                &mut activation,
+                left_bias.as_deref(),
+            );
+            for v in &mut activation {
+                *v = crate::tensor::positive_part_f32(*v);
+            }
+            right.run_f32_output(&activation, output, right_bias.as_deref());
+        });
     Some(Tensor::from_f32_values(result, shape))
 }
 struct CacheSlot<T>(RefCell<Option<(Tensor, u64, Arc<T>)>>);
@@ -1127,20 +1289,159 @@ impl CacheSlot<Packed> {
     }
 }
 
+// Per caller, cache one input per dtype (1 MiB F32, 2 MiB F64) and one
+// 2 MiB cotangent. These snapshots retain neither tensors nor graphs.
+struct WorkerCopy<T> {
+    source: Option<(u64, u64)>,
+    values: Arc<Vec<T>>,
+}
+type WorkerSlot<T> = std::thread::LocalKey<RefCell<Option<WorkerCopy<T>>>>;
+
+thread_local! {
+    static INPUT_COPY: RefCell<Option<WorkerCopy<f32>>> = const { RefCell::new(None) };
+    static WIDE_INPUT: RefCell<Option<WorkerCopy<f64>>> = const { RefCell::new(None) };
+    static GRAD_COPY: RefCell<Option<WorkerCopy<f64>>> = const { RefCell::new(None) };
+}
+
+fn worker_copy<T: Copy + 'static>(
+    storage: &'static WorkerSlot<T>,
+    src: &[T],
+    source: Option<(u64, u64)>,
+) -> Arc<Vec<T>> {
+    if !(16_384..=262_144).contains(&src.len()) {
+        return Arc::new(src.to_vec());
+    }
+    storage.with_borrow_mut(|slot| {
+        if let Some(last) = slot
+            && last.values.len() == src.len()
+        {
+            // Only versioned input snapshots can skip the copy. A fresh
+            // backward must replace all values even for the same seed slice.
+            if source.is_some() && source == last.source {
+                return Arc::clone(&last.values);
+            }
+            // An enclosing frame may still read the previous snapshot.
+            if let Some(dst) = Arc::get_mut(&mut last.values) {
+                dst.copy_from_slice(src);
+                last.source = source;
+                return Arc::clone(&last.values);
+            }
+        }
+        let values = Arc::new(src.to_vec());
+        *slot = Some(WorkerCopy {
+            source,
+            values: Arc::clone(&values),
+        });
+        values
+    })
+}
+
+// Both contractions read the same upstream values within one backward.
+#[derive(Default)]
+struct Upstream(std::cell::OnceCell<Arc<Vec<f64>>>);
+
+impl Upstream {
+    fn share(&self, values: &[f64]) -> Arc<Vec<f64>> {
+        self.0
+            .get_or_init(|| worker_copy(&GRAD_COPY, values, None))
+            .clone()
+    }
+}
+
+// dX and dW use independent right operands. A reusable panel never owns
+// an autograd node, and alias writes invalidate it via the storage version.
+struct GradientSource {
+    identity: u64,
+    version: u64,
+    panel: Arc<Packed>,
+}
+
+fn retained_gradient<T: Copy + Into<f64>>(
+    source: &Tensor,
+    data: &[T],
+    inputs: usize,
+    outputs: usize,
+    weight: bool,
+) -> Option<Arc<Packed>> {
+    // Share 4 MiB across both operands. A padded weight can exceed half
+    // this budget even when the input occupies only a small fraction.
+    // Sliced batches cannot be identified by identity and version alone.
+    const LIMIT: usize = (4 << 20) / size_of::<f64>();
+    if data.len() != source.numel()
+        || !(16_384..=LIMIT).contains(&(inputs.saturating_mul(outputs.next_multiple_of(LANES))))
+    {
+        return None;
+    }
+    thread_local! {
+        static PANELS: RefCell<[Option<GradientSource>; 2]> = const { RefCell::new([None, None]) };
+    }
+    let index = usize::from(weight);
+    let identity = source.cache_identity();
+    let version = source.version();
+    let entry = match PANELS.with_borrow_mut(|slots| slots[index].take()) {
+        Some(mut old) if old.panel.inputs == inputs && old.panel.outputs == outputs => {
+            if old.identity != identity || old.version != version {
+                Arc::get_mut(&mut old.panel)?.refill_rows(data);
+                old.identity = identity;
+                old.version = version;
+            }
+            old
+        }
+        _ => GradientSource {
+            identity,
+            version,
+            panel: Arc::new(Packed::from_rows(data, inputs, outputs)),
+        },
+    };
+    let panel = Arc::clone(&entry.panel);
+    PANELS.with_borrow_mut(|slots| {
+        let capacity = |p: &Packed| p.panels.capacity() * LANES + p.tail.capacity();
+        let used = capacity(&panel);
+        if used <= LIMIT {
+            let other = &mut slots[1 - index];
+            if other
+                .as_ref()
+                .is_some_and(|p| capacity(&p.panel) > LIMIT - used)
+            {
+                *other = None;
+            }
+            slots[index] = Some(entry);
+        }
+    });
+    Some(panel)
+}
+
 fn backward_input<T: Copy + Into<f64>>(
     g: &[f64],
+    shared_g: &Upstream,
     w: &[T],
     rows: usize,
     k: usize,
     n: usize,
+    source: &Tensor,
 ) -> Vec<f64> {
-    let mut dx = vec![0.; rows * k];
     if use_gradient_panels::<T>(rows, k, n) {
-        let weights = Packed::gradient(w, n, k);
-        weights.run(g, &mut dx, exact_f32_gradient::<T>(g, k));
-        weights.recycle_gradient();
+        let weights = retained_gradient(source, w, n, k, true)
+            .unwrap_or_else(|| Arc::new(Packed::gradient(w, n, k)));
+        let exact = exact_f32_gradient::<T>(g, k);
+        let team = workers::wide_count(rows, n, k);
+        let dx = if team > 1 && rows.min(k).min(n) >= 32 {
+            let g = shared_g.share(g);
+            let shared = Arc::clone(&weights);
+            workers::WIDE.contract([rows, n, k], TILE_ROWS, team, move |range, dx| {
+                shared.run(&g[range.start * n..range.end * n], dx, exact);
+            })
+        } else {
+            let mut dx = vec![0.; rows * k];
+            weights.run(g, &mut dx, exact);
+            dx
+        };
+        if let Some(weights) = Arc::into_inner(weights) {
+            weights.recycle_gradient();
+        }
         return dx;
     }
+    let mut dx = vec![0.; rows * k];
     for (row, upstream) in dx.chunks_exact_mut(k).zip(g.chunks_exact(n)) {
         for (&v, weights) in upstream.iter().zip(w.chunks_exact(k)) {
             for (out, &a) in row.iter_mut().zip(weights) {
@@ -1187,7 +1488,15 @@ impl Frame {
 }
 
 fn worker_input(input: &Tensor) -> Arc<Vec<f32>> {
-    let copy = || Arc::new(input.with_f32_data(<[f32]>::to_vec));
+    let copy = || {
+        input.with_f32_data(|src| {
+            worker_copy(
+                &INPUT_COPY,
+                src,
+                Some((input.cache_identity(), input.version())),
+            )
+        })
+    };
     FRAME.with_borrow_mut(|frame| match frame {
         Some(f) if f.matches(input) => Arc::clone(f.values.get_or_insert_with(copy)),
         _ => copy(),
@@ -1224,6 +1533,7 @@ pub fn cache_online_input(input: &Tensor) -> impl Drop + '_ {
 
 fn backward_weight<T: Copy + Into<f64> + Sync>(
     g: &[f64],
+    shared_g: &Upstream,
     x: &[T],
     k: usize,
     n: usize,
@@ -1237,6 +1547,7 @@ fn backward_weight<T: Copy + Into<f64> + Sync>(
         return dw;
     }
     let (mut x, mut g) = (x, g);
+    let full_len = g.len();
     let rows = x.len() / k;
     if n >= 64 && use_panels(rows, k, n) {
         let (mut prefix, mut suffix) = zero_row_edges(g, n);
@@ -1310,49 +1621,53 @@ fn backward_weight<T: Copy + Into<f64> + Sync>(
         }
         return dw;
     }
-    let team = workers::count(n, rows, k);
-    let weight_block = move |range: &std::ops::Range<usize>| {
-        let len = range.len() * k;
-        if range.start == 0 {
-            JoinGradients::weight_prefix(n * k, len)
-        } else {
-            vec![0.; len]
-        }
-    };
-    if team > 1 && !cfg!(target_feature = "avx") && packed {
-        let packed = Packed::from_rows(x, rows, k);
-        let g = g.to_vec();
-        return workers::collect(n, k, TILE_ROWS, team, move |range| {
-            let mut dw = weight_block(&range);
-            packed.gather_rows::<_, TILE_ROWS, false, false>(&g, Some(n), range.start, &mut dw);
-            dw
-        });
-    }
+    let team = workers::wide_count(n, rows, k);
     if packed {
         let exact = exact_f32_gradient::<T>(g, k);
-        let cached = FRAME.with_borrow_mut(|frame| {
-            let f = frame.as_mut()?;
-            if source.numel() != x.len() || !f.matches(source) {
-                return None;
-            }
-            let panel = f
-                .packed
-                .get_or_insert_with(|| Arc::new(Packed::gradient(x, rows, k)));
-            Some(Arc::clone(panel))
-        });
-        if exact
-            && team > 1
-            && let Some(panel) = &cached
-        {
-            // Share the frame across workers. Each owns complete dW rows and
-            // traverses every sample in order, just like run_transposed.
-            let panel = Arc::clone(panel);
-            let g = g.to_vec();
-            return workers::collect(n, k, 6, team, move |range| {
-                let mut block = weight_block(&range);
-                panel.gather_rows::<_, 6, true, false>(&g, Some(n), range.start, &mut block);
-                block
+        // A prepared batch can span multiple train_prepared calls. Pin its
+        // versioned panel for this call, even if a later layer evicts it
+        // from the bounded per-thread cache. Trimmed inputs never qualify.
+        let retain = || retained_gradient(source, x, rows, k, false);
+        let cached = FRAME
+            .with_borrow_mut(|frame| {
+                let f = frame.as_mut()?;
+                if source.numel() != x.len() || !f.matches(source) {
+                    return None;
+                }
+                let panel = f.packed.get_or_insert_with(|| {
+                    retain().unwrap_or_else(|| Arc::new(Packed::gradient(x, rows, k)))
+                });
+                Some(Arc::clone(panel))
+            })
+            .or_else(retain);
+        if team > 1 && (!cfg!(target_feature = "avx") || (exact && cached.is_some())) {
+            // Reuse the same input panels across successive training steps.
+            // A trimmed contraction has different row offsets and cannot
+            // share either the input panels or the full upstream buffer.
+            let panel = cached.unwrap_or_else(|| Arc::new(Packed::gradient(x, rows, k)));
+            let shared = Arc::clone(&panel);
+            let g = if g.len() == full_len {
+                shared_g.share(g)
+            } else {
+                worker_copy(&GRAD_COPY, g, None)
+            };
+            let tile = if exact { 6 } else { TILE_ROWS };
+            let dw = workers::WEIGHT.contract([n, rows, k], tile, team, move |range, block| {
+                if exact {
+                    shared.gather_rows::<_, 6, true, false>(&g, Some(n), range.start, block);
+                } else {
+                    shared.gather_rows::<_, TILE_ROWS, false, false>(
+                        &g,
+                        Some(n),
+                        range.start,
+                        block,
+                    );
+                }
             });
+            if let Some(panel) = Arc::into_inner(panel) {
+                panel.recycle_gradient();
+            }
+            return dw;
         }
         let mut dw = JoinGradients::weight(k * n);
         if let Some(panel) = cached {
@@ -1389,7 +1704,8 @@ fn sampled_zero_percent<T: Copy + Into<f64>>(g: &[T]) -> usize {
 }
 
 pub(super) fn use_panels(rows: usize, k: usize, n: usize) -> bool {
-    rows >= LANES && k >= LANES && n >= LANES && rows.saturating_mul(k).saturating_mul(n) >= 262_144
+    // Keep skinny products on their existing path regardless of SIMD width.
+    rows.min(k).min(n) >= 8 && rows.saturating_mul(k).saturating_mul(n) >= 262_144
 }
 
 // For moderate affine maps the F32 output kernel avoids widening the entire
@@ -1503,18 +1819,20 @@ pub(crate) fn affine(
         && rows.min(n) >= 64
         && k >= 32
         && super::exact::product(input, weight, k);
+    let team = if input.dtype() == DType::F64 {
+        workers::wide_count(rows, k, n)
+    } else {
+        workers::count(rows, k, n)
+    };
     let result = if single || exact {
-        Tensor::from_f32_values(
-            single::forward(input, weight, bias, cache, k, n, count),
-            shape,
-        )?
+        single::forward(input, weight, bias, cache, k, n, shape)?
     } else if input.dtype() == DType::F32 && use_affine_panels(rows, k, n) {
         let packed = match cache {
             Some(cache) => cache.wide.weight(weight, k, n),
             None => Arc::new(Packed::weight(weight, k, n)),
         };
-        let baseline = workers::count(rows, k, n);
-        let candidate = workers::forward_count(rows, k, n, tracked);
+        let baseline = team;
+        let candidate = workers::projection_count(rows, k, n, tracked);
         // A smaller block can lose the sparse kernel. Avoid gathering a
         // strided input just to sample it.
         let team = if candidate > baseline
@@ -1529,29 +1847,46 @@ pub(crate) fn affine(
         let expand_locally = cfg!(target_feature = "fma")
             && n / 2 >= k
             && (3_145_728..=4_194_304).contains(&count.saturating_mul(k));
-        let out = if team > 1 && !expand_locally {
+        if team > 1 && !expand_locally {
             let input = worker_input(input);
             let bias = bias.map(|b| b.with_f32_data(<[f32]>::to_vec));
-            workers::collect(rows, n, F32_TILE_ROWS, team, move |range| {
-                let len = range.len() * n;
-                let mut out = Vec::with_capacity(if range.start == 0 { count } else { len });
-                out.resize(len, 0.);
-                packed.run_f32_output(
-                    &input[range.start * k..range.end * k],
-                    &mut out,
-                    bias.as_deref(),
-                );
-                out
+            let out =
+                workers::SINGLE.contract([rows, k, n], F32_TILE_ROWS, team, move |range, out| {
+                    packed.run_f32_output(
+                        &input[range.start * k..range.end * k],
+                        out,
+                        bias.as_deref(),
+                    );
+                });
+            Tensor::from_f32_values(out, shape)?
+        } else {
+            // Every lane is overwritten, including padded rows and tails.
+            Tensor::cpu_f32_destination(shape, |out| {
+                input.with_f32_data(|x| match bias {
+                    Some(b) => b.with_f32_data(|b| packed.run_f32_output(x, out, Some(b))),
+                    None => packed.run_f32_output(x, out, None),
+                });
+            })?
+        }
+    } else if input.dtype() == DType::F64 && team > 1 && rows.min(k).min(n) >= 32 {
+        let local = WeightCache::default();
+        let project = cache.unwrap_or(&local).inference(weight, bias);
+        let data = if input.is_contiguous() {
+            input.with_f64_data(|x| {
+                worker_copy(
+                    &WIDE_INPUT,
+                    x,
+                    Some((input.cache_identity(), input.version())),
+                )
             })
         } else {
-            let mut out = vec![0.; count];
-            input.with_f32_data(|x| match bias {
-                Some(b) => b.with_f32_data(|b| packed.run_f32_output(x, &mut out, Some(b))),
-                None => packed.run_f32_output(x, &mut out, None),
-            });
-            out
+            // Gathering a strided view already gives us an owned vector.
+            Arc::new(input.data())
         };
-        Tensor::from_f32_values(out, shape)?
+        let out = workers::WIDE.contract([rows, k, n], TILE_ROWS, team, move |range, out| {
+            project(&data[range.start * k..range.end * k], out);
+        });
+        Tensor::new(out, shape)?
     } else {
         let mut out = vec![0.; count];
         if count != 0 {
@@ -1612,33 +1947,20 @@ pub(crate) fn affine(
     let has_bias = bias.is_some();
     let mut parents = vec![x.clone(), w.clone()];
     parents.extend(b.iter().cloned());
-    Ok(result.with_optional_vjp(
+    // Preserve the event-driven sparse path and the small projection kernels.
+    let typed = input.dtype() == DType::F32
+        && weight.dtype() == DType::F32
+        && bias.is_none_or(|b| b.dtype() == DType::F32)
+        && rows.min(k).min(n) >= 64
+        && count.saturating_mul(k) >= 4_194_304
+        && input.with_contiguous_f32(|x| sampled_zero_percent(x) < 95) == Some(true);
+    let result = result.with_shared_vjp(
         parents,
-        move |g| {
+        move |g, owned| {
             if single {
                 return Ok(single::backward(g, &x, &w, b.as_ref(), k, n));
             }
-            let dx = x.requires_grad().then(|| match w.dtype() {
-                DType::F32 => w.with_f32_data(|v| backward_input(g, v, rows, k, n)),
-                _ => w.with_f64_data(|v| backward_input(g, v, rows, k, n)),
-            });
-            let dw = w.requires_grad().then(|| match x.dtype() {
-                DType::F32 => x.with_f32_data(|v| backward_weight(g, v, k, n, &x)),
-                _ => x.with_f64_data(|v| backward_weight(g, v, k, n, &x)),
-            });
-            let mut v = vec![dx, dw];
-            if let Some(b) = &b {
-                v.push(b.requires_grad().then(|| {
-                    let mut db = vec![0.; n];
-                    for row in g.chunks_exact(n) {
-                        for (out, &a) in db.iter_mut().zip(row) {
-                            *out += a;
-                        }
-                    }
-                    db
-                }));
-            }
-            Ok(v)
+            Ok(wide_backward(g, owned, &x, &w, b.as_ref(), [rows, k, n]))
         },
         move |g| {
             if single {
@@ -1653,5 +1975,336 @@ pub(crate) fn affine(
             }
             Ok(v)
         },
-    ))
+    );
+    Ok(if !typed {
+        result
+    } else if single {
+        result.with_tensor_vjp(single::tensor_vjp::<false>)
+    } else {
+        result.with_tensor_vjp(wide_tensor_vjp)
+    })
+}
+
+fn bias_gradient<T: Copy + Into<f64>>(g: &[T], n: usize) -> Vec<f64> {
+    let mut db = vec![0.; n];
+    for row in g.chunks_exact(n) {
+        for (out, &a) in db.iter_mut().zip(row) {
+            *out += a.into();
+        }
+    }
+    db
+}
+
+fn wide_backward(
+    g: &[f64],
+    owned: Option<&Arc<Vec<f64>>>,
+    x: &Tensor,
+    w: &Tensor,
+    bias: Option<&Tensor>,
+    [rows, k, n]: [usize; 3],
+) -> Vec<Option<Vec<f64>>> {
+    let shared_g = Upstream::default();
+    if let Some(values) = owned {
+        shared_g.0.get_or_init(|| Arc::clone(values));
+    }
+    let dx = x.requires_grad().then(|| match w.dtype() {
+        DType::F32 => w.with_f32_data(|v| backward_input(g, &shared_g, v, rows, k, n, w)),
+        _ => w.with_f64_data(|v| backward_input(g, &shared_g, v, rows, k, n, w)),
+    });
+    let dw = w.requires_grad().then(|| match x.dtype() {
+        DType::F32 => x.with_f32_data(|v| backward_weight(g, &shared_g, v, k, n, x)),
+        _ => x.with_f64_data(|v| backward_weight(g, &shared_g, v, k, n, x)),
+    });
+    let mut v = vec![dx, dw];
+    if let Some(b) = bias {
+        v.push(b.requires_grad().then(|| bias_gradient(g, n)));
+    }
+    v
+}
+
+// A functional F32 VJP returns F32 tensors. Keep the seed compact, widen
+// each tile in the existing ordered kernel and round only on final store.
+// Leaf backward still retains its full F64 gradients.
+fn wide_tensor_vjp(parents: &[(Tensor, u64)], seed: &Tensor) -> Result<Vec<Option<Tensor>>> {
+    let (x, w) = (&parents[0].0, &parents[1].0);
+    let (n, k) = (w.shape_ref()[0], w.shape_ref()[1]);
+    let m = seed.numel() / n;
+    let bias = parents.get(2).map(|p| &p.0);
+    seed.with_f32_data(|g| {
+        // Keep the event-driven and padded-batch paths for sparse seeds.
+        if sampled_zero_percent(g) >= 72 {
+            return wide_backward(&seed.data(), None, x, w, bias, [m, k, n])
+                .into_iter()
+                .zip(parents)
+                .map(|(v, (p, _))| {
+                    v.map(|d| Tensor::new_with_dtype(d, p.shape(), DType::F32))
+                        .transpose()
+                })
+                .collect();
+        }
+        thread_local! {
+            static SEED: RefCell<Option<WorkerCopy<f32>>> = const { RefCell::new(None) };
+        }
+        let shared = std::cell::OnceCell::new();
+        let contract = |dst: &Tensor,
+                        source: &Tensor,
+                        rows: usize,
+                        inner: usize,
+                        transpose: bool|
+         -> Result<Option<Tensor>> {
+            if !dst.requires_grad() {
+                return Ok(None);
+            }
+            let panel = source.with_f32_data(|values| {
+                retained_gradient(source, values, inner, k, !transpose)
+                    .unwrap_or_else(|| Arc::new(Packed::gradient(values, inner, k)))
+            });
+            let team = workers::wide_count(rows, inner, k);
+            let packed = Arc::clone(&panel);
+            let compute = move |seed: &[f32], first: usize, out: &mut [f32]| {
+                blocked(
+                    if transpose {
+                        seed
+                    } else {
+                        &seed[first * inner..]
+                    },
+                    (&packed.panels, packed.tail.as_chunks::<LANES>().0),
+                    out,
+                    [inner, k],
+                    transpose.then_some((first, n)),
+                    panel_product::<F32_TILE_ROWS, { cfg!(target_feature = "fma") }>,
+                    |dst, sum, _| {
+                        let rounded = sum.map(|v| v as f32);
+                        dst.copy_from_slice(&rounded[..dst.len()]);
+                    },
+                )
+            };
+            let result = if team > 1 {
+                let seed = Arc::clone(shared.get_or_init(|| {
+                    worker_copy(&SEED, g, Some((seed.cache_identity(), seed.version())))
+                }));
+                let values = workers::SINGLE.contract(
+                    [rows, inner, k],
+                    F32_TILE_ROWS,
+                    team,
+                    move |range, out| compute(&seed, range.start, out),
+                );
+                Tensor::from_f32_values(values, dst.shape())
+            } else {
+                Tensor::cpu_f32_destination(dst.shape(), |out| {
+                    panel_groups(
+                        out,
+                        inner,
+                        k,
+                        F32_TILE_ROWS,
+                        2_097_152,
+                        move |first, block| compute(g, first, block),
+                    );
+                })
+            };
+            if let Some(panel) = Arc::into_inner(panel) {
+                panel.recycle_gradient();
+            }
+            result.map(Some)
+        };
+        let mut gradients = vec![contract(x, w, m, n, false)?, contract(w, x, n, m, true)?];
+        if let Some(b) = bias {
+            gradients.push(
+                b.requires_grad()
+                    .then(|| Tensor::new_with_dtype(bias_gradient(g, n), b.shape(), DType::F32))
+                    .transpose()?,
+            );
+        }
+        Ok(gradients)
+    })
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    #[test]
+    fn shared_intermediate_preserves_accumulation_retention_and_version_checks() -> crate::Result<()>
+    {
+        for dtype in [DType::F32, DType::F64] {
+            let input = Tensor::full(&[128, 128], 0.5, dtype)?;
+            let weight = Tensor::full(&[128, 128], 0.25, dtype)?;
+            input.set_requires_grad(true)?;
+            weight.set_requires_grad(true)?;
+            let y = affine(&input, &weight, None, None)?;
+            let z = y.add(&y)?;
+            let seed = vec![0.25; z.numel()];
+
+            // Two consumers contribute before a worker can take ownership.
+            z.backward_with_grad(&seed)?;
+            assert!(y.grad().is_none());
+            assert_eq!(input.grad().unwrap(), vec![16.; input.numel()]);
+            assert_eq!(weight.grad().unwrap(), vec![32.; weight.numel()]);
+
+            y.retain_grad();
+            z.backward_with_grad(&seed)?;
+            assert_eq!(y.grad().unwrap(), vec![0.5; y.numel()]);
+            assert_eq!(input.grad().unwrap(), vec![32.; input.numel()]);
+            assert_eq!(weight.grad().unwrap(), vec![64.; weight.numel()]);
+
+            weight.detach().assign(&vec![1.; weight.numel()])?;
+            assert!(z.backward_with_grad(&seed).is_err());
+            assert_eq!(input.grad().unwrap(), vec![32.; input.numel()]);
+            assert_eq!(weight.grad().unwrap(), vec![64.; weight.numel()]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn functional_wide_vjp_rounds_once_for_dense_and_sparse_seeds() -> crate::Result<()> {
+        let (m, k, n) = (65, 257, 259);
+        let make = |shape: Vec<usize>, offset: usize| {
+            Tensor::from_f32_values(
+                (0..shape.iter().product::<usize>())
+                    .map(|i| ((i + offset) % 79) as f32 / 37. - 1.)
+                    .collect(),
+                shape,
+            )
+        };
+        let x = make(vec![m, k], 3)?;
+        let w = make(vec![n, k], 7)?;
+        let b = make(vec![n], 11)?;
+        let parents = [x.clone(), w.clone(), b.clone()];
+        for p in &parents {
+            p.set_requires_grad(true)?;
+        }
+        let y = affine(&x, &w, Some(&b), None)?;
+        let seed = make(vec![m, n], 13)?;
+        for sparse in [false, true] {
+            if sparse {
+                let mut values = seed.data();
+                values[..(m - 3) * n].fill(0.);
+                seed.detach().assign(&values)?;
+            }
+            let grads = crate::autograd::gradients(
+                std::slice::from_ref(&y),
+                &parents,
+                &[Some(&seed)],
+                false,
+            )?;
+            y.backward_with_grad(&seed.data())?;
+            for (g, p) in grads.iter().zip(&parents) {
+                let expected: Vec<_> = p
+                    .grad()
+                    .unwrap()
+                    .into_iter()
+                    .map(|v| (v as f32).to_bits())
+                    .collect();
+                assert_eq!(g.data_f32_bits()?, expected);
+                p.zero_grad();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_snapshots_survive_alias_writes_and_nested_input_frames() -> crate::Result<()> {
+        let first = Tensor::full(&[256, 256], 1., DType::F32)?;
+        let other = Tensor::full(&[256, 256], -1., DType::F32)?;
+        let original = worker_input(&first);
+        let _outer = cache_online_input(&first);
+        assert!(Arc::ptr_eq(&original, &worker_input(&first)));
+        {
+            let _inner = cache_online_input(&other);
+            assert!(worker_input(&other).iter().all(|&v| v == -1.));
+        }
+        assert!(Arc::ptr_eq(&original, &worker_input(&first)));
+        first.detach().assign(&vec![2.; first.numel()])?;
+        let updated = worker_input(&first);
+        assert!(updated.iter().all(|&v| v == 2.));
+        assert!(original.iter().all(|&v| v == 1.));
+        assert!(Arc::ptr_eq(&updated, &worker_input(&first)));
+        Ok(())
+    }
+
+    #[test]
+    fn successive_backwards_refresh_the_entire_worker_seed() {
+        let mut seed = vec![1.; 65_536];
+        let old = Upstream::default().share(&seed);
+        seed.fill(-2.);
+        let next = Upstream::default().share(&seed);
+        assert_eq!(next.as_slice(), seed);
+        assert!(old.iter().all(|&v| v == 1.));
+        let address = next.as_ptr();
+        drop(next);
+        seed.fill(3.);
+        let refreshed = Upstream::default().share(&seed);
+        assert_eq!(address, refreshed.as_ptr());
+        assert_eq!(refreshed.as_slice(), seed);
+    }
+
+    #[test]
+    fn panel_reduction_preserves_order_across_full_blocks_and_tails() {
+        let values = [1e30, 1.0, -1e30, 3.5, -2.0, 0.25, -1e30, 1e30, 7.0];
+        for k in 0..=values.len() {
+            let xs = values[..k].iter().map(|&v| [v; 4]).collect::<Vec<_>>();
+            let ws = vec![[1.; LANES]; k];
+            let init = array::from_fn(|i| array::from_fn(|j| (i + j) as f64));
+            let actual = panel_accumulate::<4, false>(&xs, &ws, init);
+            for (i, row) in actual.iter().enumerate() {
+                for (j, &value) in row.iter().enumerate() {
+                    let expected = values[..k].iter().fold(init[i][j], |a, &b| a + b);
+                    assert_eq!(value.to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_calls_share_only_unchanged_input_panels() -> crate::Result<()> {
+        let input = Tensor::full(&[256, 256], 1., DType::F32)?;
+        let run = || {
+            let _frame = cache_online_input(&input);
+            let dw = input.with_f32_data(|x| {
+                backward_weight(&[1.; 256 * 8], &Upstream::default(), x, 256, 8, &input)
+            });
+            let panel =
+                FRAME.with_borrow(|f| Arc::clone(f.as_ref().unwrap().packed.as_ref().unwrap()));
+            (dw, panel)
+        };
+        let (a, first) = run();
+        let (b, second) = run();
+        assert_eq!(a, b);
+        assert!(Arc::ptr_eq(&first, &second));
+        input.detach().assign(&vec![2.; 256 * 256])?;
+        let (c, third) = run();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert_eq!(c, vec![512.; 256 * 8]);
+        Ok(())
+    }
+
+    #[test]
+    fn recycled_rows_replace_all_lanes_when_the_contraction_changes() {
+        let mut packed = Packed::from_rows(&vec![f64::NAN; 512 * 512], 512, 512);
+        assert!(!packed.finite());
+        for (k, n) in [
+            (512, 512),
+            (256, 512),
+            (256, 512),
+            (257, 259),
+            (513, 256),
+            (257, 32),
+        ] {
+            packed.recycle_gradient();
+            packed = Packed::scratch(k, n);
+            let raw: Vec<f32> = (0..k * n)
+                .map(|i| ((i * 223) % 10009) as f32 - 123.)
+                .collect();
+            packed.refill_rows(&raw);
+            let fresh = Packed::from_rows(&raw, k, n);
+            assert_eq!(packed.panels, fresh.panels);
+            assert_eq!(packed.tail, fresh.tail);
+            assert!(packed.finite());
+            let rev: Vec<f64> = raw.iter().rev().map(|&v| v as f64 + 1e-10).collect();
+            packed.refill_rows(&rev);
+            let wide = Packed::from_rows(&rev, k, n);
+            assert_eq!(packed.panels, wide.panels);
+            assert_eq!(packed.tail, wide.tail);
+        }
+    }
 }

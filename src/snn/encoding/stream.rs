@@ -12,6 +12,19 @@ pub trait Period: std::fmt::Debug {
     fn encode_period(&self, sample: &Tensor, steps: usize) -> Result<Tensor>;
 }
 
+/// The first sample supplies the complete [period,...] spike sequence.
+/// StatefulEncoder caches and cycles it until reset_net clears the stream.
+#[derive(Debug, Clone, Copy)]
+pub struct Periodic;
+impl Period for Periodic {
+    fn encode_period(&self, period: &Tensor, steps: usize) -> Result<Tensor> {
+        if period.shape().first() != Some(&steps) || period.numel() == 0 {
+            return Err(invalid());
+        }
+        Ok(period.clone())
+    }
+}
+
 impl Period for Latency {
     fn encode_period(&self, x: &Tensor, steps: usize) -> Result<Tensor> {
         self.encode(x, steps)

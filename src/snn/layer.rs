@@ -7,6 +7,98 @@ use crate::{
 };
 use std::{cell::RefCell, collections::BTreeMap};
 
+/// Mode-aware conversion between counts and binary event slots. Use
+/// [SpikeCountToBinary] and [TemporalBinSum] to select a direction.
+#[derive(Clone, Copy, Debug)]
+pub struct SlotCoding<const EXPAND: bool> {
+    slots: usize,
+    layout: StepMode,
+    training: bool,
+    always: bool,
+}
+
+/// Expand [time, batch, ...] integer counts to consecutive binary slots in evaluation.
+pub type SpikeCountToBinary = SlotCoding<true>;
+/// Sum consecutive slots back into counts in evaluation. A partial bin is zero padded.
+pub type TemporalBinSum = SlotCoding<false>;
+
+impl<const EXPAND: bool> SlotCoding<EXPAND> {
+    /// Training defaults to an identity, matching SpikingJelly's module API.
+    pub fn new(slots: usize) -> Result<Self> {
+        if slots == 0 {
+            return Err(invalid("expected a positive number of event slots"));
+        }
+        Ok(Self {
+            slots,
+            layout: StepMode::TimeMajor,
+            training: true,
+            always: false,
+        })
+    }
+
+    /// Enable conversion during training as well as evaluation.
+    pub fn always_convert(mut self, enabled: bool) -> Self {
+        self.always = enabled;
+        self
+    }
+
+    pub fn num_slots(&self) -> usize {
+        self.slots
+    }
+
+    fn convert(&self, x: &Tensor, mode: StepMode) -> Result<Tensor> {
+        let Some(op) = self.operation() else {
+            return Ok(x.clone());
+        };
+        with_time_axis(mode, 0, x, |t| op.forward(t))
+    }
+
+    /// The stateless operation selected by the current module mode.
+    pub fn operation(&self) -> Option<super::functional::SpikeCoding> {
+        use super::functional::SpikeCoding;
+        (self.always || !self.training).then_some(if EXPAND {
+            SpikeCoding::ToBinary { slots: self.slots }
+        } else {
+            SpikeCoding::BinSum { slots: self.slots }
+        })
+    }
+}
+
+impl<const EXPAND: bool> Module for SlotCoding<EXPAND> {
+    fn train(&mut self) {
+        self.training = true;
+    }
+    fn eval(&mut self) {
+        self.training = false;
+    }
+    fn is_training(&self) -> bool {
+        self.training
+    }
+    fn parameters(&self) -> Vec<Tensor> {
+        Vec::new()
+    }
+    fn step_mode(&self) -> Option<StepMode> {
+        Some(self.layout)
+    }
+    fn supports_step_mode(&self, mode: StepMode) -> bool {
+        mode != StepMode::Single
+    }
+    fn set_step_mode(&mut self, mode: StepMode) {
+        if self.supports_step_mode(mode) {
+            self.layout = mode;
+        }
+    }
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.convert(x, self.layout)
+    }
+    fn forward_with_state(&self, x: &Tensor, _: &FunctionalState<'_>) -> Result<Tensor> {
+        self.forward(x)
+    }
+    fn forward_frames_with_state(&self, x: &Tensor, _: &FunctionalState<'_>) -> Result<Tensor> {
+        self.convert(x, StepMode::TimeMajor)
+    }
+}
+
 fn invalid(why: &str) -> Error {
     Error::InvalidArgument(why.into())
 }
@@ -86,7 +178,7 @@ mod feedback;
 mod regularization;
 mod standardized;
 mod step_graph;
-pub use step_graph::FrameBatchNorm2d;
+pub use step_graph::{FrameBatchNorm2d, SequenceSteps};
 pub(super) use step_graph::{LifStep, stack_frames};
 mod synapse;
 pub use attention::{MultiDimensionalAttention, TemporalWiseAttention};

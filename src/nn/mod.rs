@@ -7,6 +7,7 @@ mod attention;
 pub use activations::{Celu, Hardshrink, Softmax2d, Softshrink, Threshold, Unflatten};
 mod configured_conv;
 mod containers;
+pub mod control_flow;
 mod conv;
 mod criterion;
 mod distributed;
@@ -15,11 +16,15 @@ pub mod detection;
 pub(crate) mod dynamic_quantization;
 mod embedding_bag;
 mod extra;
+mod flex;
+pub use flex::{BlockMask, ScoreMod, ScoreTile, flex_attention};
 mod flow;
 mod fractional;
 pub use flow::{FlowExpr, FlowMethod, ScalarFlow};
 mod graph;
-pub use graph::exchange::GraphArchive;
+pub use graph::exchange::{
+    GraphArchive, SequenceArchive, SequenceBackend, SequenceBlock, SequenceChild, SequenceResult,
+};
 pub use graph::{ForwardGraph, GraphFunction, GraphOp, GraphValue, RegressionLoss};
 pub mod functional;
 mod functional_layers;
@@ -62,8 +67,9 @@ pub use adaptive_softmax::{
     AdaptiveLogSoftmaxConfig, AdaptiveLogSoftmaxOutput, AdaptiveLogSoftmaxWithLoss,
 };
 pub use attention::{
-    AttentionOptions, SdpaBackend, scaled_dot_product_attention,
-    scaled_dot_product_attention_with_options, sdpa_backend, with_sdpa_backend,
+    AttentionOptions, SdpaBackend, VarlenAttentionOptions, scaled_dot_product_attention,
+    scaled_dot_product_attention_with_options, sdpa_backend, varlen_attn, varlen_attn_out,
+    varlen_attn_with_lse, with_sdpa_backend,
 };
 pub use configured_conv::{
     ConfiguredConv, ConfiguredConv1d, ConfiguredConv2d, ConfiguredConv3d, ConfiguredConvOptions,

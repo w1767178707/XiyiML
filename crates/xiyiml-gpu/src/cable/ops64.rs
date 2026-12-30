@@ -14,16 +14,9 @@ fn grid(groups: usize) -> [u32; 2] {
 }
 
 impl V {
-    fn execute(
-        &self,
-        k: usize,
-        p: &[u32; 36],
-        out: &Self,
-        other: &[&Buffer],
-        groups: usize,
-    ) -> Result<()> {
+    fn graph_kernels(&self) -> Result<&[ComputePipeline; 9]> {
         let gpu = self.gpu();
-        let kernels = gpu.cached_program(
+        gpu.cached_program(
             &gpu.0.graph64,
             [
                 "point",
@@ -32,34 +25,95 @@ impl V {
                 "reorder",
                 "classify",
                 "choose64",
+                "probability",
+                "dense_point64",
+                "mutate64",
             ],
             &[],
             concat!(
                 include_str!("../hh_real64.wgsl"),
                 "\n",
-                include_str!("graph64.wgsl")
+                include_str!("math64.wgsl"),
+                "\n",
+                include_str!("graph64.wgsl"),
+                "\n",
+                include_str!("functions64.wgsl")
             ),
-        )?;
-        let mut args = vec![self.buffer(), out.buffer()];
-        args.extend_from_slice(other);
-        gpu.record(|enc| gpu.dispatch(enc, &kernels[k], p, &args, grid(groups)))
+        )
+    }
+
+    pub(crate) fn shared_activation(&self, op: crate::Activation64) -> Result<()> {
+        let (code, a, b) = op.coefficients()?;
+        let p = config([self.numel(), code, 0, 0], a, b);
+        self.execute(8, &p, &[self.buffer()], self.numel().div_ceil(64))
+    }
+
+    fn execute(&self, k: usize, p: &[u32; 36], buffers: &[&Buffer], groups: usize) -> Result<()> {
+        let gpu = self.gpu();
+        let kernels = self.graph_kernels()?;
+        gpu.record(|enc| gpu.dispatch(enc, &kernels[k], p, buffers, grid(groups)))
     }
 
     pub(super) fn point(&self, op: usize, y: &Self, a: f64, b: f64) -> Result<Self> {
-        let (shape, info) = map::broadcast_params(op as u32, self.shape(), y.shape())?;
-        let out = V::allocate(self.gpu(), &shape)?;
-        let mut p = config([out.numel(), op, 0, 0], a, b);
-        p[4] = info[2];
-        p[12..].copy_from_slice(&info[8..]);
-        self.execute(0, &p, &out, &[y.buffer()], out.numel().div_ceil(64))?;
+        if self.tokens.is_none()
+            && y.tokens.is_none()
+            && self.numel() <= 65_536
+            && (self.shape() == y.shape() || y.numel() <= 65_536)
+        {
+            // Binding identity and both shapes are already part of the key.
+            // Keep the complete coefficient bits, including signed zero.
+            let mut key = [0u32; 5];
+            key[0] = op as u32;
+            key[1..].copy_from_slice(bytemuck::cast_slice(&[a, b]));
+            let gpu = self.gpu();
+            let inputs = [self, y];
+            return gpu.0.point_ops.run(
+                gpu,
+                &inputs[..1 + usize::from(!std::ptr::eq(self, y))],
+                &key,
+                || self.point_uncached(op, y, a, b),
+            );
+        }
+        self.point_uncached(op, y, a, b)
+    }
+    fn point_uncached(&self, op: usize, y: &Self, a: f64, b: f64) -> Result<Self> {
+        let mut p = config([self.numel(), op, 0, 0], a, b);
+        let (kernel, lanes, out) = if self.shape() == y.shape() {
+            let out = V::allocate(self.gpu(), self.shape())?;
+            if matches!(op, 0 | 4 | 5 | 8..=12 | 16 | 64 | 80 | 96) {
+                (7, 128, out)
+            } else {
+                (0, 64, out)
+            }
+        } else {
+            let (shape, info) = map::broadcast_params(op as u32, self.shape(), y.shape())?;
+            let out = V::allocate(self.gpu(), &shape)?;
+            p[0] = out.numel() as u32;
+            p[4] = info[2];
+            p[12..].copy_from_slice(&info[8..]);
+            (0, 64, out)
+        };
+        self.execute(
+            kernel,
+            &p,
+            &[self.buffer(), out.buffer(), y.buffer()],
+            out.numel().div_ceil(lanes),
+        )?;
         Ok(out)
     }
     fn gather64(&self, shape: &[usize], info: &[u32; 32]) -> Result<Self> {
-        let out = V::allocate(self.gpu(), shape)?;
+        let mut out = V::allocate(self.gpu(), shape)?;
+        // Permutation and expansion preserve checked integer indices.
+        out.tokens = self.tokens;
         let mut p = config([out.numel(), 14, 0, 0], 0., 0.);
         p[4] = info[2];
         p[12..28].copy_from_slice(&info[8..24]);
-        self.execute(0, &p, &out, &[self.buffer()], out.numel().div_ceil(64))?;
+        self.execute(
+            0,
+            &p,
+            &[self.buffer(), out.buffer(), self.buffer()],
+            out.numel().div_ceil(64),
+        )?;
         Ok(out)
     }
     pub(super) fn permute64(&self, axes: &[usize]) -> Result<Self> {
@@ -102,8 +156,7 @@ impl V {
         self.execute(
             5,
             &p,
-            &out,
-            &[yes.buffer(), no.buffer()],
+            &[self.buffer(), out.buffer(), yes.buffer(), no.buffer()],
             out.numel().div_ceil(64),
         )?;
         Ok(out)
@@ -124,6 +177,9 @@ impl V {
         }
     }
     pub(super) fn matmul64(&self, b: &V) -> Result<Self> {
+        if self.shape().len() >= 2 && b.shape().len() >= 2 {
+            return self.mm(b, false, false, None);
+        }
         let a2 = self.promoted(true)?;
         let b2 = b.promoted(false)?;
         let result = a2.mm(&b2, false, false, None)?;
@@ -157,6 +213,25 @@ impl V {
     // Broadcast the leading axes by indexing the source matrices in the
     // tiled kernel. No replicated matrices or per-batch dispatches.
     pub(super) fn mm(&self, b: &Self, ta: bool, tb: bool, bias: Option<&Self>) -> Result<Self> {
+        if self.tokens.is_none()
+            && b.tokens.is_none()
+            && bias.is_none_or(|v| v.tokens.is_none())
+            && self.numel() <= 65_536
+            && b.numel() <= 65_536
+        {
+            let inputs = [self, b, bias.unwrap_or(self)];
+            let gpu = self.gpu();
+            return gpu.0.products.run(
+                gpu,
+                &inputs[..2 + usize::from(bias.is_some())],
+                &[u32::from(ta), u32::from(tb)],
+                || self.mm_uncached(b, ta, tb, bias),
+            );
+        }
+        self.mm_uncached(b, ta, tb, bias)
+    }
+
+    fn mm_uncached(&self, b: &Self, ta: bool, tb: bool, bias: Option<&Self>) -> Result<Self> {
         let [a @ .., rows, cols] = self.shape() else {
             return Err(invalid("expected F64 left matrix"));
         };
@@ -180,8 +255,12 @@ impl V {
         self.execute(
             1,
             &p,
-            &out,
-            &[b.buffer(), bias.map_or(&self.gpu().0.dummy, |v| v.buffer())],
+            &[
+                self.buffer(),
+                out.buffer(),
+                b.buffer(),
+                bias.map_or(&self.gpu().0.dummy, |v| v.buffer()),
+            ],
             batches * m.div_ceil(16) * n.div_ceil(16),
         )?;
         Ok(out)
@@ -195,10 +274,23 @@ impl V {
     }
 
     pub(super) fn reduce(&self, axis: usize, keep: bool, mean: bool) -> Result<Self> {
-        let mut shape = self.shape().to_vec();
-        let Some(&width) = shape.get(axis) else {
+        let Some(&width) = self.shape().get(axis) else {
             return Err(invalid("invalid F64 reduction axis"));
         };
+        if width != 1 && self.tokens.is_none() && self.numel() <= 65_536 {
+            let gpu = self.gpu();
+            return gpu.0.point_ops.run(
+                gpu,
+                &[self],
+                &[axis as u32, u32::from(keep), u32::from(mean)],
+                || self.reduce_uncached(axis, width, keep, mean),
+            );
+        }
+        self.reduce_uncached(axis, width, keep, mean)
+    }
+
+    fn reduce_uncached(&self, axis: usize, width: usize, keep: bool, mean: bool) -> Result<Self> {
+        let mut shape = self.shape().to_vec();
         let inner = shape[axis + 1..].iter().product();
         if keep {
             shape[axis] = 1;
@@ -214,7 +306,12 @@ impl V {
             if mean { 1. / width as f64 } else { 1. },
             0.,
         );
-        self.execute(2, &p, &out, &[], out.numel())?;
+        let groups = if width <= 8 {
+            out.numel().div_ceil(64)
+        } else {
+            out.numel()
+        };
+        self.execute(2, &p, &[self.buffer(), out.buffer()], groups)?;
         Ok(out)
     }
     pub(super) fn expand_grad(&self, shape: &[usize], axis: usize, mean: bool) -> Result<Self> {
@@ -226,10 +323,15 @@ impl V {
             if mean { 1. / width as f64 } else { 1. },
             0.,
         );
-        self.execute(3, &p, &out, &[], out.numel().div_ceil(64))?;
+        self.execute(
+            3,
+            &p,
+            &[self.buffer(), out.buffer()],
+            out.numel().div_ceil(64),
+        )?;
         Ok(out)
     }
-    pub(super) fn fold(&self, shape: &[usize]) -> Result<Self> {
+    pub(crate) fn fold_to(&self, shape: &[usize]) -> Result<Self> {
         let n: usize = shape.iter().product();
         if n == self.numel() {
             return self.reshape(shape);
@@ -272,7 +374,12 @@ impl V {
         p[5] = shape[i + 1..j].iter().product::<usize>() as u32;
         shape.swap(i, j);
         let out = V::allocate(self.gpu(), &shape)?;
-        self.execute(3, &p, &out, &[], out.numel().div_ceil(64))?;
+        self.execute(
+            3,
+            &p,
+            &[self.buffer(), out.buffer()],
+            out.numel().div_ceil(64),
+        )?;
         Ok(out)
     }
     // Gather or scatter a contiguous range in each outer row. A time-major
@@ -307,7 +414,12 @@ impl V {
             0.,
         );
         p[4] = offset as u32;
-        self.execute(3, &p, out, &[], small.numel().div_ceil(64))
+        self.execute(
+            3,
+            &p,
+            &[self.buffer(), out.buffer()],
+            small.numel().div_ceil(64),
+        )
     }
     pub(super) fn narrow64(&self, d: usize, start: usize, len: usize) -> Result<Self> {
         let mut shape = self.shape().to_vec();
@@ -318,8 +430,9 @@ impl V {
             return Ok(self.clone());
         }
         shape[d] = len;
-        let out = Self::allocate(self.gpu(), &shape)?;
+        let mut out = Self::allocate(self.gpu(), &shape)?;
         self.transfer64(&out, d, start, false)?;
+        out.tokens = self.tokens;
         Ok(out)
     }
     pub(super) fn scatter64(&self, shape: &[usize], d: usize, start: usize) -> Result<Self> {
@@ -359,10 +472,190 @@ impl V {
         self.execute(
             4,
             &p,
-            &grad,
-            &[labels.buffer(), losses.buffer()],
+            &[
+                self.buffer(),
+                grad.buffer(),
+                labels.buffer(),
+                losses.buffer(),
+            ],
             m.div_ceil(64),
         )?;
         Ok((losses.reduce(0, false, true)?, grad))
     }
 }
+
+impl V {
+    pub(super) fn softmax64(&self, axis: usize, log: bool, neg: bool) -> Result<Self> {
+        self.probability64(axis, log as usize, neg)
+    }
+    pub(super) fn probability64(&self, axis: usize, mode: usize, neg: bool) -> Result<Self> {
+        let n = *self
+            .shape()
+            .get(axis)
+            .ok_or_else(|| invalid("invalid F64 softmax axis"))?;
+        if n >= 32 && mode < 2 {
+            return crate::rows::normalized_row(
+                self,
+                axis,
+                if neg {
+                    20
+                } else if mode == 1 {
+                    5
+                } else {
+                    4
+                },
+                None,
+            );
+        }
+        let stride = self.shape()[axis + 1..].iter().product();
+        let rows = self.numel() / n;
+        let out = V::allocate(self.gpu(), self.shape())?;
+        self.execute(
+            6,
+            &config([rows, n, stride, mode], if neg { -1. } else { 1. }, 0.),
+            &[self.buffer(), out.buffer()],
+            rows.div_ceil(64),
+        )?;
+        Ok(out)
+    }
+    pub(super) fn softmax_grad64(&self, d: usize, grad: &V, log: bool, neg: bool) -> Result<V> {
+        if d >= self.shape().len() {
+            return Err(invalid("invalid F64 softmax gradient axis"));
+        }
+        let op = match (log, neg) {
+            (false, false) => 8,
+            (true, false) => 9,
+            (false, true) => 21,
+            (true, true) => 22,
+        };
+        crate::rows::normalized_row(self, d, op, Some(grad))
+    }
+}
+
+impl V {
+    pub(crate) fn reduction_axis(&self, d: isize) -> Result<usize> {
+        crate::layout::axis(d, self.shape.len())
+    }
+    pub fn sum_dim(&self, d: isize, keep: bool) -> Result<Self> {
+        self.reduce(self.reduction_axis(d)?, keep, false)
+    }
+    pub fn mean_dim(&self, d: isize, keep: bool) -> Result<Self> {
+        self.reduce(self.reduction_axis(d)?, keep, true)
+    }
+    pub fn narrow(&self, d: usize, start: usize, len: usize) -> Result<Self> {
+        self.narrow64(d, start, len)
+    }
+    pub(crate) fn layout_result(
+        &self,
+        shape: &[usize],
+        mut p: [u32; 40],
+        grad: Option<&Self>,
+    ) -> Result<Self> {
+        let gpu = self.gpu();
+        if self.tokens.is_some() {
+            return Err(invalid("layout transform expects floating values"));
+        }
+        let kernels = gpu.cached_program(
+            &gpu.0.layout64,
+            ["layout_transform"],
+            &[],
+            concat!(
+                "enable wgpu_f64; alias Scalar=f64;\n",
+                include_str!("../layout.wgsl")
+            ),
+        )?;
+        let out = V::allocate(gpu, shape)?;
+        p[0] = out.numel() as u32;
+        gpu.record(|enc| {
+            gpu.dispatch(
+                enc,
+                &kernels[0],
+                &p,
+                &[self.buffer(), grad.unwrap_or(self).buffer(), out.buffer()],
+                grid(out.numel().div_ceil(256)),
+            )
+        })?;
+        Ok(out)
+    }
+}
+
+impl V {
+    pub fn broadcast_to(&self, shape: &[usize]) -> Result<Self> {
+        self.expand64(shape)
+    }
+    pub fn affine(&self, a: f64, b: f64) -> Result<Self> {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(invalid("non-finite affine coefficients"));
+        }
+        self.point(4, self, a, b)
+    }
+    pub fn scale(&self, a: f64) -> Result<Self> {
+        self.affine(a, 0.)
+    }
+    pub fn add(&self, y: &Self) -> Result<Self> {
+        y.check(&self.gpu)?;
+        self.binary(8, y)
+    }
+    pub fn sub(&self, y: &Self) -> Result<Self> {
+        y.check(&self.gpu)?;
+        self.binary(9, y)
+    }
+    pub fn mul(&self, y: &Self) -> Result<Self> {
+        y.check(&self.gpu)?;
+        self.binary(10, y)
+    }
+    pub fn div(&self, y: &Self) -> Result<Self> {
+        y.check(&self.gpu)?;
+        self.binary(11, y)
+    }
+    pub fn matmul(&self, y: &Self) -> Result<Self> {
+        y.check(&self.gpu)?;
+        self.matmul64(y)
+    }
+    pub fn softmax(&self, axis: usize) -> Result<Self> {
+        self.softmax64(axis, false, false)
+    }
+    pub fn log_softmax(&self, axis: usize) -> Result<Self> {
+        self.softmax64(axis, true, false)
+    }
+    pub fn softmax_vjp(&self, axis: usize, grad: &Self) -> Result<Self> {
+        grad.check(&self.gpu)?;
+        if grad.shape() != self.shape() {
+            return Err(invalid("softmax gradient shape mismatch"));
+        }
+        self.softmax_grad64(axis, grad, false, false)
+    }
+}
+
+impl V {
+    pub fn sum(&self) -> Result<Self> {
+        self.reshape(&[self.numel()])?.reduce(0, false, false)
+    }
+    pub fn mean(&self) -> Result<Self> {
+        self.reshape(&[self.numel()])?.reduce(0, false, true)
+    }
+    pub fn log_softmax_vjp(&self, axis: usize, grad: &Self) -> Result<Self> {
+        grad.check(&self.gpu)?;
+        if grad.shape() != self.shape() {
+            return Err(invalid("log_softmax gradient shape mismatch"));
+        }
+        self.softmax_grad64(axis, grad, true, false)
+    }
+    pub fn matmul_transposed(&self, rhs: &Self) -> Result<Self> {
+        self.matrix_product(rhs, false, true)
+    }
+    pub(crate) fn matrix_product(&self, rhs: &Self, ta: bool, tb: bool) -> Result<Self> {
+        rhs.check(&self.gpu)?;
+        self.mm(rhs, ta, tb, None)
+    }
+}
+
+impl V {
+    pub fn square(&self) -> Result<Self> {
+        self.point(5, self, 0., 0.)
+    }
+}
+
+mod grouped;
+
+mod elementwise;

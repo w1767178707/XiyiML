@@ -236,6 +236,11 @@ fn diagonal_and_triangle_maps_match_rectangular_and_permuted_inputs() -> Result<
     let gpu = Gpu::new()?;
     let x = input(&[2, 3, 5, 4])?;
     let t = gpu.upload(&x)?;
+    let double = if gpu.supports_cable_f64() {
+        Some(gpu.upload_f64(&x.to_dtype(DType::F64)?)?)
+    } else {
+        None
+    };
     for k in [isize::MIN, -3, 0, 2, isize::MAX] {
         exact(&x.tril(k)?, t.tril(k)?)?;
         exact(&x.triu(k)?, t.triu(k)?)?;
@@ -246,8 +251,13 @@ fn diagonal_and_triangle_maps_match_rectangular_and_permuted_inputs() -> Result<
                 continue;
             }
             for k in [-1, 0, 1] {
-                exact(&x.diagonal(k, a, b)?, t.diagonal(k, a, b)?)?;
                 let values = x.diagonal(k, a, b)?;
+                exact(&values, t.diagonal(k, a, b)?)?;
+                if let Some(d) = &double {
+                    let y = d.diagonal(k, a, b)?.to_cpu()?;
+                    assert_eq!(y.shape(), values.shape());
+                    assert_eq!(y.data(), values.data());
+                }
                 exact(
                     &values.diag_embed(k, a, b)?,
                     gpu.upload(&values)?.diag_embed(k, a, b)?,
@@ -259,6 +269,29 @@ fn diagonal_and_triangle_maps_match_rectangular_and_permuted_inputs() -> Result<
     assert!(t.diagonal(4, -2, -1).is_err());
     assert!(t.diag_embed(isize::MIN, 0, 1).is_err());
     Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn cached_gathers_refresh_inputs_and_preserve_returned_snapshots() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let x = input(&[2, 4, 3])?;
+    let mut t = gpu.upload(&x)?;
+    let old = t.diagonal(1, -2, -1)?;
+    let rotated = t.rot90(-1, [1, 2])?;
+    let replacement = Tensor::full(&[2, 4, 3], 2., DType::F32)?;
+    t.copy_(&gpu.upload(&replacement)?)?;
+    for _ in 0..3 {
+        exact(&replacement.diagonal(1, -2, -1)?, t.diagonal(1, -2, -1)?)?;
+        exact(&replacement.cumprod(1)?, t.cumprod(1)?)?;
+        exact(&replacement.repeat(&[1, 1, 2])?, t.repeat(&[1, 1, 2])?)?;
+        exact(
+            &replacement.repeat(&[1, 1, 1, 2])?,
+            t.repeat(&[1, 1, 1, 2])?,
+        )?;
+    }
+    exact(&x.diagonal(1, -2, -1)?, old)?;
+    exact(&x.rot90(-1, [1, 2])?, rotated)
 }
 
 #[test]

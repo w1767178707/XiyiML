@@ -37,6 +37,7 @@ pub enum LinearPrecision {
 }
 thread_local! {
     static THREAD_BUDGET: Cell<usize> = const { Cell::new(usize::MAX) };
+    static SINGLE_VJP: Cell<bool> = const { Cell::new(false) };
     static MATMUL_PRECISION: Cell<MatmulPrecision> = const { Cell::new(MatmulPrecision::Float64) };
     static LINEAR_PRECISION: std::cell::Cell<LinearPrecision> = const {
         std::cell::Cell::new(LinearPrecision::Float64)
@@ -62,6 +63,54 @@ pub fn with_matmul_precision<T>(policy: MatmulPrecision, f: impl FnOnce() -> T) 
     }
     let _restore = Restore(MATMUL_PRECISION.replace(policy));
     f()
+}
+
+/// Run F32 Linear layers and packed matrix products with single-precision
+/// accumulation. This scope leaves F64 tensors unchanged and restores both
+/// policies on return or panic. Linear and large, dense single-matrix
+/// products (including a shared RHS) retain this precision for numerical
+/// VJPs. Use the individual policies for widened matmul gradients.
+pub fn with_fast_f32<T>(f: impl FnOnce() -> T) -> T {
+    with_single_vjp(true, || {
+        with_linear_precision(LinearPrecision::Float32, || {
+            with_matmul_precision(MatmulPrecision::Float32, f)
+        })
+    })
+}
+
+pub(crate) fn single_vjp() -> bool {
+    SINGLE_VJP.get()
+}
+
+pub(crate) fn with_single_vjp<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SINGLE_VJP.set(self.0);
+        }
+    }
+    let _restore = Restore(SINGLE_VJP.replace(enabled));
+    f()
+}
+
+/// Dot product for row reductions. Accumulate independent partial sums in
+/// double precision even for a single-precision saved tensor.
+#[inline]
+pub(crate) fn row_dot<A: Copy + Into<f64>, T: Copy + Into<f64>>(a: &[A], b: &[T]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let (left, at) = a.as_chunks::<4>();
+    let (right, bt) = b.as_chunks::<4>();
+    let mut sums = [0.; 4];
+    for (u, v) in left.iter().zip(right) {
+        for j in 0..4 {
+            sums[j] += u[j].into() * v[j].into();
+        }
+    }
+    sums.into_iter().sum::<f64>()
+        + at.iter()
+            .zip(bt)
+            .map(|(&u, &v)| u.into() * v.into())
+            .sum::<f64>()
 }
 
 /// Current thread's F32 Linear accumulation policy.
@@ -137,6 +186,14 @@ thread_local! {
 }
 
 impl Matmul {
+    pub fn use_single_vjp(&self) -> bool {
+        single_vjp()
+            && matmul_precision() == MatmulPrecision::Float32
+            && self.batches_a.len() == 1
+            && self.m.min(self.k).min(self.n) >= 96
+            && self.m.saturating_mul(self.k).saturating_mul(self.n) >= 4_194_304
+    }
+
     pub fn packed_f32(&self) -> bool {
         linear::use_affine_panels(self.m, self.k, self.n)
     }

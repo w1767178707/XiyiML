@@ -301,6 +301,9 @@ impl GpuSrm {
     ) -> Result<(GpuTensor, GpuSrmState, Option<GpuTensor>, [u32; 20])> {
         let gpu = &self.gpu;
         gpu.check(x)?;
+        if x.tokens.is_some() {
+            return Err(invalid("SRM requires floating input"));
+        }
         let (&steps, frame) = x
             .shape
             .split_first()

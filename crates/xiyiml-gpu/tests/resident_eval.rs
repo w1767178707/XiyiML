@@ -30,6 +30,21 @@ fn compact_order_crosses_submission_and_tail_boundaries() -> Result<()> {
         gpu.transfer_stats().since(start).uploaded_bytes,
         4 * compact.steps() as u64
     );
+    let pending = gpu.transfer_stats();
+    assert!(gpu.batch(|| compact.accuracy(&net)).is_err());
+    assert!(
+        gpu.batch(|| compact.train_epochs(&mut net, 1, 0.01))
+            .is_err()
+    );
+    let gx = gpu.upload(&x)?;
+    let mut ran = false;
+    let failed = gpu.batch(|| {
+        net.step_many(&gx, xiyiml_gpu::Target::Classes(&labels), 0.01, 17)?;
+        ran = true;
+        gx.to_cpu()
+    });
+    assert!(ran && failed.is_err());
+    assert_eq!(gpu.transfer_stats().since(pending).submissions, 0);
     let ordinary = data.batches(&(0..rows).collect::<Vec<_>>(), 3)?;
     let baseline = ordinary.predict(&net)?;
     let expected = baseline.argmax(1)?;

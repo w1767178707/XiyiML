@@ -42,7 +42,7 @@ pub struct GpuAdam {
 
 fn validate(c: &AdamConfig) -> Result<()> {
     let positive = |v: f64| (v as f32).is_normal() && v as f32 > 0.;
-    if !positive(c.learning_rate)
+    if (c.learning_rate != 0. && !positive(c.learning_rate))
         || !positive(c.epsilon)
         || !(0.0..1.0).contains(&(c.beta1 as f32))
         || !(0.0..1.0).contains(&(c.beta2 as f32))
@@ -152,6 +152,7 @@ impl GpuAdam {
         indices: &[usize],
         batch: usize,
     ) -> Result<f64> {
+        Gpu::check_adam_recording()?;
         let losses = self
             .model
             .batches(data, indices, batch, Some(Update::Adam(&self.state)))?;
@@ -169,6 +170,7 @@ impl GpuAdam {
     }
 
     pub fn step(&mut self, input: &GpuTensor, target: Target<'_>) -> Result<GpuTensor> {
+        Gpu::check_adam_recording()?;
         let loss = self
             .model
             .prepare_step(input, target, Update::Adam(&self.state))?

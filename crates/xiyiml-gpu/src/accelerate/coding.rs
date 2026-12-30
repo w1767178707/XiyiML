@@ -4,21 +4,50 @@ use xiyiml::{
     snn::{
         coding::{DsrNeuron, FewSpikeNode, HgNode, OutlierAwareThresholdNode},
         conversion::ChannelVoltageScaler,
-        encoding::{PopulationEncoder, PopulationMode},
+        encoding::{PoissonEncoder, PopulationEncoder, PopulationMode},
         functional::SpikeCoding,
-        quantize::AffineKBit,
+        layer::{SpikeCountToBinary, TemporalBinSum},
+        quantize::{AffineKBit, Quantizer},
         timing::GaussianTuning,
     },
 };
 
+/// Keep the policy in the same small value as the CPU layer. Inactive slots
+/// still need the conversion and its layout after switching to evaluation.
 #[derive(Debug, Clone)]
-pub(super) enum Coding {
+pub(super) enum SlotLayer {
+    Expand(SpikeCountToBinary),
+    Sum(TemporalBinSum),
+}
+
+impl SlotLayer {
+    pub(super) fn operation(&self) -> Option<SpikeCoding> {
+        match self {
+            Self::Expand(layer) => layer.operation(),
+            Self::Sum(layer) => layer.operation(),
+        }
+    }
+
+    pub(super) fn set_training(&mut self, training: bool) {
+        let layer: &mut dyn Module = match self {
+            Self::Expand(layer) => layer,
+            Self::Sum(layer) => layer,
+        };
+        layer.set_training(training);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Coding<'a> {
     Spike(SpikeCoding),
+    Slots(SlotLayer, StepMode),
     Few(GpuFewSpike),
     Voltage(GpuTensor, isize),
     Quant(GpuTensor, GpuTensor, f32),
+    StraightThrough(Quantizer),
     Tuning(GpuTensor, GpuTensor, f32),
-    Population(Population),
+    Population(Population<'a>),
+    Poisson(&'a PoissonEncoder, Buffer),
     Dsr(Dsr),
 }
 
@@ -39,20 +68,57 @@ fn positive(x: f32) -> bool {
     x.is_finite() && x > 0.
 }
 
-impl Coding {
-    pub(super) fn lower(gpu: &Gpu, any: &dyn Any) -> Result<Option<Self>> {
+impl<'a> Coding<'a> {
+    fn sampler(&self) -> Option<(&dyn Module, &Buffer)> {
+        match self {
+            Self::Poisson(layer, stream) => Some((*layer, stream)),
+            Self::Population(p) => {
+                let (layer, stream) = p.sampler.as_ref()?;
+                Some((*layer, stream))
+            }
+            _ => None,
+        }
+    }
+    pub(super) fn stochastic(&self) -> bool {
+        self.sampler().is_some()
+    }
+    pub(super) fn checkpoint_stream(&self) -> Option<(&Buffer, String)> {
+        let (_, stream) = self.sampler()?;
+        let name = match self {
+            Self::Population(p) => format!("population/poisson/{}", p.steps),
+            _ => "poisson".into(),
+        };
+        Some((stream, name))
+    }
+    pub(super) fn sync_rng(&self, gpu: &Gpu) -> Result<()> {
+        if let Some((source, stream)) = self.sampler() {
+            gpu.sync_rng_stream(source, stream)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn lower(gpu: &Gpu, any: &'a dyn Any) -> Result<Option<Self>> {
         let layer = if let Some(l) = any.downcast_ref::<SpikeCoding>() {
             Self::Spike(*l)
+        } else if let Some(l) = any.downcast_ref::<SpikeCountToBinary>() {
+            Self::Slots(
+                SlotLayer::Expand(*l),
+                l.step_mode().unwrap_or(StepMode::TimeMajor),
+            )
+        } else if let Some(l) = any.downcast_ref::<TemporalBinSum>() {
+            Self::Slots(
+                SlotLayer::Sum(*l),
+                l.step_mode().unwrap_or(StepMode::TimeMajor),
+            )
         } else if let Some(l) = any.downcast_ref::<FewSpikeNode>() {
             Self::Few(GpuFewSpike::from_cpu(gpu, l)?)
         } else if let Some(l) = any.downcast_ref::<HgNode>() {
             Self::Few(GpuFewSpike::from_hg(gpu, l)?)
         } else if let Some(l) = any.downcast_ref::<OutlierAwareThresholdNode>() {
             Self::Few(GpuFewSpike::from_outlier_aware(gpu, l)?)
+        } else if let Some(l) = any.downcast_ref::<PoissonEncoder>() {
+            Self::Poisson(l, gpu.rng_stream(l)?)
         } else if let Some(l) = any.downcast_ref::<PopulationEncoder>() {
-            if l.mode() == PopulationMode::Poisson {
-                return Ok(None);
-            }
             if l.mean.shape() != l.std.shape()
                 || !matches!(l.mean.shape().as_slice(), [1, _, _])
                 || l.steps() > u32::MAX as usize
@@ -66,6 +132,11 @@ impl Coding {
                 std: gpu.upload(&l.std)?,
                 steps: l.steps(),
                 spikes: l.mode() == PopulationMode::Deterministic,
+                sampler: if l.mode() == PopulationMode::Poisson {
+                    Some((l, gpu.rng_stream(l)?))
+                } else {
+                    None
+                },
             })
         } else if let Some(l) = any.downcast_ref::<ChannelVoltageScaler>() {
             let scale = l.scale().to_dtype(DType::F32)?;
@@ -73,6 +144,9 @@ impl Coding {
                 return Err(invalid("invalid F32 voltage scales"));
             }
             Self::Voltage(gpu.upload(&scale)?, l.channel_dim())
+        } else if let Some(l) = any.downcast_ref::<Quantizer>() {
+            validate_quantizer(*l)?;
+            Self::StraightThrough(*l)
         } else if let Some(l) = any.downcast_ref::<AffineKBit>() {
             if !(1..=24).contains(&l.bits()) || l.weight.shape() != l.bias.shape() {
                 return Err(invalid(
@@ -113,7 +187,13 @@ impl Coding {
 
     pub(super) fn parameters(&self) -> Vec<&GpuTensor> {
         match self {
-            Self::Spike(_) | Self::Few(_) | Self::Voltage(..) | Self::Tuning(..) => vec![],
+            Self::Spike(_)
+            | Self::Poisson(..)
+            | Self::StraightThrough(_)
+            | Self::Slots(..)
+            | Self::Few(_)
+            | Self::Voltage(..)
+            | Self::Tuning(..) => vec![],
             Self::Quant(w, b, _) => vec![w, b],
             Self::Population(p) => vec![&p.mean, &p.std],
             Self::Dsr(d) => vec![&d.threshold],
@@ -123,6 +203,13 @@ impl Coding {
     pub(super) fn forward(&self, x: &GpuTensor) -> Result<GpuTensor> {
         match self {
             Self::Few(op) => op.single_step(x),
+            Self::Slots(layer, mode) => {
+                let Some(op) = layer.operation() else {
+                    return Ok(x.clone());
+                };
+                let x = x.spike_layout(*mode, true)?;
+                Self::Spike(op).forward(&x)?.spike_layout(*mode, false)
+            }
             Self::Spike(op) => match *op {
                 SpikeCoding::MultiLevel { maximum, window } => x.levels(maximum, window, None),
                 SpikeCoding::ToBinary { slots } => x.spike_count_to_binary(slots),
@@ -141,9 +228,11 @@ impl Coding {
                 shape[axis] = scale.numel();
                 x.mul(&scale.reshape(&shape)?)
             }
-            Self::Quant(w, b, levels) => quant(x, w, b, *levels, false),
+            Self::Quant(w, b, levels) => quant(x, w, b, *levels, 0),
+            Self::StraightThrough(q) => x.quantize_ste(*q),
             Self::Tuning(mu, sigma, duration) => tune(x, mu, sigma, *duration, None),
             Self::Population(p) => p.forward(x),
+            Self::Poisson(_, stream) => poisson(x, None, stream),
             Self::Dsr(d) => d.forward(x),
         }
     }
@@ -157,6 +246,20 @@ impl Coding {
     ) -> Result<Option<GpuTensor>> {
         match self {
             Self::Few(op) => need_input.then(|| op.single_step_vjp(x, dy)).transpose(),
+            Self::Slots(layer, mode) => {
+                let Some(op) = layer.operation() else {
+                    return Ok(need_input.then(|| dy.clone()));
+                };
+                if !need_input {
+                    return Ok(None);
+                }
+                let x = x.spike_layout(*mode, true)?;
+                let dy = dy.spike_layout(*mode, true)?;
+                Self::Spike(op)
+                    .reverse(&x, &dy, params, step, true)?
+                    .map(|v| v.spike_layout(*mode, false))
+                    .transpose()
+            }
             Self::Spike(op) => need_input
                 .then(|| match *op {
                     SpikeCoding::MultiLevel { maximum, window } => {
@@ -167,12 +270,13 @@ impl Coding {
                 })
                 .transpose(),
             Self::Voltage(..) => need_input.then(|| self.forward(dy)).transpose(),
+            Self::StraightThrough(q) => need_input.then(|| x.quantize_ste_vjp(*q, dy)).transpose(),
             Self::Quant(w, b, levels) => {
                 let dx = need_input
                     .then(|| dy.mul(w)?.fold_to(x.shape()))
                     .transpose()?;
                 if params[0].requires_grad() {
-                    let q = quant(x, w, b, *levels, true)?;
+                    let q = quant(x, w, b, *levels, 1)?;
                     step.apply(0, w, &dy.mul(&q)?.fold_to(w.shape())?)?;
                 }
                 if params[1].requires_grad() {
@@ -183,6 +287,7 @@ impl Coding {
             Self::Tuning(mu, sigma, duration) => need_input
                 .then(|| tune(x, mu, sigma, *duration, Some(dy)))
                 .transpose(),
+            Self::Poisson(..) => Ok(None),
             Self::Population(p) => {
                 let (dm, ds) = p.reverse(x, dy)?;
                 let dx = if need_input {
@@ -210,13 +315,62 @@ impl Coding {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Population {
+pub(super) struct Population<'a> {
+    sampler: Option<(&'a PopulationEncoder, Buffer)>,
     mean: GpuTensor,
     std: GpuTensor,
     steps: usize,
     spikes: bool,
 }
-impl Population {
+fn poisson(x: &GpuTensor, tuning: Option<&Population<'_>>, stream: &Buffer) -> Result<GpuTensor> {
+    if x.tokens.is_some() {
+        return Err(invalid("Poisson sampling expects F32 intensities"));
+    }
+    let gpu = &x.gpu;
+    let (y, params, grid, mu, sigma) = if let Some(p) = tuning {
+        let (shape, params, grid) = p.layout(x)?;
+        (
+            gpu.allocate(&shape)?,
+            params,
+            grid,
+            &p.mean.buffer,
+            &p.std.buffer,
+        )
+    } else {
+        let n = x.numel() as u32;
+        let groups = n.div_ceil(128);
+        (
+            gpu.allocate(x.shape())?,
+            [n, n, 1, 1, 2],
+            [groups.min(65535), groups.div_ceil(65535)],
+            &x.buffer,
+            &x.buffer,
+        )
+    };
+    // One counter reservation per call, including each graph replay.
+    let seed = gpu.allocate(&[2])?;
+    let mut reserve = [0u32; 10];
+    reserve[0] = y.numel() as u32;
+    gpu.record(|e| {
+        gpu.dispatch(
+            e,
+            &gpu.0.dropout[0],
+            &reserve,
+            &[&seed.buffer, stream],
+            [1, 1],
+        )?;
+        gpu.dispatch(
+            e,
+            &gpu.0.population[2],
+            &params,
+            &[&x.buffer, mu, sigma, &y.buffer, &seed.buffer],
+            grid,
+        )
+    })?;
+    Ok(y)
+}
+
+impl Population<'_> {
     fn layout(&self, x: &GpuTensor) -> Result<([usize; 3], [u32; 5], [u32; 2])> {
         let width = self.mean.numel();
         if x.shape.len() != 2 || x.shape[1] != self.mean.shape[1] || x.tokens.is_some() {
@@ -239,6 +393,9 @@ impl Population {
         ))
     }
     fn forward(&self, x: &GpuTensor) -> Result<GpuTensor> {
+        if let Some((_, stream)) = &self.sampler {
+            return poisson(x, Some(self), stream);
+        }
         let gpu = &x.gpu;
         let (shape, params, grid) = self.layout(x)?;
         let y = gpu.allocate(&shape)?;
@@ -282,11 +439,53 @@ impl Population {
     }
 }
 
-fn quant(x: &GpuTensor, w: &GpuTensor, b: &GpuTensor, levels: f32, raw: bool) -> Result<GpuTensor> {
+fn validate_quantizer(q: Quantizer) -> Result<()> {
+    match q {
+        Quantizer::Step(step) if !positive(step as f32) => {
+            Err(invalid("expected positive F32 step"))
+        }
+        Quantizer::KBit(bits) if !(1..=24).contains(&bits) => Err(invalid("expected 1..=24 bits")),
+        Quantizer::Clamp { min, max } if min.is_nan() || max.is_nan() || min > max => {
+            Err(invalid("unordered clamp bounds"))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl GpuTensor {
+    /// SNN quantizer on F32 data, paired with quantize_ste_vjp.
+    pub fn quantize_ste(&self, q: Quantizer) -> Result<Self> {
+        validate_quantizer(q)?;
+        if self.tokens.is_some() {
+            return Err(invalid("expected F32 quantizer input"));
+        }
+        match q {
+            Quantizer::Round => self.round(),
+            Quantizer::Floor => self.floor(),
+            Quantizer::Ceil => self.ceil(),
+            Quantizer::Clamp { min, max } => self.clamp(min as f32, max as f32),
+            Quantizer::KBit(bits) => quant(self, self, self, ((1u32 << bits) - 1) as f32, 1),
+            Quantizer::Step(step) => quant(self, self, self, step as f32, 2),
+        }
+    }
+    pub fn quantize_ste_vjp(&self, q: Quantizer, dy: &Self) -> Result<Self> {
+        validate_quantizer(q)?;
+        self.gpu.check(dy)?;
+        if self.tokens.is_some() || dy.tokens.is_some() || self.shape() != dy.shape() {
+            return Err(invalid("expected matching F32 quantizer gradient"));
+        }
+        match q {
+            Quantizer::Clamp { min, max } => self.map(60, min as f32, max as f32, Some(dy)),
+            _ => Ok(dy.clone()),
+        }
+    }
+}
+
+fn quant(x: &GpuTensor, w: &GpuTensor, b: &GpuTensor, levels: f32, mode: u32) -> Result<GpuTensor> {
     let (shape, mut p) = x.binary_params(0, w)?;
     let y = x.gpu.allocate(&shape)?;
     p[0] = y.numel() as u32;
-    p[3] = u32::from(raw);
+    p[3] = mode;
     p[4] = levels.to_bits();
     dispatch(&x.gpu, 0, &p, &[&x.buffer, &w.buffer, &y.buffer, &b.buffer])?;
     Ok(y)

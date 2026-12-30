@@ -1,12 +1,29 @@
 //! A natively double-precision tape for sequential models, recurrent graphs and HH compositions.
 //! The same compiled plan handles sequential models, explicit DAGs and shared layers.
 use super::*;
+mod attention;
+mod bilinear;
+mod parallel;
+mod resident;
+pub(crate) use resident::Prediction64;
+mod resume;
+pub use parallel::DataParallel64;
 mod compile;
+mod flow;
 mod higher;
+mod spike;
+pub(crate) use spike::SpikeReaders;
+pub use spike::{SpikeGraphDirection64, SpikeGraphGradients64, SpikeGraphTape64};
+mod local;
+mod mamba;
+mod norm;
+mod recurrent;
 use crate::GpuRegistry;
 use crate::accelerate::LayerId;
 use std::collections::HashMap;
+mod rows;
 mod sequence;
+mod spatial;
 use crate::cable::layer64::Layout;
 use std::any::Any;
 use xiyiml::{
@@ -20,15 +37,29 @@ type Pass = GpuCablePass<V>;
 
 #[derive(Debug, Clone)]
 enum Op<'a> {
+    Flow(Box<flow::Flow>),
+    Local(Box<local::Block<'a>>),
     Weight(V),
     Linear(V, Option<V>),
     Conv(Box<conv64::Conv>),
+    Flex(Box<crate::accelerate::Flex64>),
     Cable(Box<GpuHhLayer64<'a>>),
     Point(usize, f64, f64),
+    Softmax(isize, bool, bool),
+    Softmax2d,
+    MaskedSoftmax,
+    Half(isize, bool),
+    Channels,
+
+    Rows(rows::Row),
     Binary(usize),
-    Choose(usize),
+    Choose,
+    Grid(spatial::Grid),
+    Spatial(Box<spatial::Layer<'a>>),
     Stack(Vec<usize>),
     Matrix,
+    Embedding(Box<GpuEmbedding64>),
+    Norm(Box<norm::Norm>),
     Random(Box<random64::Random<'a>>),
     Reshape(Vec<isize>),
     Shape(F),
@@ -44,7 +75,15 @@ enum Op<'a> {
     Mse,
 }
 
-impl Op<'_> {
+impl<'a> Op<'a> {
+    fn random(&self) -> Option<&random64::Random<'a>> {
+        match self {
+            Self::Random(r) => Some(r),
+            Self::Local(b) => b.dropout.as_ref(),
+            _ => None,
+        }
+    }
+
     // These linear transformations act identically on a primal and its tangent.
     fn layout(&self, x: &V, y: Option<&V>) -> Result<V> {
         Ok(match self {
@@ -52,6 +91,17 @@ impl Op<'_> {
             Op::Transpose(i, j) => x.swap(*i, *j)?,
             Op::Reshape(shape) => x.reshape(&map::inferred_shape(x.numel(), shape)?)?,
             Op::Shape(f) => match f {
+                F::Flip(ds) => x.flip(ds)?,
+                F::Roll(s, d) => x.roll(s, d)?,
+                F::Tile(ns) => x.tile(ns)?,
+                F::Repeat(ns) => x.repeat(ns)?,
+                F::Rot90(k, d) => x.rot90(*k, *d)?,
+                F::Diff(n, d) => x.diff(*n, *d)?,
+                F::RepeatInterleave(n, d) => x.repeat_interleave(*n, *d)?,
+                F::Tril(k) => x.tril(*k)?,
+                F::Triu(k) => x.triu(*k)?,
+                F::Diagonal(k, a, b) => x.diagonal(*k, *a, *b)?,
+                F::DiagEmbed(k, a, b) => x.diag_embed(*k, *a, *b)?,
                 F::ExpectRank(n) if x.shape().len() == *n => x.clone(),
                 F::ExpectDim(d, lo, hi)
                     if x.shape()
@@ -142,6 +192,26 @@ impl Op<'_> {
             }
             Op::Narrow(d, start, len) => x.narrow64(*d, *start, *len)?,
             Op::Concat(d) => x.concat64(y.unwrap(), *d)?,
+            Op::Half(d, right) => {
+                let i = axis(x, *d)?;
+                let n = x.shape()[i];
+                if !n.is_multiple_of(2) {
+                    return Err(invalid("GLU requires an even feature width"));
+                }
+                x.narrow64(i, if *right { n / 2 } else { 0 }, n / 2)?
+            }
+            Op::Channels => {
+                let shape = y.unwrap().shape();
+                let n = x.numel();
+                if n != 1 && shape.get(1) != Some(&n) {
+                    return Err(invalid("PReLU slope count does not match input channels"));
+                }
+                let mut dims = vec![1; shape.len()];
+                if n != 1 {
+                    dims[1] = n;
+                }
+                x.reshape(&dims)?
+            }
             Op::Unsqueeze(d) => {
                 let mut shape = x.shape().to_vec();
                 shape.insert(normalize(*d, shape.len() + 1)?, 1);
@@ -168,7 +238,14 @@ impl Op<'_> {
 struct Step {
     x: usize,
     y: Option<usize>,
+    z: Option<usize>,
     kernel: usize,
+}
+
+impl Step {
+    fn ports(&self) -> impl Iterator<Item = usize> {
+        std::iter::once(self.x).chain(self.y).chain(self.z)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -180,9 +257,13 @@ struct Kernel<'a> {
 impl Kernel<'_> {
     fn weights(&self) -> Vec<&V> {
         match &self.op {
+            Op::Local(b) => b.weights.iter().collect(),
+            Op::Embedding(e) => vec![&e.weight],
+            Op::Norm(n) => n.params.iter().collect(),
             Op::Weight(w) => vec![w],
             Op::Linear(w, b) => std::iter::once(w).chain(b).collect(),
             Op::Conv(c) => std::iter::once(&c.weight).chain(&c.bias).collect(),
+            Op::Flex(m) => m.params.iter().collect(),
             Op::Cable(m) => m.cell.parameters(),
             _ => Vec::new(),
         }
@@ -190,6 +271,17 @@ impl Kernel<'_> {
     fn replace(&mut self, values: &[V]) {
         let mut v = self.slots.iter().map(|&i| values[i].clone());
         match &mut self.op {
+            Op::Local(b) => {
+                for w in &mut b.weights {
+                    *w = v.next().unwrap();
+                }
+            }
+            Op::Embedding(e) => e.weight = v.next().unwrap(),
+            Op::Norm(n) => {
+                for p in &mut n.params {
+                    *p = v.next().unwrap();
+                }
+            }
             Op::Weight(w) => *w = v.next().unwrap(),
             Op::Linear(w, b) => {
                 *w = v.next().unwrap();
@@ -199,6 +291,7 @@ impl Kernel<'_> {
                 c.weight = v.next().unwrap();
                 c.bias = v.next();
             }
+            Op::Flex(m) => m.params.iter_mut().zip(v).for_each(|(p, w)| *p = w),
             Op::Cable(layer) => layer.cell.replace_parameters(v),
             _ => {}
         }
@@ -207,10 +300,15 @@ impl Kernel<'_> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Model64<'a> {
+    host: crate::readback::HostCache<V>,
+    resident: crate::storage::OpCache,
     gpu: Gpu,
     source: &'a dyn Module,
     params: Vec<Tensor>,
     active: Vec<bool>,
+    // Lazily track the live storage handles for observers that outlive a step.
+    pub(crate) spike_readers: SpikeReaders,
+    ema_weights: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<Buffer>>>>,
     steps: Vec<Step>,
     kernels: Vec<Kernel<'a>>,
     shared: HashMap<LayerId, usize>,
@@ -222,15 +320,20 @@ pub(crate) struct Model64<'a> {
     outputs: Vec<usize>,
 }
 
-struct Tape {
+struct Tape<'a> {
     values: Vec<V>,
-    saved: Vec<Saved>,
+    saved: Vec<Saved<'a>>,
 }
 
-enum Saved {
+enum Saved<'a> {
+    Norm(Box<norm::Sample>),
+    Flow(Box<[V; 5]>),
+    Local(Box<local::Trace<'a>>),
+    Recurrent(Box<crate::recurrent::Trace64>),
     None,
     Cable(Box<(Layout, Pass)>),
     Tensor(V),
+    Fractional(V, Buffer),
 }
 struct Gradients {
     inputs: Vec<Option<V>>,
@@ -238,7 +341,14 @@ struct Gradients {
     boundaries: Vec<V>,
 }
 
+type Loss64<'a> = Box<dyn FnOnce(&[V]) -> Result<crate::losses::double::Objective> + 'a>;
+enum BoundUpdate<'a> {
+    Standard(f64, Option<&'a mut GpuCableAdam64>),
+    Grouped(&'a mut crate::GpuOptimizer<V>),
+}
+
 enum Target64<'a> {
+    Custom(Loss64<'a>),
     Mse(&'a V),
     Classes(&'a V, usize),
     External(&'a [V]),
@@ -246,6 +356,27 @@ enum Target64<'a> {
 }
 
 impl<'a> Model64<'a> {
+    fn blank(gpu: &Gpu, model: &'a dyn Module) -> Self {
+        Self {
+            source: model,
+            host: Default::default(),
+            resident: Default::default(),
+            gpu: gpu.clone(),
+            params: vec![],
+            active: vec![],
+            ema_weights: Default::default(),
+            spike_readers: Default::default(),
+            steps: vec![],
+            kernels: vec![],
+            shared: HashMap::new(),
+            lengths: vec![],
+            state_shapes: vec![],
+            scan: None,
+            streams: 0,
+            inputs: 1,
+            outputs: vec![],
+        }
+    }
     pub(crate) fn bind(gpu: &Gpu, model: &'a dyn Module, any: Option<&'a dyn Any>) -> Result<Self> {
         Self::bind_with(gpu, model, any, None)
     }
@@ -259,21 +390,7 @@ impl<'a> Model64<'a> {
             return Err(invalid("device lacks Vulkan shaderFloat64"));
         }
         model.validate_initialized()?;
-        let mut bound = Self {
-            source: model,
-            gpu: gpu.clone(),
-            params: vec![],
-            active: vec![],
-            steps: vec![],
-            kernels: vec![],
-            shared: HashMap::new(),
-            lengths: vec![],
-            state_shapes: vec![],
-            scan: None,
-            streams: 0,
-            inputs: 1,
-            outputs: vec![],
-        };
+        let mut bound = Self::blank(gpu, model);
         if let Some(program) = model.forward_graph()? {
             bound.inputs = program.input_count();
             // In a top-level static scan each stream is consumed only by one
@@ -299,6 +416,16 @@ impl<'a> Model64<'a> {
         Ok(bound)
     }
     fn push(&mut self, x: usize, y: Option<usize>, op: Op<'a>, host: Vec<Tensor>) -> Result<usize> {
+        self.push_ports(x, y, None, op, host)
+    }
+    fn push_ports(
+        &mut self,
+        x: usize,
+        y: Option<usize>,
+        z: Option<usize>,
+        op: Op<'a>,
+        host: Vec<Tensor>,
+    ) -> Result<usize> {
         let mut slots = vec![];
         for p in host {
             if p.dtype() != DType::F64 {
@@ -321,10 +448,10 @@ impl<'a> Model64<'a> {
         }
         let kernel = self.kernels.len();
         self.kernels.push(step);
-        self.steps.push(Step { x, y, kernel });
+        self.steps.push(Step { x, y, z, kernel });
         Ok(self.inputs + self.steps.len() - 1)
     }
-    fn weights(&self) -> Vec<&V> {
+    pub(crate) fn weights(&self) -> Vec<&V> {
         let mut values = vec![None; self.params.len()];
         for step in &self.kernels {
             for (&i, w) in step.slots.iter().zip(step.weights()) {
@@ -332,6 +459,39 @@ impl<'a> Model64<'a> {
             }
         }
         values.into_iter().map(Option::unwrap).collect()
+    }
+    fn install_weights(&mut self, weights: &[V]) {
+        // Recorded bindings refer to the old allocations. In-place optimizer
+        // writes keep the existing handles and do not need this invalidation.
+        self.host = Default::default();
+        self.resident = Default::default();
+        for kernel in &mut self.kernels {
+            kernel.replace(weights);
+        }
+        if let Some(live) = self.ema_weights.get() {
+            let mut handles = live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            handles.clear();
+            handles.extend(weights.iter().map(|w| w.buffer().clone()));
+        }
+    }
+
+    pub(crate) fn ema_weights(&self) -> Arc<std::sync::Mutex<Vec<Buffer>>> {
+        let live = self.ema_weights.get_or_init(Default::default);
+        let mut handles = live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if handles.is_empty() {
+            handles.extend(self.weights().into_iter().map(|w| w.buffer().clone()));
+        }
+        live.clone()
+    }
+    pub(crate) fn ema_buffers(&self) -> impl Iterator<Item = ([usize; 3], &V)> {
+        self.kernels.iter().filter_map(|kernel| match &kernel.op {
+            Op::Norm(n) => n.ema_buffer(),
+            _ => None,
+        })
     }
     pub(crate) fn parameter_tensors(&self) -> &[Tensor] {
         &self.params
@@ -361,6 +521,13 @@ impl<'a> Model64<'a> {
             ] = self.kernels.as_mut_slice()
             && self.steps.len() == 1
         {
+            // Raw layer methods can replace the backing buffers independently
+            // of install_weights. A subsequent EMA sample must resolve them.
+            if let Some(live) = self.ema_weights.get() {
+                live.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+            }
             Some(m)
         } else {
             None
@@ -369,6 +536,37 @@ impl<'a> Model64<'a> {
     pub(crate) fn can_classify(&self) -> bool {
         self.inputs == 1 && self.outputs.len() == 1
     }
+    pub(crate) fn apply_device_gradients(
+        &mut self,
+        grads: &[Option<V>],
+        lr: f64,
+        adam: Option<&mut GpuCableAdam64>,
+    ) -> Result<()> {
+        self.check_active()?;
+        if grads.len() != self.active.len()
+            || grads
+                .iter()
+                .zip(&self.active)
+                .any(|(g, &active)| g.as_ref().is_some_and(|g| !active || g.tokens.is_some()))
+        {
+            return Err(invalid(
+                "expected F64 gradients in parameter order, None for frozen slots",
+            ));
+        }
+        let refs = grads.iter().map(Option::as_ref).collect::<Vec<_>>();
+        let (next, _) = train64::update64(
+            &self.gpu,
+            &self.weights(),
+            &refs,
+            lr,
+            adam,
+            UpdateCheck::Checked,
+            grads.iter().flatten(),
+        )?;
+        self.install_weights(&next);
+        Ok(())
+    }
+
     fn check_active(&self) -> Result<()> {
         if !self.active.iter().any(|&v| v) {
             return Err(invalid("no trainable F64 parameters"));
@@ -392,8 +590,14 @@ impl<'a> Model64<'a> {
     }
     pub(crate) fn sync_to_cpu(&self) -> Result<()> {
         for k in &self.kernels {
-            if let Op::Random(r) = &k.op {
+            if let Some(r) = k.op.random() {
                 r.sync(&self.gpu)?;
+            }
+            if let Op::Spatial(m) = &k.op {
+                m.sync_rng(&self.gpu)?;
+            }
+            if let Op::Norm(n) = &k.op {
+                n.sync()?;
             }
         }
         let values = download(&self.gpu, &self.weights())?;
@@ -402,7 +606,22 @@ impl<'a> Model64<'a> {
         }
         Ok(())
     }
-    fn forward(&self, inputs: &[V], training: bool) -> Result<Tape> {
+    fn forward(&self, inputs: &[V], training: bool) -> Result<Tape<'a>> {
+        self.forward_mode(inputs, training, false)
+    }
+
+    // Higher derivatives need every gate expression on the differentiable
+    // tape. Inference and ordinary VJPs use a fused recurrent scan instead.
+    fn forward_mode(&self, inputs: &[V], training: bool, higher: bool) -> Result<Tape<'a>> {
+        self.forward_stream(inputs, training, higher, None)
+    }
+    fn forward_stream(
+        &self,
+        inputs: &[V],
+        training: bool,
+        higher: bool,
+        mut stream: Option<&mut spike::Forward<'_>>,
+    ) -> Result<Tape<'a>> {
         if inputs.len() != self.inputs {
             return Err(invalid("F64 graph input count mismatch"));
         }
@@ -431,6 +650,10 @@ impl<'a> Model64<'a> {
                     *shape.last_mut().unwrap() = n;
                     flat.mm(w, false, true, b.as_ref())?.reshape(&shape)?
                 }
+                Op::Flex(m) => match &mut stream {
+                    Some(stage) if m.stateful() => stage.step(m, x)?,
+                    _ => m.forward(x)?,
+                },
                 Op::Cable(h) => {
                     let layout = Layout::new(x, h.mode)?;
                     let seq = layout.convert(x, 0)?;
@@ -449,6 +672,24 @@ impl<'a> Model64<'a> {
                     history = Saved::Tensor(padded);
                     y
                 }
+                Op::Flow(f) => f.run(x, y(), training, &mut history)?,
+                Op::Local(b) => {
+                    if !higher && let local::Kind::Recurrent(spec) = &b.kind {
+                        spec.scan(x, b, training, &mut history)?
+                    } else {
+                        let (out, trace) = b.run(self.source, step, &values, training, higher)?;
+                        if training {
+                            history = Saved::Local(Box::new(trace));
+                        }
+                        out
+                    }
+                }
+                Op::Embedding(e) => e.forward(x)?,
+                Op::Norm(n) => {
+                    let (y, sample) = n.forward(x)?;
+                    history = Saved::Norm(Box::new(sample));
+                    y
+                }
                 Op::Random(r) => {
                     let (y, s) = r.sample(x)?;
                     if let Some(s) = s {
@@ -456,12 +697,25 @@ impl<'a> Model64<'a> {
                     }
                     y
                 }
+                Op::Softmax2d => {
+                    if !matches!(x.shape().len(), 3 | 4) {
+                        return Err(invalid("Softmax2d requires CHW or NCHW"));
+                    }
+                    x.softmax64(axis(x, -3)?, false, false)?
+                }
+                Op::Softmax(d, log, neg) => x.softmax64(axis(x, *d)?, *log, *neg)?,
+                Op::MaskedSoftmax => x.probability64(axis(x, -1)?, 2, false)?,
                 Op::Point(code, a, b) => x.point(*code, x, *a, *b)?,
+                Op::Grid(m) => m.apply(x, y(), None)?,
+                Op::Spatial(m) => m.forward(x, &mut history)?,
                 Op::Stack(frames) => sequence::stack(&values, frames)?,
-                Op::Choose(no) => x.choose64(y(), &values[*no])?,
+                Op::Choose => x.choose64(y(), &values[step.z.unwrap()])?,
+                Op::Rows(row) => row.run(x, None, None)?,
                 Op::Binary(code) => x.binary(*code, y())?,
                 Op::Matrix => x.matmul64(y())?,
-                op @ (Op::Reduce(..)
+                op @ (Op::Half(..)
+                | Op::Channels
+                | Op::Reduce(..)
                 | Op::Transpose(..)
                 | Op::Reshape(..)
                 | Op::Shape(_)
@@ -554,6 +808,31 @@ impl<'a> Model64<'a> {
             }
         };
         let dx = match &self.kernels[step.kernel].op {
+            Op::Flow(_) => {
+                let Saved::Flow(d) = &tape.saved[j] else {
+                    unreachable!()
+                };
+                let i = step.y.unwrap();
+                add(
+                    &mut adj[i],
+                    dy.binary(10, &d[1])?.fold_to(tape.values[i].shape())?,
+                )?;
+                dy.binary(10, &d[0])?
+            }
+            Op::Local(block) => {
+                if let Saved::Recurrent(trace) = &tape.saved[j] {
+                    let (dx, dw) = trace.backward(x, &dy)?;
+                    for (i, v) in dw.into_iter().enumerate() {
+                        param(i, v)?;
+                    }
+                    return add(&mut adj[step.x], dx);
+                }
+                let Saved::Local(trace) = &tape.saved[j] else {
+                    unreachable!()
+                };
+                let nested = trace.plan.backward(&trace.tape, &[dy])?;
+                return block.scatter(step, nested, adj, &mut param);
+            }
             Op::Weight(_) => return param(0, dy),
             Op::Linear(w, _) => {
                 let g = dy.matrix()?;
@@ -564,6 +843,13 @@ impl<'a> Model64<'a> {
                     param(1, g.reduce(0, false, false)?)?;
                 }
                 g.mm(w, false, false, None)?.reshape(x.shape())?
+            }
+            Op::Flex(m) => {
+                let (dx, dw) = m.backward(x, &dy)?;
+                for (i, w) in dw.into_iter().enumerate() {
+                    param(i, w)?;
+                }
+                dx
             }
             Op::Cable(h) => {
                 let Saved::Cable(state) = &tape.saved[j] else {
@@ -596,12 +882,32 @@ impl<'a> Model64<'a> {
                 }
                 dx
             }
+            Op::Embedding(e) => {
+                if requested(0) {
+                    param(0, e.weight_grad(x, &dy)?)?;
+                }
+                return Ok(());
+            }
+            Op::Norm(n) => {
+                let Saved::Norm(s) = &tape.saved[j] else {
+                    unreachable!()
+                };
+                n.reverse(x, s, &dy, None, std::array::from_fn(requested), &mut param)?
+            }
             Op::Random(_) => {
                 if let Saved::Tensor(s) = &tape.saved[j] {
                     dy.binary(10, s)?
                 } else {
                     dy
                 }
+            }
+            Op::Softmax2d => out.softmax_grad64(axis(x, -3)?, &dy, false, false)?,
+            Op::Softmax(d, log, neg) => out.softmax_grad64(axis(x, *d)?, &dy, *log, *neg)?,
+            Op::MaskedSoftmax => out.softmax_grad64(axis(x, -1)?, &dy, false, false)?,
+            Op::Channels => dy.reshape(x.shape())?,
+            Op::Half(d, right) => {
+                let i = axis(x, *d)?;
+                dy.scatter64(x.shape(), i, if *right { dy.shape()[i] } else { 0 })?
             }
             Op::Point(code, a, b) => {
                 let v = if matches!(*code, 1 | 2 | 6 | 7) {
@@ -620,19 +926,21 @@ impl<'a> Model64<'a> {
                 }
                 return Ok(());
             }
-            Op::Choose(no) => {
+            Op::Choose => {
+                let no = step.z.unwrap();
                 let yes = step.y.unwrap();
                 // Mask is a predicate. Gradients flow through the chosen branches only.
                 add(
                     &mut adj[yes],
-                    x.binary(16, &dy)?.fold(tape.values[yes].shape())?,
+                    x.binary(15, &dy)?.fold_to(tape.values[yes].shape())?,
                 )?;
                 add(
-                    &mut adj[*no],
-                    x.binary(13, &dy)?.fold(tape.values[*no].shape())?,
+                    &mut adj[no],
+                    x.binary(13, &dy)?.fold_to(tape.values[no].shape())?,
                 )?;
                 return Ok(());
             }
+            Op::Rows(row) => row.run(x, None, Some(&dy))?,
             Op::Binary(_) | Op::Matrix | Op::Mse => {
                 let i = step.y.unwrap();
                 let y = &tape.values[i];
@@ -645,6 +953,10 @@ impl<'a> Model64<'a> {
                         let db = dx.binary(12, out)?;
                         (dx, db)
                     }
+                    Op::Binary(code) => (
+                        dy.binary(10, &x.point(*code, y, 1., 0.)?)?,
+                        dy.binary(10, &x.point(*code, y, 2., 0.)?)?,
+                    ),
                     Op::Matrix => x.matmul_grad(y, &dy)?,
                     Op::Mse => {
                         let g = x
@@ -655,9 +967,16 @@ impl<'a> Model64<'a> {
                     }
                     _ => unreachable!(),
                 };
-                add(&mut adj[i], r.fold(y.shape())?)?;
-                l.fold(x.shape())?
+                add(&mut adj[i], r.fold_to(y.shape())?)?;
+                l.fold_to(x.shape())?
             }
+            Op::Grid(m) => {
+                let i = step.y.unwrap();
+                let (gx, gg) = m.reverse(x, &tape.values[i], &dy, None)?;
+                add(&mut adj[i], gg)?;
+                gx
+            }
+            Op::Spatial(m) => m.reverse(x, &dy, &tape.saved[j])?,
             Op::Reduce(d, _, m) => dy.expand_grad(x.shape(), axis(x, *d)?, *m)?,
             Op::Transpose(i, j) => dy.swap(*i, *j)?,
             Op::Select(d, i) => {
@@ -679,11 +998,21 @@ impl<'a> Model64<'a> {
                 add(&mut adj[i], dy.narrow64(*d, n, tape.values[i].shape()[*d])?)?;
                 dy.narrow64(*d, 0, n)?
             }
+            Op::Shape(F::Flip(ds)) => dy.flip(ds)?,
+            Op::Shape(F::Roll(s, d)) => dy.roll_impl(s, d, true)?,
+            Op::Shape(F::Tile(_) | F::Repeat(_)) => x.repeat_vjp(&dy)?,
+            Op::Shape(F::Rot90(k, d)) => dy.rot90(-k.rem_euclid(4), *d)?,
+            Op::Shape(F::Diff(n, d)) => dy.differences(*n, *d, true)?,
+            Op::Shape(F::RepeatInterleave(n, d)) => x.interleave_vjp(&dy, *n, *d)?,
+            Op::Shape(F::Tril(k)) => dy.tril(*k)?,
+            Op::Shape(F::Triu(k)) => dy.triu(*k)?,
+            Op::Shape(F::Diagonal(k, a, b)) => dy.diagonal_scatter(x.shape(), *k, *a, *b)?,
+            Op::Shape(F::DiagEmbed(k, a, b)) => dy.diagonal(*k, *a, *b)?,
             Op::Shape(F::SplitHeads(_)) => Op::Shape(F::MergeHeads).layout(&dy, None)?,
             Op::Shape(F::MergeHeads) => {
                 Op::Shape(F::SplitHeads(x.shape()[x.shape().len() - 3])).layout(&dy, None)?
             }
-            Op::Shape(F::Expand(_)) => dy.fold(x.shape())?,
+            Op::Shape(F::Expand(_)) => dy.fold_to(x.shape())?,
             Op::Shape(F::Sequence(n, _)) if x.shape().len() == *n => dy.reduce(1, false, false)?,
             Op::Shape(F::Permute(axes)) => {
                 let mut inverse = vec![0; axes.len()];
@@ -701,59 +1030,112 @@ impl<'a> Model64<'a> {
         Ok(())
     }
 
+    fn input_at(&self, i: usize, x: &Tensor) -> Result<V> {
+        if self
+            .steps
+            .iter()
+            .any(|s| s.x == i && matches!(self.kernels[s.kernel].op, Op::Embedding(_)))
+        {
+            self.gpu.tokens_f64(x)
+        } else {
+            self.gpu.upload_cable_f64(x)
+        }
+    }
+    pub(crate) fn upload_input(&self, x: &Tensor) -> Result<V> {
+        self.input_at(0, x)
+    }
+    fn upload_inputs(&self, data: &[&Tensor]) -> Result<Vec<V>> {
+        data.iter()
+            .enumerate()
+            .map(|(i, t)| self.input_at(i, t))
+            .collect()
+    }
     fn upload(&self, data: &[&Tensor]) -> Result<Vec<V>> {
         data.iter().map(|x| self.gpu.upload_cable_f64(x)).collect()
     }
     pub(crate) fn validate_edit_inputs(&self, x: &[&Tensor]) -> Result<()> {
-        let inputs = self.upload(x)?;
+        let inputs = self.upload_inputs(x)?;
         self.gpu
             .capture(|| self.forward(&inputs, false).map(drop))
             .map(drop)
     }
-    pub(crate) fn predict(&self, x: &Tensor) -> Result<Tensor> {
-        self.predict_prepared(&self.gpu.upload_cable_f64(x)?)
-    }
-    pub(crate) fn predict_prepared(&self, x: &V) -> Result<Tensor> {
-        if let Some(scan) = self.scan {
-            return self
-                .expand(scan, std::iter::once(x.shape()))?
-                .predict_prepared(x);
-        }
+    fn prediction_output(&self, x: &V) -> Result<V> {
         let [out] = self.outputs[..] else {
             return Err(invalid("use forward_multi for multiple outputs"));
         };
-        self.gpu
-            .segment(|| Ok(self.forward(std::slice::from_ref(x), false)?.values[out].clone()))?
-            .to_cpu()
+        let mut tape = self.forward(std::slice::from_ref(x), false)?;
+        Ok(tape.values.swap_remove(out))
     }
+
+    fn predict_host(&self, x: &Tensor, batches: Option<&[Tensor]>) -> Result<Tensor> {
+        self.host
+            .predict_group(&self.gpu, x, batches, self.steps.len() == 1, |input| {
+                self.prediction_output(input)
+            })
+    }
+
+    pub(crate) fn predict(&self, x: &Tensor) -> Result<Tensor> {
+        if self.can_bind_predictions(x.dtype()) {
+            return self.predict_host(x, None);
+        }
+        self.predict_prepared(&self.upload_input(x)?)
+    }
+
+    pub(crate) fn predict_async(&self, x: &Tensor) -> Result<crate::GpuReadback> {
+        if self.can_bind_predictions(x.dtype()) {
+            return self
+                .host
+                .predict_async(&self.gpu, x, |input| self.prediction_output(input));
+        }
+        self.predict_prepared_async(&self.upload_input(x)?)
+    }
+
+    pub(crate) fn predict_prepared(&self, x: &V) -> Result<Tensor> {
+        self.predict_prepared_async(x)?.wait()
+    }
+
+    fn predict_prepared_async(&self, x: &V) -> Result<crate::GpuReadback> {
+        if let Some(scan) = self.scan {
+            return self
+                .expand(scan, std::iter::once(x.shape()))?
+                .predict_prepared_async(x);
+        }
+        self.gpu.compute_host_async(|| self.prediction_output(x))
+    }
+
     pub(crate) fn forward_multi(&self, x: &[&Tensor]) -> Result<Vec<Tensor>> {
         if let Some(scan) = self.scan {
             return self.expand_host(scan, x)?.forward_multi(x);
         }
-        let inputs = self.upload(x)?;
-        let tape = self.gpu.segment(|| self.forward(&inputs, false))?;
+        let inputs = self.upload_inputs(x)?;
+        let (encoder, tape) = self.gpu.capture(|| self.forward(&inputs, false))?;
         let ys = self
             .outputs
             .iter()
             .map(|&i| &tape.values[i])
             .collect::<Vec<_>>();
-        download(&self.gpu, &ys)
+        self.gpu.download_after(Some(encoder), &ys)
     }
     pub(crate) fn vjp(&self, x: &[&Tensor], seeds: &[&Tensor]) -> Result<ModelGradients> {
         if let Some(scan) = self.scan {
             return self.expand_host(scan, x)?.vjp(x, seeds);
         }
         self.check_flags()?;
-        let inputs = self.upload(x)?;
+        let inputs = self.upload_inputs(x)?;
         let seeds = self.upload(seeds)?;
-        let (tape, g) = self.gpu.segment(|| {
+        let (encoder, (tape, g)) = self.gpu.capture(|| {
             let tape = self.forward(&inputs, true)?;
             let grad = self.backward(&tape, &seeds)?;
             Ok((tape, grad))
         })?;
-        self.download_gradients(&tape, g)
+        self.download_gradients(encoder, &tape, g)
     }
-    fn download_gradients(&self, tape: &Tape, g: Gradients) -> Result<ModelGradients> {
+    fn download_gradients(
+        &self,
+        encoder: CommandEncoder,
+        tape: &Tape,
+        g: Gradients,
+    ) -> Result<ModelGradients> {
         let tensors = self
             .outputs
             .iter()
@@ -761,7 +1143,10 @@ impl<'a> Model64<'a> {
             .chain(g.inputs.iter().flatten())
             .chain(g.weights.iter().flatten())
             .collect::<Vec<_>>();
-        let mut downloaded = download(&self.gpu, &tensors)?.into_iter();
+        let mut downloaded = self
+            .gpu
+            .download_after(Some(encoder), &tensors)?
+            .into_iter();
         let outputs = downloaded.by_ref().take(self.outputs.len()).collect();
         let mut unpack = |t: Option<V>| t.and_then(|_| downloaded.next());
         let inputs = g.inputs.into_iter().map(&mut unpack).collect();
@@ -784,9 +1169,18 @@ impl<'a> Model64<'a> {
         lr: f64,
         adam: Option<&mut GpuCableAdam64>,
     ) -> Result<Option<f64>> {
+        self.train_with(inputs, target, BoundUpdate::Standard(lr, adam))
+    }
+
+    fn train_with(
+        &mut self,
+        inputs: &[V],
+        target: Target64<'_>,
+        update: BoundUpdate<'_>,
+    ) -> Result<Option<f64>> {
         if let Some(scan) = self.scan {
             let mut plan = self.expand(scan, inputs.iter().map(V::shape))?;
-            let value = plan.train(inputs, target, lr, adam)?;
+            let value = plan.train_with(inputs, target, update)?;
             // All expanded steps use the original kernels and optimizer slots.
             // Only weight handles change after a successful update.
             for (dst, src) in self.kernels.iter_mut().zip(plan.kernels) {
@@ -795,20 +1189,47 @@ impl<'a> Model64<'a> {
             return Ok(value);
         }
         self.check_active()?;
-        // A rejected update must not consume the next minibatch's draws.
+        if let BoundUpdate::Grouped(opt) = &update {
+            opt.check_model64(self)?;
+        }
+        // Restore RNG streams and running statistics if the update is rejected.
         let mut backups = vec![];
         let (g, loss) = self.gpu.segment(|| {
             for k in &self.kernels {
-                if let Op::Random(r) = &k.op {
-                    let snapshot = self.gpu.allocate(&[2])?;
+                let state = match &k.op {
+                    Op::Embedding(e) => e.mutable_state(),
+                    Op::Norm(n) => n.mutable_state(),
+                    Op::Spatial(m) => m.stream(),
+                    op => op.random().map(|r| r.stream()),
+                };
+                if let Some(state) = state {
+                    let snapshot = self.gpu.allocate(&[state.size() as usize / 4])?;
                     self.gpu.record(|enc| {
-                        enc.copy_buffer_to_buffer(r.stream(), 0, &snapshot.buffer, 0, 8);
+                        enc.copy_buffer_to_buffer(state, 0, &snapshot.buffer, 0, state.size());
                         Ok(())
                     })?;
-                    backups.push((r.stream(), snapshot));
+                    backups.push((state, snapshot));
                 }
             }
             let tape = self.forward(inputs, true)?;
+            if let Target64::Custom(objective) = target {
+                let outputs = self
+                    .outputs
+                    .iter()
+                    .map(|&i| tape.values[i].isolated_view())
+                    .collect::<Vec<_>>();
+                let (loss, seeds) = objective(&outputs)?;
+                loss.check(&self.gpu)?;
+                if loss.numel() != 1
+                    || loss.tokens.is_some()
+                    || seeds.iter().any(|s| s.tokens.is_some())
+                {
+                    return Err(invalid(
+                        "F64 objective requires a scalar loss and floating output gradients",
+                    ));
+                }
+                return Ok((self.backward(&tape, &seeds)?, Some(loss)));
+            }
             if let Target64::External(seeds) = target {
                 return Ok((self.backward(&tape, seeds)?, None));
             }
@@ -833,38 +1254,101 @@ impl<'a> Model64<'a> {
             };
             Ok((self.backward(&tape, &[seed])?, Some(loss)))
         })?;
-        let check = loss.as_ref().map_or(UpdateCheck::Checked, UpdateCheck::Mse);
-        let validate = g
-            .inputs
-            .iter()
-            .flatten()
-            .chain(g.weights.iter().flatten())
-            .chain(&g.boundaries);
-        let grads = g.weights.iter().map(Option::as_ref).collect::<Vec<_>>();
-        let (next, value) = train64::update64(
-            &self.gpu,
-            &self.weights(),
-            &grads,
-            lr,
-            adam,
-            check,
-            validate,
-        )
+        let validate = g.inputs.iter().flatten().chain(&g.boundaries);
+        let (next, value) = match update {
+            BoundUpdate::Standard(lr, adam) => {
+                let check = loss.as_ref().map_or(UpdateCheck::Checked, UpdateCheck::Mse);
+                let grads = g.weights.iter().map(Option::as_ref).collect::<Vec<_>>();
+                train64::update64(
+                    &self.gpu,
+                    &self.weights(),
+                    &grads,
+                    lr,
+                    adam,
+                    check,
+                    validate.chain(g.weights.iter().flatten()),
+                )
+                .map(|(next, value)| (Some(next), value))
+            }
+            // Grouped optimizers write through the existing parameter handles.
+            BoundUpdate::Grouped(opt) => loss
+                .as_ref()
+                .ok_or_else(|| invalid("grouped training needs a scalar objective"))
+                .and_then(|loss| opt.commit_graph64(&g.weights, loss, validate))
+                .map(|value| (None, Some(value))),
+        }
         .or_else(|err| {
             if !backups.is_empty() {
                 self.gpu.record(|enc| {
-                    for (stream, backup) in backups {
-                        enc.copy_buffer_to_buffer(&backup.buffer, 0, stream, 0, 8);
+                    for (state, backup) in backups {
+                        enc.copy_buffer_to_buffer(&backup.buffer, 0, state, 0, state.size());
                     }
                     Ok(())
                 })?;
             }
             Err(err)
         })?;
-        for step in &mut self.kernels {
-            step.replace(&next);
+        if let Some(next) = next {
+            self.install_weights(&next);
         }
         Ok(value)
+    }
+
+    pub(crate) fn optimize_with_loss(
+        &mut self,
+        optimizer: &mut crate::GpuOptimizer<V>,
+        inputs: &[&V],
+        objective: impl FnOnce(&[V]) -> Result<crate::losses::double::Objective>,
+    ) -> Result<f64> {
+        self.device_objective(inputs, objective, BoundUpdate::Grouped(optimizer))
+    }
+
+    fn device_objective(
+        &mut self,
+        inputs: &[&V],
+        objective: impl FnOnce(&[V]) -> Result<crate::losses::double::Objective>,
+        update: BoundUpdate<'_>,
+    ) -> Result<f64> {
+        let inputs = inputs.iter().copied().cloned().collect::<Vec<_>>();
+        for x in &inputs {
+            x.check(&self.gpu)?;
+        }
+        self.train_with(&inputs, Target64::Custom(Box::new(objective)), update)?
+            .ok_or_else(|| invalid("missing F64 device objective"))
+    }
+
+    pub(crate) fn optimize_prepared(
+        &mut self,
+        optimizer: &mut crate::GpuOptimizer<V>,
+        x: &V,
+        target: &V,
+        classes: Option<usize>,
+    ) -> Result<f64> {
+        let objective = match classes {
+            Some(max) if self.can_classify() => Target64::Classes(target, max),
+            Some(_) => {
+                return Err(invalid(
+                    "F64 classification requires one input and one output",
+                ));
+            }
+            None => Target64::Mse(target),
+        };
+        self.train_with(
+            std::slice::from_ref(x),
+            objective,
+            BoundUpdate::Grouped(optimizer),
+        )?
+        .ok_or_else(|| invalid("missing F64 loss"))
+    }
+
+    pub(crate) fn step_with_loss(
+        &mut self,
+        inputs: &[&V],
+        lr: f64,
+        adam: Option<&mut GpuCableAdam64>,
+        objective: impl FnOnce(&[V]) -> Result<crate::losses::double::Objective>,
+    ) -> Result<f64> {
+        self.device_objective(inputs, objective, BoundUpdate::Standard(lr, adam))
     }
     pub(crate) fn step_gradients(
         &mut self,
@@ -874,7 +1358,7 @@ impl<'a> Model64<'a> {
         adam: Option<&mut GpuCableAdam64>,
     ) -> Result<()> {
         self.train(
-            &self.upload(inputs)?,
+            &self.upload_inputs(inputs)?,
             Target64::External(&self.upload(seeds)?),
             lr,
             adam,
@@ -887,7 +1371,7 @@ impl<'a> Model64<'a> {
         lr: f64,
         adam: Option<&mut GpuCableAdam64>,
     ) -> Result<f64> {
-        self.train(&self.upload(inputs)?, Target64::Objective, lr, adam)?
+        self.train(&self.upload_inputs(inputs)?, Target64::Objective, lr, adam)?
             .ok_or_else(|| invalid("missing F64 objective"))
     }
     pub(crate) fn train_mse(
@@ -945,41 +1429,6 @@ fn add(slot: &mut Option<V>, delta: V) -> Result<()> {
 }
 
 // Read a VJP in binding-sized chunks, synchronizing once for typical models.
-fn download(gpu: &Gpu, values: &[&V]) -> Result<Vec<Tensor>> {
-    let mut out = Vec::with_capacity(values.len());
-    let mut begin = 0;
-    while begin < values.len() {
-        let mut size = 0;
-        let mut end = begin;
-        while end < values.len() && size + values[end].buffer().size() <= gpu.0.limit {
-            size += values[end].buffer().size();
-            end += 1;
-        }
-        if begin == end {
-            return Err(invalid("oversized F64 download"));
-        }
-        let group = &values[begin..end];
-        gpu.readback(
-            size,
-            |enc, staging| {
-                let mut offset = 0;
-                for v in group {
-                    let bytes = v.buffer().size();
-                    enc.copy_buffer_to_buffer(v.buffer(), 0, staging, offset, bytes);
-                    offset += bytes;
-                }
-            },
-            |bytes| {
-                let mut remaining: &[f64] = bytemuck::try_cast_slice(bytes).map_err(backend)?;
-                for v in group {
-                    let (data, tail) = remaining.split_at(v.numel());
-                    out.push(Tensor::new(data.to_vec(), v.shape().to_vec())?);
-                    remaining = tail;
-                }
-                Ok(())
-            },
-        )?;
-        begin = end;
-    }
-    Ok(out)
+pub(super) fn download(gpu: &Gpu, values: &[&V]) -> Result<Vec<Tensor>> {
+    gpu.download_after(None, values)
 }

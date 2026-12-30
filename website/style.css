@@ -202,6 +202,7 @@ code{font:.87rem/1.75 var(--mono);color:#203553}
 .results td:nth-child(2){width:35%;color:var(--muted)}
 .results td:nth-child(3){white-space:nowrap;color:var(--muted)}
 .results td:last-child{font-weight:600}
+.custom>.recipes{margin-top:28px}
 .recipes{border-top:1px solid var(--line)}
 .experiment{border-bottom:1px solid var(--line);scroll-margin-top:20px}
 .experiment summary{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr) 24px;gap:12px;align-items:center;cursor:pointer;padding:18px 6px;list-style:none}

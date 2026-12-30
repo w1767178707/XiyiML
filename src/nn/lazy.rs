@@ -15,6 +15,9 @@ use std::{
     collections::BTreeMap,
 };
 
+trait Materialized: Module + std::any::Any {}
+impl<T: Module + 'static> Materialized for T {}
+
 fn invalid(message: &str) -> Error {
     Error::InvalidArgument(message.into())
 }
@@ -188,7 +191,7 @@ impl Spec {
         }
         Ok(channel)
     }
-    fn build(&self, features: usize, rng: &mut Rng) -> Result<Box<dyn Module>> {
+    fn build(&self, features: usize, rng: &mut Rng) -> Result<Box<dyn Materialized>> {
         Ok(match self {
             Self::Linear { out, bias } => Box::new(Linear::new(features, *out, *bias, rng)?),
             Self::Conv(config) => {
@@ -206,7 +209,7 @@ impl Spec {
                             $name::with_momentum(features, c.eps, c.momentum)?
                                 .affine(c.affine)
                                 .track_running_stats(c.track_running_stats),
-                        ) as Box<dyn Module>
+                        ) as Box<dyn Materialized>
                     };
                 }
                 match dimensions {
@@ -226,7 +229,7 @@ impl Spec {
                                 .affine(c.affine)
                                 .track_running_stats(c.track_running_stats)
                                 .momentum(c.momentum)?,
-                        ) as Box<dyn Module>
+                        ) as Box<dyn Materialized>
                     };
                 }
                 match dimensions {
@@ -242,7 +245,7 @@ impl Spec {
 #[derive(Debug)]
 struct LazyCore {
     spec: Spec,
-    inner: RefCell<Option<Box<dyn Module>>>,
+    inner: RefCell<Option<Box<dyn Materialized>>>,
     inferred: Cell<Option<usize>>,
     dtype: Cell<DType>,
     training: Cell<bool>,
@@ -262,7 +265,7 @@ impl LazyCore {
     fn initialized(&self) -> bool {
         self.inferred.get().is_some()
     }
-    fn candidate(&self, input: &Tensor) -> Result<(Box<dyn Module>, Rng, usize)> {
+    fn candidate(&self, input: &Tensor) -> Result<(Box<dyn Materialized>, Rng, usize)> {
         let features = self.spec.inferred(input)?;
         let mut rng = self.rng.borrow().clone();
         let mut module = self.spec.build(features, &mut rng)?;
@@ -274,7 +277,7 @@ impl LazyCore {
         }
         Ok((module, rng, features))
     }
-    fn commit(&self, module: Box<dyn Module>, rng: Rng, features: usize) {
+    fn commit(&self, module: Box<dyn Materialized>, rng: Rng, features: usize) {
         self.inner.replace(Some(module));
         self.rng.replace(rng);
         self.inferred.set(Some(features));
@@ -406,6 +409,18 @@ macro_rules! lazy_methods {
         /// running statistics. Calling this again is a no-op.
         pub fn materialize(&self, input: &Tensor) -> Result<()> {
             self.0.materialize(input)
+        }
+        /// Inspect an initialized layer without replacing its parameters or buffers.
+        /// Backends can lower the concrete layer while the borrow is held.
+        pub fn with_materialized<R>(
+            &self,
+            f: impl FnOnce(&dyn std::any::Any) -> Result<R>,
+        ) -> Result<R> {
+            let inner = self.0.inner.borrow();
+            let layer = inner
+                .as_deref()
+                .ok_or_else(|| invalid("materialize the lazy layer before backend binding"))?;
+            f(layer)
         }
         pub fn dtype(&self) -> DType {
             self.0.dtype.get()

@@ -4,7 +4,7 @@ use nn::{ForwardGraph, GraphValue};
 
 #[derive(Debug)]
 pub(super) struct Unroll {
-    pub(super) steps: usize,
+    pub(super) steps: SequenceSteps,
     feedback: Option<Box<LifStep>>,
 }
 
@@ -48,7 +48,7 @@ impl SnasCellConfig {
         ForwardGraph::build(|g, x| {
             let x = g.expect_rank(x, 5)?;
             let x = g.expect_dim(x, 2, channels, Some(channels))?;
-            let steps = unroll.map_or(1, |u| u.steps);
+            let steps = unroll.map_or(1, |u| u.steps.get());
             let x = if unroll.is_some() {
                 g.expect_dim(x, 1, steps, Some(steps))?
             } else {
@@ -162,13 +162,24 @@ impl SnasCellConfig {
         rng: &mut Rng,
     ) -> Result<Sequential> {
         product(&[steps, channels])?;
+        self.build_dynamic(channels, &SequenceSteps::new(steps)?, rng)
+    }
+
+    /// Share the length with per-frame normalizers and feedback edges.
+    pub fn build_dynamic(
+        self,
+        channels: usize,
+        steps: &SequenceSteps,
+        rng: &mut Rng,
+    ) -> Result<Sequential> {
+        product(&[steps.get(), channels])?;
         self.build_inner(channels, Some(steps), rng)
     }
 
     fn build_inner(
         self,
         channels: usize,
-        steps: Option<usize>,
+        steps: Option<&SequenceSteps>,
         rng: &mut Rng,
     ) -> Result<Sequential> {
         product(&[channels, channels, 9])?;
@@ -189,7 +200,7 @@ impl SnasCellConfig {
                             .add(SpikingLayer::sequence(self.neuron()?))
                             .add(layer);
                         match steps {
-                            Some(n) => seq.add(FrameBatchNorm2d::new(bn, n)?),
+                            Some(n) => seq.add(FrameBatchNorm2d::dynamic(bn, n)),
                             None => seq.add(MultiStep::new(bn)),
                         }
                     };
@@ -208,7 +219,7 @@ impl SnasCellConfig {
         }
         let unroll = match steps {
             Some(steps) => Some(Unroll {
-                steps,
+                steps: steps.clone(),
                 feedback: self
                     .feedback
                     .then(|| LifStep::new(self.tau, true, self.neuron_config()).map(Box::new))
@@ -330,10 +341,15 @@ impl SnasNetConfig {
     }
     /// Static images `[B,C,H,W]` are encoded by the stem once. Returns `[B,classes]`.
     pub fn build(self, rng: &mut Rng) -> Result<Sequential> {
+        self.build_dynamic(&SequenceSteps::new(self.steps)?, rng)
+    }
+    /// For a static image the handle controls the simulation length.
+    /// This replaces the preset's fixed `steps` for this model only.
+    pub fn build_dynamic(self, steps: &SequenceSteps, rng: &mut Rng) -> Result<Sequential> {
         use nn::init::{self, FanMode, Nonlinearity};
         let c = self.width;
         let k = self.second_pool;
-        product(&[self.steps, self.stem_stride, self.in_channels, c, 9])?;
+        product(&[steps.get(), self.stem_stride, self.in_channels, c, 9])?;
         let d = product(&[c, 2])?;
         product(&[k, k])?;
         let res = self.input_size.div_ceil(self.stem_stride);
@@ -350,17 +366,17 @@ impl SnasNetConfig {
             .add(norm(c)?.module)
             .add(Input {
                 channels: c,
-                steps: self.steps,
+                steps: steps.clone(),
                 size: Some([res; 2]),
             })
-            .add_named("cell1", self.cell.build_unrolled(c, self.steps, rng)?)?
-            .add(FrameBatchNorm2d::new(norm(c)?.module, self.steps)?)
+            .add_named("cell1", self.cell.build_dynamic(c, steps, rng)?)?
+            .add(FrameBatchNorm2d::dynamic(norm(c)?.module, steps))
             .add(lif()?)
             .add(conv(c, d, 3, 1, false, rng)?)
-            .add(FrameBatchNorm2d::new(norm(d)?.module, self.steps)?)
+            .add(FrameBatchNorm2d::dynamic(norm(d)?.module, steps))
             .add(SeqToAnn::new(nn::AvgPool2d::new([2; 2], [2; 2], [0; 2])?))
-            .add_named("cell2", self.cell.build_unrolled(d, self.steps, rng)?)?
-            .add(FrameBatchNorm2d::new(norm(d)?.module, self.steps)?)
+            .add_named("cell2", self.cell.build_dynamic(d, steps, rng)?)?
+            .add(FrameBatchNorm2d::dynamic(norm(d)?.module, steps))
             .add(lif()?)
             .add(SeqToAnn::new(nn::AvgPool2d::new([k; 2], [k; 2], [0; 2])?))
             .add(nn::Flatten::new(2))

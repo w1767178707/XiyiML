@@ -322,3 +322,70 @@ fn convolution_online_steps_and_layer_validation() -> Result<()> {
     close(dev.weight(), cpu.weight())?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn nonlinear_modulation_stays_resident_for_dense_and_shared_synapses() -> Result<()> {
+    let gpu = Gpu::new()?;
+    for is_conv in [false, true] {
+        for rule in [
+            LearningRule::Stdp,
+            LearningRule::Mstdp,
+            LearningRule::Mstdpet { tau_trace: 3. },
+        ] {
+            let mut shape = vec![3, 1, 2];
+            let mut weights = vec![2, 2];
+            if is_conv {
+                shape.push(1);
+                weights.push(1);
+            }
+            let x = Tensor::from_f32_values(vec![1., 0., 0., 1., 1., 1.], shape.clone())?;
+            let y = Tensor::from_f32_values(vec![0., 1., 1., 0., 0., 1.], shape)?;
+            let w = Tensor::from_f32_values(vec![0.25, 0.5, 0.75, 1.], weights)?;
+            let r = Tensor::from_f32_values(vec![1., -0.5, 0.25], vec![3, 1])?;
+            let (gx, gy, gw, gr) = (
+                gpu.upload(&x)?,
+                gpu.upload(&y)?,
+                gpu.upload(&w)?,
+                gpu.upload(&r)?,
+            );
+            let cfg = StdpConfig {
+                rule,
+                ..Default::default()
+            };
+            let device = GpuStdpConfig {
+                rule,
+                ..Default::default()
+            };
+            let opts = ConfiguredConvOptions::<1>::default();
+            let mut cpu = if is_conv {
+                Stdp::conv(&w, opts, cfg)?
+            } else {
+                Stdp::linear(&w, cfg)?
+            }
+            .with_modulation(|w| Ok((w.square()?, w.mean_dim(1, true)?)));
+            let mut dev = if is_conv {
+                GpuStdp::conv(&gw, opts, device)?
+            } else {
+                GpuStdp::linear(&gw, device)?
+            }
+            .with_modulation(|w| Ok((w.square()?, w.mean_dim(1, true)?)));
+            for _ in 0..2 {
+                let rewards = rule != LearningRule::Stdp;
+                let expected = cpu.train_sequence(&x, &y, rewards.then_some(&r), 0.03125)?;
+                let before = gpu.transfer_stats();
+                let actual = dev.train_sequence(&gx, &gy, rewards.then_some(&gr), 0.03125)?;
+                assert_eq!(
+                    gpu.transfer_stats().since(before),
+                    TransferStats {
+                        submissions: 1,
+                        ..Default::default()
+                    }
+                );
+                close(&actual, &expected)?;
+                close(dev.weight(), cpu.weight())?;
+            }
+        }
+    }
+    Ok(())
+}

@@ -250,6 +250,69 @@ impl SparseEmbedding {
         )?;
         Ok(result)
     }
+    /// Sum or average bags with row-sparse weight gradients. The bag layout
+    /// follows nn::EmbeddingBag, including optional offsets and sample weights.
+    /// Use padding_idx on this table to exclude a row from both the reduction
+    /// and its gradient. Max pooling is unavailable with sparse gradients.
+    pub fn forward_bags(
+        &self,
+        input: &Tensor,
+        offsets: Option<&Tensor>,
+        per_sample_weights: Option<&Tensor>,
+        mode: crate::nn::EmbeddingBagMode,
+        include_last_offset: bool,
+    ) -> Result<Tensor> {
+        use crate::nn::{
+            EmbeddingBagMode,
+            functional::{EmbeddingBagOptions, embedding_bag},
+        };
+        if mode == EmbeddingBagMode::Max {
+            return Err(invalid(
+                "max embedding bags do not support sparse gradients",
+            ));
+        }
+        if input.dtype() != DType::I64 || !(1..=2).contains(&input.ndim()) {
+            return Err(invalid(
+                "sparse embedding bags require 1D or 2D I64 indices",
+            ));
+        }
+        // Build an autograd-connected compact table. Both its activation and
+        // dense local VJP scale with unique tokens rather than vocabulary size.
+        let mut rows = Vec::new();
+        let mut compact = BTreeMap::new();
+        let ids = input
+            .data_i64()?
+            .into_iter()
+            .map(|i| {
+                let row = usize::try_from(i)
+                    .ok()
+                    .filter(|&r| r < self.shape()[0])
+                    .ok_or_else(|| invalid("embedding bag index outside vocabulary"))?;
+                Ok(*compact.entry(row).or_insert_with(|| {
+                    rows.push(row);
+                    (rows.len() - 1) as i64
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let padding_idx = self
+            .table
+            .padding
+            .get()
+            .and_then(|i| compact.get(&i))
+            .map(|&id| id as isize);
+        embedding_bag(
+            &Tensor::from_i64(ids, input.shape())?,
+            &self.lookup(&rows)?,
+            offsets,
+            per_sample_weights,
+            EmbeddingBagOptions {
+                mode,
+                padding_idx,
+                include_last_offset,
+                scale_grad_by_freq: false,
+            },
+        )
+    }
     /// Collect only defined touched-row gradients, without scanning the vocabulary.
     /// `Some(empty)` denotes a defined empty sparse gradient; `None` means no backward.
     pub fn sparse_grad(&self) -> Result<Option<RowSparseGradient>> {

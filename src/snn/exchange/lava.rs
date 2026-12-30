@@ -105,6 +105,16 @@ pub fn leaky_integrator(
     straight(&proxy, values)
 }
 
+/// Firing convention in the fixed-point host simulator.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThresholdMode {
+    /// SpikingJelly and Slayer CUBA add 0.01 of a state tick to the threshold.
+    #[default]
+    Slayer,
+    /// Match XiyiML IF/LIF on the quantized voltage, including exact equality.
+    Inclusive,
+}
+
 /// The explicit state consists of synaptic current and membrane voltage, in that order.
 #[derive(Debug)]
 pub struct CubaLif {
@@ -113,6 +123,7 @@ pub struct CubaLif {
     config: NeuronConfig,
     scale: u32,
     trainable: bool,
+    threshold_mode: ThresholdMode,
 }
 impl CubaLif {
     /// Supply both decay fractions in the unit interval. Registered values are in ticks.
@@ -146,7 +157,13 @@ impl CubaLif {
             config,
             scale,
             trainable,
+            threshold_mode: ThresholdMode::default(),
         })
+    }
+    /// Choose how the simulator treats equality. Does not alter hardware parameters.
+    pub fn with_threshold_mode(mut self, mode: ThresholdMode) -> Self {
+        self.threshold_mode = mode;
+        self
     }
     pub fn quantize_8bit(&self, x: &Tensor, descale: bool) -> Result<Tensor> {
         quantize_8bit(x, f64::from(self.scale), descale)
@@ -193,7 +210,10 @@ impl CubaLif {
         let dc = get("current_decay", &self.current_decay)?;
         let dv = get("voltage_decay", &self.voltage_decay)?;
         let s = self.scale * 64;
-        let threshold = self.config.threshold + 0.01 / f64::from(s);
+        let threshold = match self.threshold_mode {
+            ThresholdMode::Slayer => self.config.threshold + 0.01 / f64::from(s),
+            ThresholdMode::Inclusive => self.config.threshold,
+        };
         let mut spikes = Vec::with_capacity(shape[0]);
         for i in 0..shape[0] {
             current = leaky_integrator(&x.select(0, i as isize)?, &dc, &current, s)?;

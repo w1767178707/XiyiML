@@ -7,7 +7,7 @@ use xiyiml::{
         spike_ops::{PackedSpikes, SpikeLinear},
     },
 };
-use xiyiml_gpu::{Gpu, TransferStats};
+use xiyiml_gpu::{Gpu, GpuNeuron, TransferStats};
 
 fn stream(times: &[u64]) -> Result<EventStream> {
     EventStream::new(
@@ -148,7 +148,7 @@ fn event_batches_and_limits() -> Result<()> {
 fn packed_linear_handles_shared_words_bias_and_padding() -> Result<()> {
     let gpu = Gpu::new()?;
     let mut rng = Rng::new(219);
-    for k in [1, 3, 7, 8, 17, 31, 32, 33, 64, 65, 257] {
+    for k in [1, 3, 7, 8, 17, 31, 32, 33, 64, 65, 257, 288, 512] {
         let x = Tensor::from_f32_values(
             (0..6 * k)
                 .map(|i| f32::from(u8::from((i / k == 1) || (i >= 2 * k && i % 5 <= 1))))
@@ -159,6 +159,7 @@ fn packed_linear_handles_shared_words_bias_and_padding() -> Result<()> {
         let before = gpu.transfer_stats();
         let dev = gpu.upload_spikes(&bits)?;
         assert_eq!(dev.shape(), bits.shape());
+        assert_eq!(dev.known_count(), Some(bits.count()));
         assert_eq!(
             gpu.transfer_stats().since(before),
             TransferStats {
@@ -167,12 +168,13 @@ fn packed_linear_handles_shared_words_bias_and_padding() -> Result<()> {
             }
         );
         close(&dev.unpack()?.to_cpu()?, &x);
-        let mut l = Linear::new(k, 13, k % 2 == 1, &mut rng)?;
+        let n = if k >= 288 { 96 } else { 13 };
+        let mut l = Linear::new(k, n, k % 2 == 1 || k == 288, &mut rng)?;
         l.to_dtype(DType::F32)?;
         if l.bias.is_some() {
             l.bias = Some(Tensor::from_f32_values(
-                (0..13).map(|i| i as f32 * -0.1).collect(),
-                vec![13],
+                (0..n).map(|i| i as f32 * -0.1).collect(),
+                vec![n],
             )?);
         }
         let layer = SpikeLinear(l);
@@ -189,6 +191,39 @@ fn packed_linear_handles_shared_words_bias_and_padding() -> Result<()> {
         );
         close(&y.to_cpu()?, &expected);
         close(&projected.predict(&x)?, &expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Vulkan compute"]
+fn sparse_packs_skip_empty_words_and_preserve_replayable_inputs() -> Result<()> {
+    let gpu = Gpu::new()?;
+    let layer = SpikeLinear(Linear::new(512, 96, true, &mut Rng::new(321))?);
+    layer.to_dtype(DType::F32)?;
+    let op = gpu.spike_linear(&layer)?;
+    let cell = GpuNeuron::integrate_and_fire(&gpu, Default::default())?;
+    let ids = [0, 3, 9, 31, 32, 127, 128, 511, 512, 639, 1023, 3071, 3070];
+    for count in [0, 1, 12, 13] {
+        let mut data = vec![0.; 6 * 512];
+        for &i in &ids[..count] {
+            data[i] = 1.;
+        }
+        let x = Tensor::from_f32_values(data, vec![6, 512])?;
+        let uploaded = gpu.upload_spikes(&PackedSpikes::pack(&x)?)?;
+        let (scanned, _) = cell.packed_forward(&gpu.upload(&x)?, None)?;
+        assert_eq!(scanned.known_count(), None);
+        let start = gpu.transfer_stats();
+        let y = op.forward(&uploaded)?;
+        let events = uploaded.events()?;
+        let sparse = op.forward_events(&events)?;
+        assert_eq!(gpu.transfer_stats().since(start).downloaded_bytes, 0);
+        assert_eq!(uploaded.known_count(), Some(count));
+        assert_eq!(events.known_count(), Some(count));
+        assert_eq!(events.storage_bytes(), 4 + count.max(1) as u64 * 4);
+        close(&y.to_cpu()?, &layer.forward(&x)?);
+        close(&sparse.to_cpu()?, &layer.forward(&x)?);
+        assert_eq!(y.to_cpu()?.data(), op.forward(&scanned)?.to_cpu()?.data());
     }
     Ok(())
 }

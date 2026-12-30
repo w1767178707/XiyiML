@@ -50,8 +50,43 @@ fn cnn(export: bool, path: &std::ffi::OsStr, batch: usize) -> Result<Tensor> {
     graph.forward(&x)
 }
 
+fn run_files(
+    files: &[std::ffi::OsString],
+    forward: impl Fn(&[&Tensor]) -> Result<Vec<Tensor>>,
+) -> Result<()> {
+    for data in files {
+        let inputs = xiyiml::safetensors::load(data)?.tensors;
+        let inputs = (0..inputs.len())
+            .map(|i| {
+                inputs
+                    .get(&i.to_string())
+                    .ok_or_else(|| Error::InvalidArgument("expected numbered inputs".into()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let out = no_grad(|| forward(&inputs))?;
+        println!(
+            "[{:?},{:?}]",
+            out.iter().map(Tensor::shape).collect::<Vec<_>>(),
+            out.iter().map(Tensor::data).collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let [action, path, files @ ..] = args.as_slice()
+        && !files.is_empty()
+    {
+        if action == "sequence" {
+            let program = nn::SequenceArchive::load(path)?.with_max_steps(65536);
+            return run_files(files, |inputs| program.forward_multi(inputs));
+        }
+        if action == "predict-file" {
+            let program = GraphArchive::load(path)?;
+            return run_files(files, |inputs| program.forward_multi(inputs));
+        }
+    }
     if let [action, path] = args.as_slice()
         && action == "validate"
     {
@@ -60,7 +95,7 @@ fn main() -> Result<()> {
     }
     let [action, path, count] = args.as_slice() else {
         return Err(Error::InvalidArgument(
-            "expected export|predict|export-cnn|predict-cnn FILE BATCH or validate FILE".into(),
+            "expected export|predict|export-cnn|predict-cnn FILE BATCH, sequence|predict-file MODEL INPUTS... or validate FILE".into(),
         ));
     };
     let batch = count

@@ -1,10 +1,49 @@
-# CPU 脉冲神经网络 · Spiking neural networks
+# CPU 与 GPU 脉冲神经网络 · Spiking neural networks
 
-[事件与语音 · Events](snn-events.md) · [Transformer 转换 · Conversion](snn-conversion.md) · [监测与算量 · Monitoring](snn-stats.md)
+[GPU 特殊神经元](snn-pointwise-cells.md) · [自定义神经元](snn-flex-gpu.md) · [跨调用反传](snn-spike-tape.md) · [显存规划](snn-network-memory.md) · [GPU 监控](snn-monitor-tree.md)
 
-`xiyiml::snn` 与框架的张量、自动微分、优化器和 SafeTensors 共用一套接口。神经元可接入 `SpikingLayer`，用 17 种二值发放替代梯度之一通过时间训练输入连接。连续模型保留完整动作电位，复位模型在发放时重置指定状态。
+[事件与语音 · Events](snn-events.md) · [Transformer 转换 · Conversion](snn-conversion.md) · [监测与算量 · Monitoring](snn-stats.md) · [复现 SpikingJelly 对照](snn-comparison.md)
 
-Backpropagation through time (BPTT) uses hard firing events and a choice of 17 surrogate derivatives. You can differentiate currents, floating initial states and synaptic weights. KLIF, PLIF, parametric IF, SRM and `TrainableHh` also expose trainable internal parameters.
+`xiyiml::snn` 与框架的张量、自动微分、优化器和 SafeTensors 共用一套接口。神经元可接入 `SpikingLayer`，通过内置或自定义替代梯度跨时间步训练输入连接。连续模型保留完整动作电位，复位模型在发放时重置指定状态。
+
+Backpropagation through time (BPTT) uses hard firing events and built-in and user-defined surrogate derivatives. You can differentiate currents, floating initial states and synaptic weights. KLIF, PLIF, parametric IF, SRM and `TrainableHh` also expose trainable internal parameters.
+
+## 如何选用训练接口
+
+| 任务 | 入口 | 注意事项 |
+| --- | --- | --- |
+| 让分块序列接续上次电压 | [CPU 续态与模型工厂](snn-custom-cells.md) · [GPU 序列会话](snn-gpu-graphs.md) | 推理用 `spike_stream`，训练用 [GPU 跨调用反传](snn-spike-tape.md) |
+| 让自定义递推同时在 CPU 和 Vulkan 上训练 | [FlexSn 表达式](snn-flex-gpu.md) · [逐点 Rust 回调](snn-flex-callback.md) | F32 和 [F64](snn-f64.md) 均支持整图 JVP 与 HVP。F64 跨调用轨迹 HVP 支持直接绑定的单个脉冲层 |
+| 混合精度、膜轨迹、时序软标签和在线优化 | [GPU 脉冲训练](snn-spike-precision.md) | 轨迹记录复位后的电压，OTTT 可在序列中途恢复 |
+| 在训练和评估之间切换脉冲转码 | [F32 设备模型的 `eval()?` 和 `train()?`](snn-gpu-graphs.md#切换训练与评估) | `SpikeCountToBinary` 与 `TemporalBinSum` 默认训练直通，训练时也要转换可用 `always_convert(true)` |
+| 训练紧凑权重或记录低精度状态 | [低精度接口](snn-spike-precision.md) | `spike_linear16` 支持 F16/BF16 位流和事件投影，`multi_step_trace8` 保存 E4M3FN 轨迹 |
+| 处理不同长度的序列或压缩卷积 | [GPU 图与变长训练](snn-gpu-graphs.md) | 逐帧归一化支持变长，稀疏输入可直接传事件索引 |
+| 按内存预算分块反传 | [CPU 和 GPU 分块](snn-auto-checkpoint.md) | [GPU 整网重算](snn-network-memory.md) 支持逻辑估算、设备试算与本机多卡共同规划 |
+| 排查激活和反向梯度 | [模型树和设备图监控](snn-monitor-tree.md) | `monitor` 保留张量，`profile_layers` 采集时间戳与分配器读数 |
+| 迁移已有模型 | [从 PyTorch 导入](snn-conversion.md) · [Qwen2、ViT 与 RoBERTa](snn-conversion.md#导入本地-hugging-face-模型) · [NIR 设备转换](snn-hardware.md) | 先核对转换前输出，再校准或编译 |
+| 从同步训练切换到逐词推理 | [脉冲语言模型](snn-language.md) | PLIF 支持数据并行和隐藏通道分片，归约经过主机 |
+
+### 选择计算精度和替代梯度
+
+在具备 `SHADER_F16` 的 Vulkan 设备上，可选 [原生 FP16 神经元](snn-native-f16.md)。针对阈值附近的输入，先用 F32 做短序列对照，检查脉冲、末态和梯度，再决定是否切换精度。
+
+从 SpikingJelly 2.1 迁移时，`PiecewiseLeakyReLU(w, c)` 对应 `Surrogate::NormalizedPiecewiseLeakyRelu { width: w, leak: c }`。在 `|x| < w` 时斜率是 `0.5 / w`，恰好在边界上时取 `c`。原有 `Surrogate::PiecewiseLeakyRelu` 保留旧的窗内斜率 `1 / w`。对于 `SquarewaveFourierSeries(n, T_period)`，用 `Surrogate::squarewave_fourier_series(n, period)?` 自动换算谐波数量。显式构造 `SquarewaveFourier` 时，`terms` 表示实际项数，等于 `n - 1`。
+
+### 给所有时间步共享同一组软标签
+
+训练分类头时可直接把 MixUp 或教师概率传给 `TemporalCrossEntropy`。输入已做时间平均时请使用普通交叉熵。输出仍有时间轴时，硬标签的形状为 `[B, ...]`，浮点概率为 `[B, C, ...]`，均省略时间轴。教师端可求导，固定教师时先调用 `detach()`。软标签应由调用方归一化，忽略索引仅对 I64 标签生效。
+
+```rust
+use xiyiml::{Result, Tensor, nn::Criterion, snn::TemporalCrossEntropy};
+
+fn distill(logits: &Tensor, probabilities: &Tensor) -> Result<Tensor> {
+    // logits [B,T,C]，probabilities [B,C]
+    TemporalCrossEntropy::BatchFirst.forward(logits, probabilities)
+}
+```
+
+对 `[T,B,C,...]` 使用 `TemporalCrossEntropy::TimeFirst`。需要多维重复独热编码时可通过 `snn::functional::redundant_one_hot_with_dtype` 指定输出精度，它在原标签形状后追加 `classes * repeats` 维。
+
 
 ## 神经元选择 · Choosing a cell
 
@@ -402,6 +441,8 @@ The streaming methods carry the entire state across calls. Use `reset()` between
 
 ### 切换执行模式 · Switching execution modes
 
+训练与评估控制转码、随机采样和归一化统计。在 CPU 模型上使用 `net.eval()` 和 `net.train()`，在已绑定的 F32 [GPU 模型](snn-gpu-graphs.md#切换训练与评估)上使用 `model.eval()?` 和 `model.train()?`。切换训练与评估会保留时间布局和设备权重。
+
 `set_step_mode` 沿 `Sequential` 切换支持对应模式的子层。`Single` 每次输入一帧，保留流式状态。切换独立样本时用 `reset_net`。需要保留数值并截断历史梯度时用 `detach_net`。完整序列的 `SpikingLayer` 默认采用批次优先布局，每次从初态计算。
 
 ```rust
@@ -631,6 +672,12 @@ fn main() -> Result<()> {
 `PopulationEncoder` 的可训练均值和标准差将每个特征映射到一组神经元。可选模拟输出、确定性发放和随机发放。`encode` 返回 `[T,B,F × population]`，`Module::forward` 返回批量优先布局。Use `functional::multi_level_spike_count` to round and saturate counts. `spike_count_to_binary` expands each count into binary slots with a straight-through gradient. `temporal_bin_sum` groups consecutive slots and pads an incomplete last bin with zeros.
 
 `online::OnlineLif::ottt` 将滤波发放历史用于当前帧的权重梯度，`sltt` 只用当前帧。用 `online::ottt` 传入时间优先的输入、目标和显式状态，闭包返回标量损失、预测及新状态。With online updates enabled each frame commits separately. Otherwise frame gradients are summed before one optimizer update. Use `SpikeTrace::project` with deterministic stateless modules such as linear layers and convolutions.
+
+### 转码模式、随机流与可塑性
+
+- `layer::SpikeCountToBinary::new(slots)?` 与 `layer::TemporalBinSum::new(slots)?` 默认在训练中原样传递输入，评估时转换。`always_convert(true)` 可让两个模式都转换。`functional::SpikeCoding` 和函数式调用始终转换。层默认采用时间优先布局，也可在绑定前设置 `BatchFirst` 或 `TimeLast`。已绑定的 F32 GPU 模型可[原地切换模式](snn-gpu-graphs.md#切换训练与评估)，请按输出时间长度调整时序标签和外部梯度。
+- GPU `PopulationMode::Poisson` 按 CPU 时间优先次序分配随机数，输出保持批量优先。反向沿高斯发放概率使用直通梯度。调用 `sync_to_cpu()` 可将更新后的随机流同步到源模型，从而继续在 CPU 采样。不同设备的浮点运算若令概率跨过采样阈值，个别脉冲可能不同。
+- `Stdp` 和 `GpuStdp` 的 `with_modulation` 接收返回 `(f_pre, f_post)` 的张量函数。返回值需可广播至权重形状，调用一次更新时只按当前权重计算一次，覆盖内置权重调制。GPU 回调使用同一设备的 F32 张量。示例见 [CPU](../tests/snn_plasticity.rs) 与 [GPU](../crates/xiyiml-gpu/tests/plasticity.rs)。
 
 ## 编码、反馈与归一化 · Coding, feedback and normalization
 
@@ -865,9 +912,31 @@ Use `distributed::plan_training` for static estimates. The local CPU tests cover
 
 离线 Rust 测试读取随源码提供的 CPU 参考值。更新参考值时才需要 Python、PyTorch 和 SpikingJelly。SpikingJelly supplies reference cases for IF, LIF, PLIF, QIF, EIF and the sequential Euler variant of Izhikevich. Other cases use independent PyTorch equations for trajectories, surrogate gradients and updates. [SpikingJelly neuron reference](https://spikingjelly.readthedocs.io/zh-cn/0.0.0.0.14/sub_module/spikingjelly.activation_based.neuron.html)
 
-本框架在训练和推理中采用相同的充电与复位算式。SpikingJelly 0.0.0.0.14 的固定 LIF 在 `decay_input=false`、零电位硬复位时，训练与评估的运算顺序可能在阈值附近产生一个浮点间隔的差异，进而改变脉冲。此处采用该版本训练模式的算式。
+IF、LIF 与 PLIF 的[标准回归](../tools/generate_snn_reference.py)和[跨调用轨迹](../tools/generate_snn_stream.py)使用 SpikingJelly 2.1.0。关闭输入衰减时，固定 LIF 先计算 `v - (v - rest) / tau`，再加上输入。旧版在零复位时先乘留存系数，靠近阈值时一个浮点间隔就可能改变脉冲。
 
-XiyiML uses the same recurrence with and without gradients. For fixed LIF with unscaled input and a hard reset to zero, the reference library's training and evaluation kernels can round differently at the firing threshold. XiyiML follows the training recurrence for these boundary cases.
+XiyiML follows SpikingJelly 2.1.0 in both training and evaluation. With input decay disabled, subtract leak before adding the input. Rounding at threshold may change spikes compared to earlier releases.
+
+### 膜轨迹与梯度 · Voltage trajectories
+
+```rust
+use xiyiml::{DType, Result, Tensor, snn::Neuron};
+
+fn main() -> Result<()> {
+    let mut cell = Neuron::lif(3., false, Default::default())?;
+    cell.store_v_seq(true);
+    let x = Tensor::full(&[4, 2], 0.5, DType::F32)?;
+    x.set_requires_grad(true)?;
+    let spikes = cell.multi_step(&x)?;
+    let voltage = cell.v_seq()?.unwrap();
+    spikes.sum()?.add(&voltage.sum()?.scale(0.1)?)?.backward()?;
+    cell.detach_state();
+    Ok(())
+}
+```
+
+`single_step` 追加复位后的电压，`multi_step` 将历史替换为本次调用的 `[T, ..单帧形状]`，下一次调用仍从末态继续。`store_v_seq(false)` 只释放轨迹，`reset` 同时清除膜状态。若希望显式指定初态且不改内部历史，使用 `multi_step_trace(&x, initial)`。`SpikingLayer` 的多步批次默认独立，调用 `.streaming()?` 切换为连续输入。
+
+Use `store_v_seq(true)` to record post-reset states. Single steps append and a new sequence replaces the history. `detach_state` keeps values and truncates gradients. See [GPU trace losses and cross-call gradients](snn-spike-tape.md).
 
 ```sh
 cargo test --locked --offline --test 'snn_*' --example spiking_classifier

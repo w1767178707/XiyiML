@@ -2,10 +2,10 @@ use super::*;
 use xiyiml::nn::AttentionOptions;
 
 #[derive(Debug)]
-pub struct AttentionGrad {
-    pub grad_query: GpuTensor,
-    pub grad_key: GpuTensor,
-    pub grad_value: GpuTensor,
+pub struct AttentionGrad<T = GpuTensor> {
+    pub grad_query: T,
+    pub grad_key: T,
+    pub grad_value: T,
 }
 
 fn layout(shapes: [&[usize]; 3], grouped: bool) -> Result<(Vec<usize>, Vec<u32>)> {
@@ -91,6 +91,66 @@ pub(super) struct Heads {
     v: GpuTensor,
     count: usize,
     stride: u32,
+}
+
+impl GpuTensor {
+    pub(super) fn append_attention_token(&self, bias: Option<&Self>, zero: bool) -> Result<Self> {
+        let shape = self.shape();
+        let axis = shape.len() - 2;
+        let mut token = shape.to_vec();
+        token[axis] = 1;
+        let mut x = self.clone();
+        if let Some(bias) = bias {
+            let item = bias.reshape(&[shape[axis - 1], 1, shape[axis + 1]])?;
+            x = x.concat(&item.broadcast_to(&token)?, axis)?;
+        }
+        if zero {
+            x = x.concat(&self.gpu.allocate(&token)?, axis)?;
+        }
+        Ok(x)
+    }
+
+    pub(super) fn attention_token_bias_grad(&self, grad: &Self) -> Result<Self> {
+        let shape = self.shape();
+        let axis = shape.len() - 2;
+        let slice = grad.narrow(axis, shape[axis], 1)?;
+        slice
+            .fold_to(&[shape[axis - 1], 1, shape[axis + 1]])?
+            .reshape(&[1, 1, shape[axis - 1] * shape[axis + 1]])
+    }
+
+    pub(super) fn attention_token_input_grad(&self, grad: &Self) -> Result<Self> {
+        let axis = self.shape().len() - 2;
+        grad.narrow(axis, 0, self.shape()[axis])
+    }
+
+    // Called only after attention_layout has validated Q/K/V. A singleton
+    // group axis on K and V broadcasts without physically repeating heads.
+    pub(super) fn head_groups(&self, kv: &Self, grouped: bool) -> usize {
+        if grouped {
+            self.shape()[self.shape().len() - 3] / kv.shape()[kv.shape().len() - 3]
+        } else {
+            1
+        }
+    }
+
+    pub(super) fn group_heads(&self, groups: usize, kv: bool) -> Result<Self> {
+        if groups == 1 {
+            Ok(self.clone())
+        } else if kv {
+            self.unsqueeze(-3)
+        } else {
+            self.unflatten(-3, &[-1, groups as isize])
+        }
+    }
+
+    pub(super) fn ungroup_heads(&self, groups: usize) -> Result<Self> {
+        if groups == 1 {
+            Ok(self.clone())
+        } else {
+            self.flatten_range(-4, -3)
+        }
+    }
 }
 
 impl Heads {
@@ -516,12 +576,13 @@ impl Gpu {
 
     /// Score and probability tangent in the same layout as the reverse kernel.
     /// Retain both matrices for the graph's subsequent adjoint sweep.
-    pub(super) fn attention_probability_jvp(
+    pub(super) fn attention_probabilities(
         &self,
         [q, k, v]: [&GpuTensor; 3],
-        [dq, dk]: [&GpuTensor; 2],
+        tangents: Option<[&GpuTensor; 2]>,
         mask: Option<&GpuTensor>,
         options: AttentionOptions,
+        causal_tail: u32,
     ) -> Result<(GpuTensor, GpuTensor, f32)> {
         let mut layout = self.attention_layout(q, k, v, options)?;
         let strides = layout.mask_strides(mask)?;
@@ -532,13 +593,34 @@ impl Gpu {
             heads,
         } = layout;
         let [m, n, d, w, scale, diag, _, indirect] = params;
+        // 0 = no bias, 1 = additive bias, 2/3 = one/two always-visible suffix tokens.
+        // For a causal suffix, visit the full row and mask only real future keys.
+        let (diag, mask_mode) = if causal_tail > 0 {
+            (n, 1 + causal_tail)
+        } else {
+            (diag, u32::from(mask.is_some()))
+        };
         *shape.last_mut().unwrap() = n as usize;
         let p = self.allocate(&shape)?;
-        let dp = self.allocate(&shape)?;
+        let dp = self.allocate(if tangents.is_some() { &shape } else { &[1] })?;
         let indices = (!offsets.is_empty()).then(|| self.init(&offsets, Usage::STORAGE));
         let idx = indices.as_ref().unwrap_or(&self.0.dummy);
         let bias = mask.map_or(&self.0.dummy, |t| &t.buffer);
-        let scores = self.attention_dual_kernels()?;
+        let (scores, normalize, [dq, dk]) = if let Some(d) = tangents {
+            (
+                &self.attention_dual_kernels()?[0],
+                &self.0.attention_grad[1][0],
+                d,
+            )
+        } else {
+            let [score, normalize] = self.cached_program(
+                &self.0.attention_probabilities,
+                ["scores", "normalize"],
+                &[("probabilities_only", 1.)],
+                include_str!("attention_grad.wgsl"),
+            )?;
+            (score, normalize, [q, k])
+        };
         self.record(|enc| {
             let mut run = |pipeline: &ComputePipeline, tiles: u32, buffers: &[&Buffer]| {
                 let total = tiles
@@ -548,35 +630,21 @@ impl Gpu {
                     enc,
                     pipeline,
                     &[
-                        m,
-                        n,
-                        d,
-                        w,
-                        scale,
-                        diag,
-                        indirect,
-                        heads,
-                        0,
-                        m,
-                        tiles,
-                        1,
-                        strides[0],
-                        strides[1],
-                        strides[2],
-                        u32::from(mask.is_some()),
+                        m, n, d, w, scale, diag, indirect, heads, 0, m, tiles, 1, strides[0],
+                        strides[1], strides[2], mask_mode,
                     ],
                     buffers,
                     [total.min(65535), total.div_ceil(65535)],
                 )
             };
             run(
-                &scores[0],
+                scores,
                 m.div_ceil(32) * n.div_ceil(32),
                 &[
                     &p.buffer, &dp.buffer, idx, &q.buffer, &k.buffer, &dk.buffer, &dq.buffer, bias,
                 ],
             )?;
-            run(&self.0.attention_grad[1][0], m, &[&p.buffer, &dp.buffer])
+            run(normalize, m, &[&p.buffer, &dp.buffer])
         })?;
         Ok((p, dp, f32::from_bits(scale)))
     }

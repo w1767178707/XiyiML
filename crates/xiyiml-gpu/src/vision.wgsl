@@ -309,12 +309,33 @@ fn conv3_dw(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) lan
     }
 }
 
+// A disjoint 2x2 window is owned by one invocation in both directions.
 @compute @workgroup_size(128)
-fn max_pool2_dx(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32) {
+fn pool2(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32){
+    let id=block(g)*128u+lane;
+    if id>=p.batch*p.channels*p.rows*p.cols {return;}
+    let i=id/p.cols*2u*p.w+id%p.cols*2u;
+    if (p.kind&1u)!=0u {
+        dst[id]=a[winner(i,vec2u(0u,2u),vec2u(0u,2u))];
+    } else {
+        write_value(id,((read_value(i)+read_value(i+1u))+read_value(i+p.w)+read_value(i+p.w+1u))*0.25);
+    }
+}
+
+@compute @workgroup_size(128)
+fn pool2_dx(@builtin(workgroup_id) g:vec3u,@builtin(local_invocation_index) lane:u32) {
     let id=block(g)*128u+lane;
     if id >= p.batch*p.channels*p.rows*p.cols { return; }
     let base = id/p.cols*2u*p.w;
     let x = id%p.cols*2u;
+    if (p.kind&1u)==0u {
+        let dx=b[id]*0.25;
+        write_value(base+x,dx);
+        write_value(base+x+1u,dx);
+        write_value(base+x+p.w,dx);
+        write_value(base+x+p.w+1u,dx);
+        return;
+    }
     let best = winner(base,vec2u(0u,2u),vec2u(x,x+2u));
     let d = b[id];
     for (var j=0u; j<2u; j++) {

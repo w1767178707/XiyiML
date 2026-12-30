@@ -8,16 +8,26 @@ enum Output {
 }
 
 /// Batch-first spiking layer for `Sequential` and the minibatch trainer.
-/// Sequence modes start fresh. Single-step mode carries state until reset.
+/// Sequence modes start fresh unless [`streaming`](SpikingLayer::streaming)
+/// is selected. Single-step mode carries state until reset.
 #[derive(Debug)]
-pub struct SpikingLayer<C = Neuron> {
+pub struct SpikingLayer<C = Neuron, const STREAM: bool = false> {
     pub(super) neuron: C,
     output: Output,
     mode: crate::nn::StepMode,
+    training: bool,
 }
 
 /// A fresh, time-major sequence for each call from a minibatch layer.
 pub trait SpikingCell: std::fmt::Debug {
+    /// Initial mode of a newly wrapped cell. Evaluation and disabling autograd
+    /// are independent, e.g. ordinary IF and LIF still support gradients in eval.
+    fn cell_training(&self) -> bool {
+        true
+    }
+    /// Forward mode changes without clearing temporal memory.
+    fn set_cell_training(&mut self, _training: bool) {}
+
     /// Optional direct path for independent batch-first sequences.
     fn batch_first(&self, _: &Tensor, _: Option<&FunctionalState<'_>>) -> Result<Option<Tensor>> {
         Ok(None)
@@ -51,6 +61,20 @@ pub trait SpikingCell: std::fmt::Debug {
             "cell requires a full temporal sequence".into(),
         ))
     }
+    /// Continue a time-major stream. Restore the original memory on a failed frame.
+    fn stream_sequence(&self, input: &Tensor) -> Result<Tensor> {
+        let memory = self
+            .stream_memory()
+            .ok_or_else(|| Error::InvalidArgument("cell does not expose stream memory".into()))?;
+        let saved = memory.memory_slots()?;
+        let result = super::functional::multi_step_forward(input, |x| self.stream_step(x));
+        if result.is_err() {
+            for slot in saved {
+                slot.restore();
+            }
+        }
+        result
+    }
     fn forward_sequence(
         &self,
         input: &Tensor,
@@ -72,7 +96,8 @@ impl Neuron {
         rate: bool,
         time_axis: usize,
     ) -> Result<Option<Tensor>> {
-        if input.ndim() < 2
+        if (self.trace.is_some() && state.is_none())
+            || input.ndim() < 2
             || input.numel() == 0
             || !matches!(input.dtype(), crate::DType::F32 | crate::DType::F64)
         {
@@ -172,6 +197,9 @@ impl SpikingCell for Neuron {
     fn stream_step(&self, x: &Tensor) -> Result<Tensor> {
         self.single_step(x)
     }
+    fn stream_sequence(&self, x: &Tensor) -> Result<Tensor> {
+        self.multi_step(x)
+    }
     fn forward_sequence(
         &self,
         input: &Tensor,
@@ -181,6 +209,13 @@ impl SpikingCell for Neuron {
             (Some(state), Some(_)) => Some(state.get("w")?),
             _ => None,
         };
+        if state.is_none()
+            && let Some(history) = &self.trace
+        {
+            let (y, v) = self.multi_step_trace(input, None)?;
+            history.replace(vec![v]);
+            return Ok(y);
+        }
         self.multi_step_with_weight(input, None, weight)
             .map(|v| v.0)
     }
@@ -196,6 +231,14 @@ impl<M: Model<N>, const N: usize> SpikingCell for StatefulNeuron<M, N> {
     fn stream_step(&self, x: &Tensor) -> Result<Tensor> {
         self.single_step(x)
     }
+    fn stream_sequence(&self, input: &Tensor) -> Result<Tensor> {
+        if M::CHANNELS > 1 && input.ndim() < 3 {
+            return Err(Error::InvalidShape(
+                "spiking layer needs an explicit channel axis after batch and time".into(),
+            ));
+        }
+        self.multi_step(input)
+    }
     fn forward_sequence(&self, input: &Tensor, _: Option<&FunctionalState<'_>>) -> Result<Tensor> {
         if M::CHANNELS > 1 && input.ndim() < 3 {
             return Err(Error::InvalidShape(
@@ -207,17 +250,10 @@ impl<M: Model<N>, const N: usize> SpikingCell for StatefulNeuron<M, N> {
 }
 
 impl<C: SpikingCell> SpikingLayer<C> {
-    pub fn cell(&self) -> &C {
-        &self.neuron
-    }
-
-    pub fn is_rate(&self) -> bool {
-        matches!(self.output, Output::Rate)
-    }
-
     /// Preserve the input layout `[batch, time, ...]` for the next layer.
     pub fn sequence(neuron: C) -> Self {
         Self {
+            training: neuron.cell_training(),
             neuron,
             output: Output::Sequence,
             mode: crate::nn::StepMode::BatchFirst,
@@ -227,10 +263,38 @@ impl<C: SpikingCell> SpikingLayer<C> {
     /// Return mean firing rates over time with shape `[batch, ...]`.
     pub fn rate(neuron: C) -> Self {
         Self {
+            training: neuron.cell_training(),
             neuron,
             output: Output::Rate,
             mode: crate::nn::StepMode::BatchFirst,
         }
+    }
+
+    /// Keep the membrane and its gradient history across ordinary `forward` calls.
+    /// Use `functional::detach_net` to truncate BPTT or `functional::reset_net`
+    /// to start independent streams. Functional parameter overrides stay stateless.
+    pub fn streaming(self) -> Result<SpikingLayer<C, true>> {
+        if !self.neuron.supports_single_step() || self.neuron.stream_memory().is_none() {
+            return Err(Error::InvalidArgument(
+                "streaming requires a cell with single-step support and temporal memory".into(),
+            ));
+        }
+        Ok(SpikingLayer {
+            training: self.training,
+            neuron: self.neuron,
+            output: self.output,
+            mode: self.mode,
+        })
+    }
+}
+
+impl<C: SpikingCell, const STREAM: bool> SpikingLayer<C, STREAM> {
+    pub fn cell(&self) -> &C {
+        &self.neuron
+    }
+
+    pub fn is_rate(&self) -> bool {
+        matches!(self.output, Output::Rate)
     }
 
     fn run(
@@ -254,7 +318,8 @@ impl<C: SpikingCell> SpikingLayer<C> {
                 "spiking layer expects time and batch axes".into(),
             ));
         }
-        if self.mode == StepMode::BatchFirst {
+        let carry = STREAM && state.is_none();
+        if !carry && self.mode == StepMode::BatchFirst {
             let y = match output {
                 Output::Rate => self.neuron.batch_first_rate(input, state)?,
                 Output::Sequence => self.neuron.batch_first(input, state)?,
@@ -268,12 +333,17 @@ impl<C: SpikingCell> SpikingLayer<C> {
             StepMode::TimeLast => input.movedim(&[-1], &[0])?,
             _ => input.clone(),
         };
-        if matches!(output, Output::Rate)
+        if !carry
+            && matches!(output, Output::Rate)
             && let Some(y) = self.neuron.time_major_rate(&x, state)?
         {
             return Ok(y);
         }
-        let spikes = self.neuron.forward_sequence(&x, state)?;
+        let spikes = if carry {
+            self.neuron.stream_sequence(&x)?
+        } else {
+            self.neuron.forward_sequence(&x, state)?
+        };
         match output {
             Output::Sequence => match self.mode {
                 StepMode::BatchFirst => spikes.transpose(0, 1),
@@ -285,7 +355,19 @@ impl<C: SpikingCell> SpikingLayer<C> {
     }
 }
 
-impl<C: SpikingCell> Module for SpikingLayer<C> {
+impl<C: SpikingCell, const STREAM: bool> Module for SpikingLayer<C, STREAM> {
+    fn is_training(&self) -> bool {
+        self.training
+    }
+    fn train(&mut self) {
+        self.training = true;
+        self.neuron.set_cell_training(true);
+    }
+    fn eval(&mut self) {
+        self.training = false;
+        self.neuron.set_cell_training(false);
+    }
+
     fn try_forward_mean(&self, input: &Tensor, axis: isize) -> Option<Result<Tensor>> {
         use crate::nn::StepMode;
         if self.is_rate() || input.ndim() < 2 {
@@ -344,6 +426,6 @@ impl<C: SpikingCell> Module for SpikingLayer<C> {
     }
 
     fn reusable_inference_replica(&self) -> bool {
-        self.mode != crate::nn::StepMode::Single
+        !STREAM && self.mode != crate::nn::StepMode::Single
     }
 }

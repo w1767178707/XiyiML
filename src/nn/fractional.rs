@@ -4,7 +4,7 @@ use crate::{
     DType, Error, Result, Tensor,
     random::{Rng, RngState},
 };
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 fn invalid(message: &str) -> Error {
     Error::InvalidArgument(message.into())
@@ -67,7 +67,6 @@ struct Geometry<const D: usize> {
     output: [usize; D],
     output_shape: Vec<usize>,
     input_plane: usize,
-    output_plane: usize,
     output_elements: usize,
     kernel_elements: usize,
 }
@@ -95,13 +94,13 @@ fn geometry<const D: usize>(
     let output = output.dimensions(&spatial, kernel)?;
     let mut output_shape = shape[..offset + 1].to_vec();
     output_shape.extend(output);
+    checked_elements(&output)?;
     Ok(Geometry {
         batch,
         channels,
         spatial,
         output,
         input_plane: checked_elements(&spatial)?,
-        output_plane: checked_elements(&output)?,
         output_elements: checked_elements(&output_shape)?,
         kernel_elements: checked_elements(kernel)?,
         output_shape,
@@ -151,14 +150,6 @@ fn intervals(
     }
     Ok(sequence)
 }
-fn coordinates<const D: usize>(mut value: usize, shape: &[usize; D]) -> [usize; D] {
-    let mut point = [0; D];
-    for i in (0..D).rev() {
-        point[i] = value % shape[i];
-        value /= shape[i];
-    }
-    point
-}
 fn compute<const D: usize>(
     input: &Tensor,
     kernel: [usize; D],
@@ -200,48 +191,39 @@ fn compute<const D: usize>(
                 "fractional pooling exceeds 100M window comparisons",
             ));
         }
-        let values = input.data();
-        for plane in 0..g.batch * g.channels {
-            let mut starts = Vec::with_capacity(D);
-            for axis in 0..D {
-                // Native 2D stores random samples W,H; native 3D stores T,H,W.
-                let sample_axis = if D == 2 { 1 - axis } else { axis };
-                starts.push(intervals(
-                    sample_values[plane * D + sample_axis],
-                    g.spatial[axis],
-                    g.output[axis],
-                    kernel[axis],
-                    input.dtype(),
-                )?);
-            }
-            for out in 0..g.output_plane {
-                let point = coordinates(out, &g.output);
-                let mut maximum = f64::NEG_INFINITY;
-                let mut selected_index = 0;
-                for window in 0..g.kernel_elements {
-                    let k = coordinates(window, &kernel);
-                    let mut local = 0;
-                    for axis in 0..D {
-                        local = local * g.spatial[axis] + starts[axis][point[axis]] + k[axis];
-                    }
-                    let value = values[plane * g.input_plane + local];
-                    // First equal maximum, last NaN, matching CPU native.
-                    if window == 0 || value > maximum || value.is_nan() {
-                        maximum = value;
-                        selected_index = local;
-                    }
-                }
-                selected.push(plane * g.input_plane + selected_index);
-                indices.push(selected_index as i64);
-            }
+        let mut dims = [1; 3];
+        dims[3 - D..].copy_from_slice(&g.spatial);
+        let mut bounds: [Vec<std::ops::Range<usize>>; 3] = std::array::from_fn(|_| Vec::new());
+        if D == 2 {
+            bounds[0].push(0..1);
         }
+        let mut visit = |values: &[f64]| -> Result<()> {
+            for plane in 0..g.batch * g.channels {
+                for axis in 0..D {
+                    let sample_axis = if D == 2 { 1 - axis } else { axis };
+                    let starts = intervals(
+                        sample_values[plane * D + sample_axis],
+                        g.spatial[axis],
+                        g.output[axis],
+                        kernel[axis],
+                        input.dtype(),
+                    )?;
+                    let bins = &mut bounds[3 - D + axis];
+                    bins.clear();
+                    bins.extend(starts.into_iter().map(|start| start..start + kernel[axis]));
+                }
+                let first = selected.len();
+                let base = plane * g.input_plane;
+                super::spatial::max_plane(values, dims, &bounds, base, &mut selected);
+                indices.extend(selected[first..].iter().map(|&j| (j - base) as i64));
+            }
+            Ok(())
+        };
+        input.with_f64_data(&mut visit)?;
     }
     // The selected indices are discrete metadata. Reusing gather gives exact
     // fixed-selection adjoints and higher-order composition without custom VJPs.
-    let values = input
-        .flatten()?
-        .index_select(0, &selected)?
-        .reshape(&g.output_shape)?;
+    let values = input.take_map(selected, g.output_shape.clone())?;
     Ok((values, Tensor::from_i64(indices, g.output_shape)?))
 }
 
@@ -270,7 +252,7 @@ pub fn fractional_max_pool3d(
 struct FractionalPool<const D: usize> {
     kernel: [usize; D],
     output: FractionalPoolOutput<D>,
-    rng: RefCell<Rng>,
+    rng: Arc<Mutex<Rng>>,
     training: bool,
 }
 impl<const D: usize> FractionalPool<D> {
@@ -283,14 +265,15 @@ impl<const D: usize> FractionalPool<D> {
         Ok(Self {
             kernel,
             output,
-            rng: RefCell::new(Rng::new(seed)),
+            rng: Arc::new(Mutex::new(Rng::new(seed))),
             training: true,
         })
     }
     fn forward_with_indices(&self, input: &Tensor) -> Result<(Tensor, Tensor)> {
         let g = geometry(input, &self.kernel, self.output)?;
         let count = checked_elements(&[g.batch, g.channels, D])?;
-        let mut rng = self.rng.borrow().clone();
+        let mut current = self.rng.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rng = current.clone();
         // Avoid rounding a generated sample to 1 in the low-precision dtype.
         let below_one = match input.dtype() {
             DType::F16 => 1. - 2f64.powi(-11),
@@ -304,7 +287,7 @@ impl<const D: usize> FractionalPool<D> {
             input.dtype(),
         )?;
         let result = compute(input, self.kernel, self.output, &samples)?;
-        *self.rng.borrow_mut() = rng;
+        *current = rng;
         Ok(result)
     }
 }
@@ -331,6 +314,11 @@ macro_rules! fractional_layer {
             pub fn forward_with_indices(&self, input: &Tensor) -> Result<(Tensor, Tensor)> {
                 self.inner.forward_with_indices(input)
             }
+            /// Handle for synchronizing an independently owned accelerator.
+            #[doc(hidden)]
+            pub fn shared_rng(&self) -> Arc<Mutex<Rng>> {
+                Arc::clone(&self.inner.rng)
+            }
             pub fn kernel_size(&self) -> [usize; $d] {
                 self.inner.kernel
             }
@@ -353,11 +341,22 @@ macro_rules! fractional_layer {
                 Vec::new()
             }
             fn rng_states(&self) -> Vec<(String, RngState)> {
-                vec![("rng".into(), self.inner.rng.borrow().state_dict())]
+                vec![(
+                    "rng".into(),
+                    self.inner
+                        .rng
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .state_dict(),
+                )]
             }
             fn load_rng_states(&self, states: &[(String, RngState)]) -> Result<()> {
                 self.validate_rng_states(states)?;
-                self.inner.rng.borrow_mut().load_state_dict(&states[0].1)
+                self.inner
+                    .rng
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .load_state_dict(&states[0].1)
             }
             fn train(&mut self) {
                 self.inner.training = true;

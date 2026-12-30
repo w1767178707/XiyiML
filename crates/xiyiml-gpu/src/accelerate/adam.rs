@@ -11,8 +11,8 @@ pub(crate) use cable::{HhPlan, copy_hh_moments};
 /// stay on the GPU. Dropping the optimizer retains the updated parameters.
 #[derive(Debug)]
 pub struct AcceleratedAdam<'net, 'model> {
-    model: &'net mut Accelerated<'model>,
-    state: AdamState,
+    pub(super) model: &'net mut Accelerated<'model>,
+    pub(super) state: AdamState,
     flags: Vec<bool>,
 }
 
@@ -125,7 +125,7 @@ impl<'model> AcceleratedAdam<'_, 'model> {
         self.load_checkpoint_checked(path.as_ref(), Ok)
     }
 
-    fn load_checkpoint_checked<T>(
+    pub(crate) fn load_checkpoint_checked<T>(
         &mut self,
         path: &Path,
         check: impl FnOnce(resume::Extras) -> Result<T>,
@@ -141,7 +141,8 @@ impl<'model> AcceleratedAdam<'_, 'model> {
         self.state.set_learning_rate(lr)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
+        Gpu::check_adam_recording()?;
         if self.flags != self.model.trainable_flags() {
             return Err(invalid(
                 "trainable parameters changed. Recreate the Adam optimizer",

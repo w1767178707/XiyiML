@@ -35,6 +35,36 @@ pub fn affine_k_bit_quantize(x: &Tensor, bits: u8, w: &Tensor, b: &Tensor) -> Re
     w.mul(&k_bit_quantize(x, bits)?)?.add(b)
 }
 
+/// Parameter-free quantizers with straight-through gradients. These use the
+/// same derivatives in CPU modules and accelerated F32 graphs.
+#[derive(Debug, Clone, Copy)]
+pub enum Quantizer {
+    Round,
+    Ceil,
+    Floor,
+    Step(f64),
+    KBit(u8),
+    Clamp { min: f64, max: f64 },
+}
+impl Module for Quantizer {
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        match *self {
+            Self::Round => round(x),
+            Self::Ceil => ceil(x),
+            Self::Floor => floor(x),
+            Self::Step(step) => step_quantize(x, step),
+            Self::KBit(bits) => k_bit_quantize(x, bits),
+            Self::Clamp { min, max } => clamp(x, min, max),
+        }
+    }
+    fn forward_with_state(&self, x: &Tensor, _: &FunctionalState<'_>) -> Result<Tensor> {
+        self.forward(x)
+    }
+    fn parameters(&self) -> Vec<Tensor> {
+        vec![]
+    }
+}
+
 #[derive(Debug)]
 pub struct AffineKBit {
     pub weight: Tensor,

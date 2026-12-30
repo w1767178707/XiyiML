@@ -18,45 +18,66 @@ fn offset(lane:u32,t:u32) -> u32 {
     return ((lane/p.stride)*p.steps+t)*p.stride+lane%p.stride;
 }
 
+// Synapse and NeuNorm use rows for boundary flags and param_count for
+// the number of boundary words before the per-lane parameter gradients.
+fn previous(lane:u32) -> f32 {
+    if (p.rows & 2u)!=0u {return b[lane];}
+    return 0.0;
+}
+fn save_state(lane:u32,t:u32,v:f32) {
+    if (p.rows & 8u)!=0u {partial[t*p.count+lane]=v;}
+    else if (p.rows & 1u)!=0u && t+1u==p.steps {partial[lane]=v;}
+}
+fn state_seed(lane:u32,t:u32) -> f32 {
+    if (p.rows & 4u)!=0u {
+        if (p.rows & 8u)!=0u {return partial[t*p.count+lane];}
+        if t+1u==p.steps {return partial[lane];}
+    }
+    return 0.0;
+}
 fn synapse(lane:u32) {
     var r=p.value;
     if p.learn!=0u { r=1.0/(1.0+exp(-w[0])); }
-    var v=0.0;
+    var v=previous(lane);
     if p.stage==0u {
         for(var t=0u;t<p.steps;t++) {
             let i=offset(lane,t);
             v=v-(1.0-x[i])*v*r+x[i];
             dst[i]=v;
+            save_state(lane,t,v);
         }
         return;
     }
     var dr=0.0;
+    v=0.0;
     for(var t=p.steps;t>0u;t--) {
         let i=offset(lane,t-1u);
-        var prev=0.0;
+        var prev=previous(lane);
         if t>1u { prev=y[i-p.stride]; }
         let gate=1.0-x[i];
-        let dv=seed[i]+v;
+        let dv=seed[i]+v+state_seed(lane,t-1u);
         dst[i]=dv+dv*r*prev;
         dr-=dv*(gate*prev);
         v=dv-dv*r*gate;
     }
-    if p.learn!=0u { partial[lane]=dr*r*(1.0-r); }
+    if (p.rows & 1u)!=0u { partial[lane]=v; }
+    if p.learn!=0u { partial[p.param_count+lane]=dr*r*(1.0-r); }
 }
 
 fn norm(lane:u32) {
     let base=(lane/p.area)*p.channels*p.area+lane%p.area;
     let pixel=lane%p.area;
     let channel_step=select(p.area,0u,p.shared_w==1u);
-    var v=0.0;
+    var v=previous(lane);
     for(var t=0u;t<p.steps;t++) {
         var sum=0.0;
         for(var c=0u;c<p.channels;c++) { sum+=x[offset(base+c*p.area,t)]; }
         v=v*p.value+sum*p.factor;
         if p.stage==0u {
+            save_state(lane,t,v);
             for(var c=0u;c<p.channels;c++) {
                 let i=offset(base+c*p.area,t);
-                dst[i]=x[i]-v*w[pixel+c*channel_step];
+                dst[i]=select(x[i],0.0,p.learn!=0u)-v*w[pixel+c*channel_step];
             }
         } else {
             // Reuse the first channel of dx for the forward trace before its reverse visit.
@@ -67,21 +88,22 @@ fn norm(lane:u32) {
     var carry=0.0;
     for(var t=p.steps;t>0u;t--) {
         let trace=dst[offset(base,t-1u)];
-        var dv=carry;
+        var dv=carry+state_seed(lane,t-1u);
         for(var c=0u;c<p.channels;c++) {
             let f=c*p.area;
             let dy=seed[offset(base+f,t-1u)];
             dv-=dy*w[pixel+c*channel_step];
-            let j=base+f;
+            let j=p.param_count+base+f;
             if t==p.steps { partial[j]=0.0; }
             partial[j]-=dy*trace;
         }
         for(var c=0u;c<p.channels;c++) {
             let i=offset(base+c*p.area,t-1u);
-            dst[i]=seed[i]+dv*p.factor;
+            dst[i]=select(seed[i],0.0,p.learn!=0u)+dv*p.factor;
         }
         carry=dv*p.value;
     }
+    if (p.rows & 1u)!=0u { partial[lane]=carry; }
 }
 
 fn mask(r:u32,c:u32)->f32 {
@@ -109,14 +131,16 @@ fn project(i:u32) {
         for(var lag=0u;lag<min(p.window,t+1u);lag++) {
             sum+=x[i-lag*p.stride]*w[p.window-1u-lag];
         }
-        sum+=b[0];
+        if p.learn==0u {sum+=b[0];}
     } else {
         for(var c=0u;c<p.steps;c++) {
             sum+=x[base+c*p.stride]*(w[t*p.rows+c]*mask(t,c));
         }
-        sum+=b[t];
+        if p.learn==0u {sum+=b[t];}
     }
-    if p.stage==0u {
+    if p.stage==3u {
+        dst[i]=sum;
+    } else if p.stage==0u {
         dst[i]=select(0.0,1.0,sum>=0.0);
     } else {
         var dy=0.0;
@@ -153,6 +177,26 @@ fn temporal(@builtin(global_invocation_id) gid:vec3u) {
                 var v=0.0;
                 if group<groups { v=seed[(i/p.width)*groups+group]/f32(p.window); }
                 dst[i]=v;
+            }
+        }
+        // Rolling delay lines. x is [history + steps, ..frame]. Each
+        // reverse lane sums its own overlapping windows without atomics.
+        case 6u: {
+            let row=i/p.width;
+            if p.stage==0u {
+                let t=row/p.window;
+                dst[i]=x[(t+1u+row%p.window)*p.width+i%p.width];
+            } else {
+                var g=x[i];
+                if p.rows==0u {
+                    if row>=p.steps {g+=seed[i-p.steps*p.width];}
+                } else {
+                    let begin=max(row,p.window)-p.window;
+                    for(var t=begin;t<min(row,p.steps);t++){
+                        g+=seed[(t*p.window+row-t-1u)*p.width+i%p.width];
+                    }
+                }
+                dst[i]=g;
             }
         }
         case 2u: { synapse(i); }

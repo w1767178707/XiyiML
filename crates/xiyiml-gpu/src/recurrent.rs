@@ -1,6 +1,11 @@
 use super::*;
+use crate::accelerate::dropout::Distribution;
 mod packed;
-pub use packed::GpuPackedSequence;
+mod precision;
+use crate::cable::CableTensor;
+pub use packed::{GpuPackedSequence, GpuPackedSequence64};
+pub(super) use precision::F32_SOURCE;
+pub(crate) use precision::RecurrentOps;
 use std::any::Any;
 use xiyiml::{
     DType,
@@ -8,7 +13,7 @@ use xiyiml::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Tanh,
     Relu,
     Gru,
@@ -22,7 +27,7 @@ impl Kind {
             nn::RnnNonlinearity::Relu => Self::Relu,
         }
     }
-    fn gates(self) -> usize {
+    pub(crate) fn gates(self) -> usize {
         match self {
             Self::Gru => 3,
             Self::Lstm => 4,
@@ -40,68 +45,175 @@ impl Kind {
 
 /// A device snapshot of a dense Elman, GRU or LSTM cell or sequence.
 #[derive(Clone, Debug)]
-pub struct GpuRecurrent {
+pub struct DeviceRecurrent<T> {
     gpu: Gpu,
-    config: RecurrentConfig,
-    kind: Kind,
-    bias: bool,
+    pub(super) config: RecurrentConfig,
+    pub(super) kind: Kind,
+    pub(super) bias: bool,
     cell: bool,
-    params: Vec<GpuTensor>,
+    params: Vec<T>,
+    dropout_stream: Option<Buffer>,
+    dropout_active: bool,
 }
 
 /// Sequence states use [layers * directions, batch, width]. A cell omits
 /// the first axis and unbatched inputs omit the batch axis.
 #[derive(Clone, Debug)]
-pub struct RecurrentState {
-    pub hidden: GpuTensor,
-    pub cell: Option<GpuTensor>,
+pub struct RecurrentState<T = GpuTensor> {
+    pub hidden: T,
+    pub cell: Option<T>,
 }
 
 #[derive(Debug)]
-pub struct RecurrentVjp {
-    pub output: GpuTensor,
-    pub state: RecurrentState,
-    pub grad_input: GpuTensor,
-    pub grad_initial: RecurrentState,
+pub struct RecurrentVjp<T = GpuTensor> {
+    pub output: T,
+    pub state: RecurrentState<T>,
+    pub grad_input: T,
+    pub grad_initial: RecurrentState<T>,
     /// Aligned to the source module's parameters(), including frozen parameters.
-    pub grad_parameters: Vec<GpuTensor>,
+    pub grad_parameters: Vec<T>,
 }
 
-struct Shape {
+/// Single-precision recurrent snapshot with dense and packed sequence support.
+pub type GpuRecurrent = DeviceRecurrent<GpuTensor>;
+/// Dynamic F64 recurrent snapshot. Upload the parameters once, then vary batch
+/// size, time and the packed schedule across calls. Only valid rows enter the GPU.
+/// The explicit VJP returns gradients for the input, initial state and weights.
+///
+/// ```no_run
+/// # use xiyiml::{Result, nn::{Gru, PackedSequence}};
+/// # use xiyiml_gpu::{Gpu, GpuRecurrent64, GpuTensor64};
+/// # fn run(gpu:&Gpu, layer:&Gru, x:&PackedSequence, dy:&GpuTensor64)->Result<()> {
+/// let op = GpuRecurrent64::from_cpu(gpu, layer)?;
+/// let rows = gpu.upload_packed_f64(x)?;
+/// let gradients = op.vjp_packed(&rows, None, dy, None)?;
+/// let dx = rows.with_data(gradients.grad_input)?;
+/// # Ok(())
+/// # }
+/// ```
+pub type GpuRecurrent64 = DeviceRecurrent<GpuTensor64>;
+/// Hidden and optional cell state on a double-precision device.
+pub type RecurrentState64 = RecurrentState<GpuTensor64>;
+/// Double-precision output, state and gradients from a recurrent pass.
+pub type RecurrentVjp64 = RecurrentVjp<GpuTensor64>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct Spec {
+    pub config: RecurrentConfig,
+    pub kind: Kind,
+    pub cell: bool,
+    pub bias: bool,
+}
+
+/// An ordinary graph only needs the zero-state input and parameter pullback.
+/// Keep the exact weights and inter-layer masks used by this execution.
+pub(crate) struct Trace64 {
+    op: GpuRecurrent64,
+    tape: Vec<Tape<GpuTensor64>>,
+}
+impl Trace64 {
+    pub(crate) fn backward(
+        &self,
+        x: &GpuTensor64,
+        dy: &GpuTensor64,
+    ) -> Result<(GpuTensor64, Vec<GpuTensor64>)> {
+        let shape = self.op.layout(x)?;
+        let (dx, dw, _) = self.op.backward(&shape, x, dy, None, &self.tape)?;
+        Ok((dx, dw))
+    }
+}
+impl GpuRecurrent64 {
+    pub(crate) fn scan_graph(
+        x: &GpuTensor64,
+        spec: &Spec,
+        params: &[GpuTensor64],
+        stream: Option<&Buffer>,
+        training: bool,
+    ) -> Result<(GpuTensor64, Option<Trace64>)> {
+        let op = Self {
+            gpu: x.gpu().clone(),
+            config: spec.config.clone(),
+            kind: spec.kind,
+            cell: spec.cell,
+            bias: spec.bias,
+            params: params.to_vec(),
+            dropout_stream: stream.cloned(),
+            dropout_active: stream.is_some(),
+        };
+        let shape = op.layout(x)?;
+        let pass = op.pass(x, &shape, None, training)?;
+        let trace = training.then_some(Trace64 {
+            op,
+            tape: pass.tape,
+        });
+        Ok((pass.output, trace))
+    }
+}
+
+pub(crate) fn dimensions(
+    config: &RecurrentConfig,
+    kind: Kind,
+    cell: bool,
+    shape: &[usize],
+) -> Result<(usize, usize, bool)> {
+    let (b, t, unbatched) = match shape {
+        [_] if cell => (1, 1, true),
+        &[n, _] if cell => (n, 1, false),
+        &[n, _] => (1, n, true),
+        [_, _, _] if cell && kind == Kind::Gru => {
+            return Err(invalid("GRUCell expects [I] or [B,I]"));
+        }
+        &[m, n, _] if config.batch_first => (m, n, false),
+        &[m, n, _] => (n, m, false),
+        _ => return Err(invalid("recurrent input rank mismatch")),
+    };
+    if b == 0 || t == 0 || shape.last() != Some(&config.input_size) {
+        return Err(invalid("invalid recurrent batch, time or feature width"));
+    }
+
+    Ok((b, t, unbatched))
+}
+
+pub(super) struct Shape {
     schedule: Option<Buffer>,
-    rows: usize,
-    batch: usize,
-    time: usize,
-    output: Vec<usize>,
+    pub(super) rows: usize,
+    pub(super) batch: usize,
+    pub(super) time: usize,
+    pub(super) output: Vec<usize>,
     hidden: Vec<usize>,
     memory: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
-struct Tape {
-    input: GpuTensor,
-    history: GpuTensor,
-    gates: GpuTensor,
+struct Tape<T: RecurrentOps = GpuTensor> {
+    input: T,
+    input_seed: Option<T::Mask>,
+    history: T,
+    gates: T,
     cfg: [u32; 12],
 }
 
-struct Pass {
-    output: GpuTensor,
-    state: Vec<GpuTensor>,
-    tape: Vec<Tape>,
+struct Pass<T: RecurrentOps> {
+    output: T,
+    state: Vec<T>,
+    tape: Vec<Tape<T>>,
 }
 
 type Saved = std::cell::RefCell<Vec<(Buffer, Vec<Tape>)>>;
 
 #[derive(Debug, Clone)]
-pub(super) struct Layer {
+pub(super) struct Layer<'a> {
     pub op: GpuRecurrent,
+    pub source: &'a dyn Module,
     saved: Option<Saved>,
 }
 
-impl Layer {
-    pub(super) fn new(op: GpuRecurrent) -> Self {
-        Self { op, saved: None }
+impl Layer<'_> {
+    pub(super) fn set_training(&mut self, training: bool) {
+        self.op.dropout_active = training;
+        if let Some(saved) = &mut self.saved {
+            saved.get_mut().clear();
+        }
     }
 
     pub(super) fn capture(&mut self, enabled: bool) {
@@ -143,7 +255,7 @@ impl Layer {
     }
 }
 
-fn append(dst: &mut Option<GpuTensor>, item: GpuTensor, axis: usize) -> Result<()> {
+fn append<T: RecurrentOps>(dst: &mut Option<T>, item: T, axis: usize) -> Result<()> {
     *dst = Some(match dst.take() {
         None => item,
         Some(old) => old.concat(&item, axis)?,
@@ -152,13 +264,9 @@ fn append(dst: &mut Option<GpuTensor>, item: GpuTensor, axis: usize) -> Result<(
 }
 
 impl GpuRecurrent {
-    pub fn from_cpu<M: Module + 'static>(gpu: &Gpu, layer: &M) -> Result<Self> {
-        Self::layer(gpu, layer)?.ok_or_else(|| {
-            invalid("expected a dense RNN, GRU or LSTM without active interlayer dropout")
-        })
-    }
-
-    pub(super) fn layer(gpu: &Gpu, layer: &dyn Any) -> Result<Option<Self>> {
+    pub(crate) fn descriptor(
+        layer: &dyn Any,
+    ) -> Option<(&dyn Module, RecurrentConfig, Kind, bool)> {
         let (source, config, kind, cell): (&dyn Module, _, _, _) =
             if let Some(m) = layer.downcast_ref::<nn::Rnn>() {
                 (m, m.config().clone(), Kind::rnn(m.options()), false)
@@ -180,19 +288,22 @@ impl GpuRecurrent {
                     Kind::Gru,
                     true,
                 )
-            } else if let Some(m) = layer.downcast_ref::<nn::LstmCell>() {
+            } else {
+                let m = layer.downcast_ref::<nn::LstmCell>()?;
                 let mut cfg = RecurrentConfig::new(m.input.in_features(), m.hidden_size());
                 if m.output_size() != m.hidden_size() {
                     cfg.proj_size = m.output_size();
                 }
                 (m, cfg, Kind::Lstm, true)
-            } else {
-                return Ok(None);
             };
-        if source.is_training() && config.num_layers > 1 && config.dropout > 0. {
-            return Ok(None);
-        }
-        let parameters = source.parameters();
+        Some((source, config, kind, cell))
+    }
+    pub(crate) fn validate_parameters(
+        parameters: &[Tensor],
+        config: &RecurrentConfig,
+        kind: Kind,
+        dtype: DType,
+    ) -> Result<bool> {
         let dirs = 1 + usize::from(config.bidirectional);
         let projected = config.proj_size > 0;
         let count = parameters.len() / (config.num_layers * dirs);
@@ -225,41 +336,128 @@ impl GpuRecurrent {
         if parameters.len() != shapes.len()
             || parameters.iter().zip(shapes).any(|(p, shape)| {
                 p.shape() != shape
-                    || p.dtype() != DType::F32
+                    || p.dtype() != dtype
                     || !p
-                        .cpu_read(|v| v.iter().all(|a| a.is_finite()), |_| false)
+                        .cpu_read(
+                            |v| v.iter().all(|a| a.is_finite()),
+                            |v| v.iter().all(|a| a.is_finite()),
+                        )
                         .unwrap_or(false)
             })
         {
             return Err(invalid(
-                "invalid recurrent parameters: expected finite F32 input and recurrent gate maps",
+                "invalid recurrent parameters: expected finite input and recurrent gate maps",
             ));
         }
+        Ok(bias)
+    }
+    pub(super) fn layer<'a>(gpu: &Gpu, layer: &'a dyn Any) -> Result<Option<Layer<'a>>> {
+        let Some((source, config, kind, cell)) = Self::descriptor(layer) else {
+            return Ok(None);
+        };
+        let op = Self::snapshot(gpu, source, config, kind, cell, true)?;
+        Ok(Some(Layer {
+            op,
+            source,
+            saved: None,
+        }))
+    }
+}
+
+impl<T: RecurrentOps> DeviceRecurrent<T> {
+    pub fn from_cpu<M: Module + 'static>(gpu: &Gpu, layer: &M) -> Result<Self> {
+        let (source, config, kind, cell) = GpuRecurrent::descriptor(layer)
+            .ok_or_else(|| invalid("expected a dense RNN, GRU or LSTM"))?;
+        Self::snapshot(gpu, source, config, kind, cell, false)
+    }
+
+    fn snapshot(
+        gpu: &Gpu,
+        source: &dyn Module,
+        config: RecurrentConfig,
+        kind: Kind,
+        cell: bool,
+        switchable: bool,
+    ) -> Result<Self> {
+        // Only a bound model can be switched back to training after an eval bind.
+        let dropout_stream =
+            ((switchable || source.is_training()) && config.num_layers > 1 && config.dropout > 0.)
+                .then(|| gpu.rng_stream(source))
+                .transpose()?;
+        let parameters = source.parameters();
+        let bias = GpuRecurrent::validate_parameters(
+            &parameters,
+            &config,
+            kind,
+            if T::DOUBLE { DType::F64 } else { DType::F32 },
+        )?;
         let params = parameters
             .iter()
-            .map(|p| gpu.upload(p))
+            .map(|p| T::upload(gpu, p))
             .collect::<Result<_>>()?;
-        Ok(Some(Self {
+        Ok(Self {
             gpu: gpu.clone(),
             config,
             kind,
             bias,
             cell,
             params,
-        }))
+            dropout_stream,
+            dropout_active: source.is_training(),
+        })
+    }
+    /// Copy the inter-layer dropout stream back to the source module.
+    pub fn sync_rng(&self, source: &dyn Module) -> Result<()> {
+        if let Some(stream) = &self.dropout_stream {
+            self.gpu.sync_rng_stream(source, stream)?;
+        }
+        Ok(())
+    }
+}
+impl GpuRecurrent {
+    pub(super) fn checkpoint_stream(&self) -> Option<(&Buffer, String)> {
+        self.dropout_stream.as_ref().map(|stream| {
+            (
+                stream,
+                format!("recurrent/{:?}/{:?}", self.kind, self.config),
+            )
+        })
     }
 
-    pub fn parameters(&self) -> &[GpuTensor] {
+    pub(super) fn interlayer_slope(&self, s: &Shape) -> Result<Option<GpuTensor>> {
+        if !self.dropout_active || self.dropout_stream.is_none() {
+            return Ok(None);
+        }
+        let ones = self
+            .gpu
+            .allocate(&[s.rows, self.dirs() * self.width()])?
+            .affine(0., 1.)?;
+        self.interlayer(ones, s, &mut None, false).map(Some)
+    }
+}
+impl<T: RecurrentOps> DeviceRecurrent<T> {
+    fn interlayer(&self, x: T, s: &Shape, seed: &mut Option<T::Mask>, reverse: bool) -> Result<T> {
+        if !self.dropout_active {
+            return Ok(x);
+        }
+        let Some(stream) = &self.dropout_stream else {
+            return Ok(x);
+        };
+        let batch = (!self.config.batch_first && s.schedule.is_none()).then_some(s.batch);
+        x.mask(self.config.dropout, batch, stream, seed, reverse)
+    }
+
+    pub fn parameters(&self) -> &[T] {
         &self.params
     }
 
-    fn dirs(&self) -> usize {
+    pub(super) fn dirs(&self) -> usize {
         1 + usize::from(self.config.bidirectional)
     }
     fn cells(&self) -> usize {
         self.dirs() * self.config.num_layers
     }
-    fn width(&self) -> usize {
+    pub(super) fn width(&self) -> usize {
         if self.config.proj_size > 0 {
             self.config.proj_size
         } else {
@@ -273,28 +471,18 @@ impl GpuRecurrent {
             0
         }
     }
-    fn weights(&self, idx: usize) -> &[GpuTensor] {
+    fn weights(&self, idx: usize) -> &[T] {
         let n = self.params.len() / self.cells();
         &self.params[idx * n..(idx + 1) * n]
     }
 
-    fn layout(&self, x: &GpuTensor) -> Result<Shape> {
-        self.gpu.check(x)?;
-        let (b, t, unbatched) = match x.shape() {
-            [_] if self.cell => (1, 1, true),
-            &[n, _] if self.cell => (n, 1, false),
-            &[n, _] => (1, n, true),
-            [_, _, _] if self.cell && self.kind == Kind::Gru => {
-                return Err(invalid("GRUCell expects [I] or [B,I]"));
-            }
-            &[m, n, _] if self.config.batch_first => (m, n, false),
-            &[m, n, _] => (n, m, false),
-            _ => return Err(invalid("recurrent input rank mismatch")),
-        };
-        if x.shape.last() != Some(&self.config.input_size) {
-            return Err(invalid("recurrent input feature width mismatch"));
+    pub(super) fn layout(&self, x: &T) -> Result<Shape> {
+        x.check(&self.gpu)?;
+        if x.token_info().is_some() {
+            return Err(invalid("expected floating recurrent input"));
         }
-        let mut output = x.shape.clone();
+        let (b, t, unbatched) = dimensions(&self.config, self.kind, self.cell, x.shape())?;
+        let mut output = x.shape().to_vec();
         *output.last_mut().unwrap() = self.dirs() * self.width();
         let state = |width| {
             let mut s = Vec::new();
@@ -318,77 +506,87 @@ impl GpuRecurrent {
         })
     }
 
-    fn seed(&self, s: &Shape, initial: Option<&RecurrentState>) -> Result<Option<GpuTensor>> {
+    fn seed(&self, s: &Shape, initial: Option<&RecurrentState<T>>) -> Result<Option<T>> {
         let Some(state) = initial else {
             return Ok(None);
         };
-        self.gpu.check(&state.hidden)?;
-        if state.hidden.shape != s.hidden
-            || state.cell.as_ref().map(GpuTensor::shape) != s.memory.as_deref()
+        state.hidden.check(&self.gpu)?;
+        if state.hidden.token_info().is_some()
+            || state
+                .cell
+                .as_ref()
+                .is_some_and(|v| v.token_info().is_some())
+            || state.hidden.shape() != s.hidden
+            || state.cell.as_ref().map(T::shape) != s.memory.as_deref()
         {
             return Err(invalid("recurrent state layout mismatch"));
         }
         let rows = s.batch * self.cells();
-        let h = state.hidden.reshape(&[rows, self.width()])?;
+        let h = state.hidden.view(&[rows, self.width()])?;
         if let Some(c) = &state.cell {
-            self.gpu.check(c)?;
-            Ok(Some(h.concat(&c.reshape(&[rows, self.memory()])?, 1)?))
+            c.check(&self.gpu)?;
+            Ok(Some(h.concat(&c.view(&[rows, self.memory()])?, 1)?))
         } else {
             Ok(Some(h))
         }
     }
 
-    fn scratch(&self, s: &Shape, seed: Option<&GpuTensor>, idx: usize) -> Result<GpuTensor> {
+    fn scratch(&self, s: &Shape, seed: Option<&T>, idx: usize) -> Result<T> {
         let count = s.batch * (self.width() + self.memory());
+        let bytes = if T::DOUBLE { 8 } else { 4 };
         let value = if let Some(table) = &s.schedule {
-            let value = self.gpu.allocate(&[count + table.size() as usize / 4])?;
+            let value = T::allocate(&self.gpu, &[count + table.size() as usize / bytes])?;
             self.gpu.record(|enc| {
-                enc.copy_buffer_to_buffer(table, 0, &value.buffer, count as u64 * 4, table.size());
+                enc.copy_buffer_to_buffer(
+                    table,
+                    0,
+                    value.buffer(),
+                    (count * bytes) as u64,
+                    table.size(),
+                );
                 Ok(())
             })?;
             value
         } else {
-            self.gpu
-                .allocate(&[s.batch, self.width() + self.memory()])?
+            T::allocate(&self.gpu, &[s.batch, self.width() + self.memory()])?
         };
         if let Some(src) = seed {
-            let n = count as u64 * 4;
+            let n = (count * bytes) as u64;
             self.gpu.record(|enc| {
-                enc.copy_buffer_to_buffer(&src.buffer, idx as u64 * n, &value.buffer, 0, n);
+                enc.copy_buffer_to_buffer(src.buffer(), idx as u64 * n, value.buffer(), 0, n);
                 Ok(())
             })?;
         }
         Ok(value)
     }
 
-    fn unpack(&self, s: &Shape, mut states: Vec<GpuTensor>) -> Result<RecurrentState> {
+    fn unpack(&self, s: &Shape, mut states: Vec<T>) -> Result<RecurrentState<T>> {
         let packed = if states.len() == 1 && s.schedule.is_none() {
             states.pop().unwrap()
         } else {
-            let all = self
-                .gpu
-                .allocate(&[self.cells() * s.batch, self.width() + self.memory()])?;
+            let all = T::allocate(
+                &self.gpu,
+                &[self.cells() * s.batch, self.width() + self.memory()],
+            )?;
             self.gpu.record(|enc| {
                 for (i, value) in states.iter().enumerate() {
-                    let n = all.buffer.size() / self.cells() as u64;
-                    enc.copy_buffer_to_buffer(&value.buffer, 0, &all.buffer, i as u64 * n, n);
+                    let n = all.buffer().size() / self.cells() as u64;
+                    enc.copy_buffer_to_buffer(value.buffer(), 0, all.buffer(), i as u64 * n, n);
                 }
                 Ok(())
             })?;
             all
         };
         if let Some(shape) = s.memory.as_deref() {
-            let hidden = packed.narrow(1, 0, self.width())?.reshape(&s.hidden)?;
-            let cell = packed
-                .narrow(1, self.width(), self.memory())?
-                .reshape(shape)?;
+            let hidden = packed.narrow(1, 0, self.width())?.view(&s.hidden)?;
+            let cell = packed.narrow(1, self.width(), self.memory())?.view(shape)?;
             Ok(RecurrentState {
                 hidden,
                 cell: Some(cell),
             })
         } else {
             Ok(RecurrentState {
-                hidden: packed.reshape(&s.hidden)?,
+                hidden: packed.view(&s.hidden)?,
                 cell: None,
             })
         }
@@ -396,11 +594,11 @@ impl GpuRecurrent {
 
     fn pass(
         &self,
-        x: &GpuTensor,
+        x: &T,
         s: &Shape,
-        initial: Option<&RecurrentState>,
+        initial: Option<&RecurrentState<T>>,
         save: bool,
-    ) -> Result<Pass> {
+    ) -> Result<Pass<T>> {
         let gpu = &self.gpu;
         let h = self.config.hidden_size;
         let o = self.width();
@@ -408,29 +606,33 @@ impl GpuRecurrent {
         let rows = s.rows;
         let projected = self.config.proj_size != 0;
         let seed = self.seed(s, initial)?;
-        let mut features = x.reshape(&[rows, self.config.input_size])?;
+        let mut features = x.view(&[rows, self.config.input_size])?;
         let mut state = Vec::new();
         let mut tape = Vec::new();
         for layer in 0..self.config.num_layers {
+            let mut input_seed = None;
+            if layer > 0 {
+                features = self.interlayer(features, s, &mut input_seed, false)?;
+            }
             let mut both = None;
             for d in 0..self.dirs() {
                 let idx = layer * self.dirs() + d;
                 let w = self.weights(idx);
                 let wh = 1 + usize::from(self.bias);
-                let input = features.linear(&w[0], self.bias.then(|| &w[1]))?;
+                let input = features.project(&w[0], self.bias.then(|| &w[1]))?;
                 let carry = self.scratch(s, seed.as_ref(), idx)?;
-                let y = gpu.allocate(&[rows, o])?;
+                let y = T::allocate(gpu, &[rows, o])?;
                 let previous = if save {
-                    gpu.allocate(&[rows, o])?
+                    T::allocate(gpu, &[rows, o])?
                 } else {
-                    gpu.allocate(&[1])?
+                    T::allocate(gpu, &[1])?
                 };
                 let gates = if save {
-                    gpu.allocate(&[rows, h * self.kind.saved()])?
+                    T::allocate(gpu, &[rows, h * self.kind.saved()])?
                 } else if projected {
-                    gpu.allocate(&[s.batch, h])?
+                    T::allocate(gpu, &[s.batch, h])?
                 } else {
-                    gpu.allocate(&[1])?
+                    T::allocate(gpu, &[1])?
                 };
                 // Transpose on-device once per pass so in-place optimizer updates
                 // also reach cached dispatches. BPTT reads the original layout.
@@ -458,25 +660,25 @@ impl GpuRecurrent {
                 gpu.record(|enc| {
                     gpu.dispatch(
                         enc,
-                        &gpu.0.recurrent[s.schedule.is_some() as usize][0],
+                        &precision::kernels(gpu, s.schedule.is_some(), T::DOUBLE)?[0],
                         &cfg,
                         &[
-                            &input.buffer,
-                            &recurrent.buffer,
+                            input.buffer(),
+                            recurrent.buffer(),
                             if self.bias {
-                                &w[wh + 1].buffer
+                                w[wh + 1].buffer()
                             } else {
                                 &gpu.0.dummy
                             },
                             if projected {
-                                &w.last().unwrap().buffer
+                                w.last().unwrap().buffer()
                             } else {
                                 &gpu.0.dummy
                             },
-                            &carry.buffer,
-                            &y.buffer,
-                            &gates.buffer,
-                            &previous.buffer,
+                            carry.buffer(),
+                            y.buffer(),
+                            gates.buffer(),
+                            previous.buffer(),
                         ],
                         [groups.min(65535), groups.div_ceil(65535)],
                     )
@@ -485,6 +687,7 @@ impl GpuRecurrent {
                 if save {
                     tape.push(Tape {
                         input: features.clone(),
+                        input_seed: input_seed.clone(),
                         history: previous,
                         gates,
                         cfg,
@@ -495,14 +698,14 @@ impl GpuRecurrent {
             features = both.unwrap();
         }
         Ok(Pass {
-            output: features.reshape(&s.output)?,
+            output: features.view(&s.output)?,
             state,
             tape,
         })
     }
 
     /// Dense sequence or cell output with zero initial state.
-    pub fn forward(&self, x: &GpuTensor) -> Result<GpuTensor> {
+    pub fn forward(&self, x: &T) -> Result<T> {
         let s = self.layout(x)?;
         self.gpu
             .segment(|| Ok(self.pass(x, &s, None, false)?.output))
@@ -510,9 +713,9 @@ impl GpuRecurrent {
 
     pub fn forward_with_state(
         &self,
-        x: &GpuTensor,
-        initial: Option<&RecurrentState>,
-    ) -> Result<(GpuTensor, RecurrentState)> {
+        x: &T,
+        initial: Option<&RecurrentState<T>>,
+    ) -> Result<(T, RecurrentState<T>)> {
         let s = self.layout(x)?;
         self.gpu.segment(|| {
             let pass = self.pass(x, &s, initial, false)?;
@@ -521,18 +724,18 @@ impl GpuRecurrent {
     }
 
     /// Sequence VJP with zero initial state and zero final-state gradient.
-    pub fn vjp(&self, x: &GpuTensor, grad: &GpuTensor) -> Result<RecurrentVjp> {
+    pub fn vjp(&self, x: &T, grad: &T) -> Result<RecurrentVjp<T>> {
         self.vjp_with_state(x, None, grad, None)
     }
 
     /// Use a later chunk's grad_initial as grad_final when backpropagating across chunks.
     pub fn vjp_with_state(
         &self,
-        x: &GpuTensor,
-        initial: Option<&RecurrentState>,
-        grad: &GpuTensor,
-        grad_final: Option<&RecurrentState>,
-    ) -> Result<RecurrentVjp> {
+        x: &T,
+        initial: Option<&RecurrentState<T>>,
+        grad: &T,
+        grad_final: Option<&RecurrentState<T>>,
+    ) -> Result<RecurrentVjp<T>> {
         let s = self.layout(x)?;
         self.gpu.segment(|| {
             let pass = self.pass(x, &s, initial, true)?;
@@ -551,14 +754,14 @@ impl GpuRecurrent {
     fn backward(
         &self,
         s: &Shape,
-        x: &GpuTensor,
-        grad: &GpuTensor,
-        grad_final: Option<&RecurrentState>,
-        tape: &[Tape],
-    ) -> Result<(GpuTensor, Vec<GpuTensor>, Vec<GpuTensor>)> {
+        x: &T,
+        grad: &T,
+        grad_final: Option<&RecurrentState<T>>,
+        tape: &[Tape<T>],
+    ) -> Result<(T, Vec<T>, Vec<T>)> {
         let gpu = &self.gpu;
-        gpu.check(grad)?;
-        if grad.shape != s.output {
+        grad.check(gpu)?;
+        if grad.token_info().is_some() || grad.shape() != s.output {
             return Err(invalid("recurrent gradient shape mismatch"));
         }
         let rows = s.rows;
@@ -567,11 +770,11 @@ impl GpuRecurrent {
         let g = h * self.kind.gates();
         let projected = self.config.proj_size != 0;
         let seed = self.seed(s, grad_final)?;
-        let mut dy = grad.reshape(&[rows, self.dirs() * o])?;
+        let mut dy = grad.view(&[rows, self.dirs() * o])?;
         let mut params = Vec::new();
         let mut states = Vec::new();
         for layer in (0..self.config.num_layers).rev() {
-            let mut total: Option<GpuTensor> = None;
+            let mut total: Option<T> = None;
             for d in (0..self.dirs()).rev() {
                 let idx = layer * self.dirs() + d;
                 let w = self.weights(idx);
@@ -581,6 +784,7 @@ impl GpuRecurrent {
                     history,
                     gates,
                     cfg,
+                    ..
                 } = &tape[idx];
                 let mut cfg = *cfg;
                 cfg[6] = (d as u32) | ((seed.is_some() as u32) << 1);
@@ -590,38 +794,38 @@ impl GpuRecurrent {
                     dy.narrow(1, d * o, o)?
                 };
                 let carry = self.scratch(s, seed.as_ref(), idx)?;
-                let di = gpu.allocate(&[rows, g])?;
+                let di = T::allocate(gpu, &[rows, g])?;
                 let extra = if projected {
-                    gpu.allocate(&[rows, o])?
+                    T::allocate(gpu, &[rows, o])?
                 } else if self.kind == Kind::Gru {
-                    gpu.allocate(&[rows, g])?
+                    T::allocate(gpu, &[rows, g])?
                 } else {
-                    gpu.allocate(&[1])?
+                    T::allocate(gpu, &[1])?
                 };
                 let groups = s.batch as u32;
                 gpu.record(|enc| {
                     gpu.dispatch(
                         enc,
-                        &gpu.0.recurrent[s.schedule.is_some() as usize][1],
+                        &precision::kernels(gpu, s.schedule.is_some(), T::DOUBLE)?[1],
                         &cfg,
                         &[
-                            &part.buffer,
-                            &w[wh].buffer,
-                            &history.buffer,
+                            part.buffer(),
+                            w[wh].buffer(),
+                            history.buffer(),
                             if projected {
-                                &w.last().unwrap().buffer
+                                w.last().unwrap().buffer()
                             } else {
                                 &gpu.0.dummy
                             },
-                            &carry.buffer,
-                            &di.buffer,
-                            &gates.buffer,
-                            &extra.buffer,
+                            carry.buffer(),
+                            di.buffer(),
+                            gates.buffer(),
+                            extra.buffer(),
                         ],
                         [groups.min(65535), groups.div_ceil(65535)],
                     )
                 })?;
-                let dx = di.matmul(&w[0])?;
+                let dx = di.matrix_product(&w[0], false, false)?;
                 total = Some(if let Some(v) = total { v.add(&dx)? } else { dx });
                 let dh = if self.kind == Kind::Gru { &extra } else { &di };
                 if projected {
@@ -648,9 +852,15 @@ impl GpuRecurrent {
                 states.push(carry);
             }
             dy = total.unwrap();
+            if layer > 0 {
+                // Both directions consume one masked input. Apply the same
+                // diagonal once to their sum, leaving final states untouched.
+                let mut seed = tape[layer * self.dirs()].input_seed.clone();
+                dy = self.interlayer(dy, s, &mut seed, true)?;
+            }
         }
         params.reverse();
         states.reverse();
-        Ok((dy.reshape(x.shape())?, params, states))
+        Ok((dy.view(x.shape())?, params, states))
     }
 }

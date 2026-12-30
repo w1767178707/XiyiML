@@ -24,7 +24,7 @@ fn penalty(d: f32) -> f32 {
 
 fn slope(d: f32) -> f32 {
     switch p.kind {
-        case 0u: { return 2. * d; }
+        case 0u: { return d; } // Include the factor of two in the reduction scale.
         case 1u: { return sign(d); }
         case 2u: { return clamp(d, -p.limit, p.limit); }
         default: { return clamp(d / p.limit, -1., 1.); }
@@ -54,7 +54,8 @@ fn regression_vjp(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_in
     let i = (id.x + 65535u * id.y) * 256u + lane;
     if i < p.n {
         let d = prediction[i] - targets[i];
-        output[i] = (aux[0] / f32(p.n)) * slope(d);
+        let factor = select(1.,2.,p.kind==0u) / f32(p.n);
+        output[i] = (aux[0] * factor) * slope(d);
     }
 }
 

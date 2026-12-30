@@ -1,5 +1,8 @@
 use super::*;
+mod optimizer;
 mod resume;
+use mlp::Update;
+pub use optimizer::GpuOtttAdam;
 use xiyiml::snn::online::OtttSequential;
 
 /// Online training runner. All frames share one set of device weights.
@@ -63,6 +66,29 @@ impl GpuOttt<'_> {
         self.model.sync_to_cpu()
     }
 
+    /// Run one SGD update with mean squared error or cross entropy.
+    /// The returned loss and prediction are evaluated before the update.
+    pub fn step(
+        &mut self,
+        frame: &GpuTensor,
+        target: Target<'_>,
+        lr: f32,
+    ) -> Result<(GpuTensor, GpuTensor)> {
+        self.step_with_loss(frame, lr, |y| {
+            y.loss_seed(&mut cache::Labels::direct(target))
+        })
+    }
+
+    /// Sum the per-frame losses and gradients, then take one SGD step.
+    pub fn step_targets(
+        &mut self,
+        frames: &[&GpuTensor],
+        targets: &[Target<'_>],
+        lr: f32,
+    ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
+        self.run_targets(frames, targets, Update::sgd(lr)?)
+    }
+
     /// Process one frame [batch, ...] with SGD. The callback returns the
     /// scalar loss and its derivative with respect to the prediction. Both
     /// returned tensors (loss, prediction) precede the update.
@@ -72,8 +98,17 @@ impl GpuOttt<'_> {
         lr: f32,
         loss: impl FnOnce(&GpuTensor) -> Result<(GpuTensor, GpuTensor)>,
     ) -> Result<(GpuTensor, GpuTensor)> {
+        self.run_one(frame, Update::sgd(lr)?, loss)
+    }
+
+    fn run_one(
+        &mut self,
+        frame: &GpuTensor,
+        update: Update<'_>,
+        loss: impl FnOnce(&GpuTensor) -> Result<(GpuTensor, GpuTensor)>,
+    ) -> Result<(GpuTensor, GpuTensor)> {
         let mut loss = Some(loss);
-        let (value, mut predictions) = self.step_accumulated(&[frame], lr, |_, y| {
+        let (value, mut predictions) = self.run(&[frame], update, |_, y| {
             loss.take().expect("exactly one frame")(y)
         })?;
         Ok((value, predictions.remove(0)))
@@ -88,6 +123,29 @@ impl GpuOttt<'_> {
         &mut self,
         frames: &[&GpuTensor],
         lr: f32,
+        loss: impl FnMut(usize, &GpuTensor) -> Result<(GpuTensor, GpuTensor)>,
+    ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
+        self.run(frames, Update::sgd(lr)?, loss)
+    }
+
+    fn run_targets(
+        &mut self,
+        frames: &[&GpuTensor],
+        targets: &[Target<'_>],
+        update: Update<'_>,
+    ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
+        if targets.len() != frames.len() {
+            return Err(invalid("expected one target per OTTT frame"));
+        }
+        self.run(frames, update, |i, y| {
+            y.loss_seed(&mut cache::Labels::direct(targets[i]))
+        })
+    }
+
+    fn run(
+        &mut self,
+        frames: &[&GpuTensor],
+        update: Update<'_>,
         mut loss: impl FnMut(usize, &GpuTensor) -> Result<(GpuTensor, GpuTensor)>,
     ) -> Result<(GpuTensor, Vec<GpuTensor>)> {
         let gpu = &self.model.gpu;
@@ -103,7 +161,6 @@ impl GpuOttt<'_> {
                 ));
             }
         }
-        let update = mlp::Update::sgd(lr)?;
         let Plan::Graph(layers, next) = &mut self.model.plan else {
             unreachable!()
         };
@@ -125,7 +182,7 @@ impl GpuOttt<'_> {
                 let inputs = std::iter::once(frame).chain(&state).collect::<Vec<_>>();
                 let tape = route.evaluate(layers, &inputs)?;
                 let output = &tape[route.outputs[0]];
-                let (value, dy) = loss(i, output)?;
+                let (value, dy) = loss(i, &output.isolated_view())?;
                 gpu.check(&value)?;
                 if value.numel() != 1 || value.tokens.is_some() {
                     return Err(invalid("OTTT loss must be scalar"));
@@ -134,6 +191,16 @@ impl GpuOttt<'_> {
                     None => value,
                     Some(v) => v.add(&value)?,
                 });
+                // Upload one bias-correction block only after accepting the
+                // final loss, before the first possible optimizer dispatch.
+                if i + 1 == frames.len()
+                    && let Some(schedule) = update.schedule(gpu, 1)?
+                {
+                    gpu.record(|enc| {
+                        update.set_step(enc, Some(&schedule), 0);
+                        Ok(())
+                    })?;
+                }
                 let grads = route.backward(
                     layers,
                     &self.model.params,

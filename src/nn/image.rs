@@ -2,7 +2,9 @@
 use super::{Module, checked_elements};
 use crate::{Error, Result, Tensor};
 mod constant;
+mod interpolation;
 mod resize;
+pub use interpolation::{InterpolationOptions, interpolate_with_options};
 
 // Reuse last-axis spans across all output rows without a per-pixel index table.
 fn padded_rows<T: Copy>(src: &[T], rows: &[usize], cols: &[usize], dst: &mut [T]) {
@@ -77,6 +79,11 @@ impl PaddingMode {
             }
             let output = usize::try_from(size as i128 + lo as i128 + hi as i128)
                 .map_err(|_| Error::InvalidShape("invalid padding output size".into()))?;
+            if output == 0 {
+                return Err(Error::InvalidShape(
+                    "reflection and replication require positive output dimensions".into(),
+                ));
+            }
             return Ok(PaddingAxis {
                 output,
                 start: 0,
@@ -90,11 +97,6 @@ impl PaddingMode {
             .checked_sub(start)
             .and_then(|d| d.checked_sub(end))
             .ok_or_else(|| Error::InvalidShape("negative padding crops beyond input".into()))?;
-        if dim == 0 && !matches!(self, PaddingMode::Constant(_)) {
-            return Err(Error::InvalidShape(
-                "nonconstant padding needs a nonempty source".into(),
-            ));
-        }
         let left = lo.max(0);
         let right = if hi > 0 { hi as usize } else { 0 };
         if matches!(self, PaddingMode::Circular) && (left as usize > dim || right > dim) {
@@ -127,6 +129,14 @@ pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tenso
     if !input.dtype().is_floating() && matches!(mode,PaddingMode::Constant(v)if !v.is_finite()) {
         return Err(Error::InvalidArgument(
             "constant padding value must be finite".into(),
+        ));
+    }
+    if matches!(mode, PaddingMode::Reflect | PaddingMode::Replicate)
+        && shape.len() > padding.len() / 2
+        && shape[shape.len() - padding.len() / 2 - 1] == 0
+    {
+        return Err(Error::InvalidShape(
+            "reflection and replication require nonempty channels".into(),
         ));
     }
     let mut starts = vec![0usize; shape.len()];
@@ -219,12 +229,16 @@ pub fn pad(input: &Tensor, padding: &[isize], mode: PaddingMode) -> Result<Tenso
 #[derive(Clone, Copy, Debug)]
 pub enum InterpolationMode {
     Area,
+    /// OpenCV-style 2-D pixel coverage. Unlike Area, border pixels may have fractional weights.
+    InterArea,
     Nearest,
     NearestExact,
     Linear,
     Bilinear,
     Trilinear,
     Bicubic,
+    /// Windowed sinc resampling for 2-D images with antialiasing.
+    Lanczos,
 }
 fn cubic(x: f64) -> f64 {
     cubic_filter(x, -0.75)
@@ -249,12 +263,67 @@ impl InterpolationMode {
         align_corners: bool,
         antialias: bool,
     ) -> Result<Vec<Vec<(usize, f64)>>> {
+        self.axis_weights_scaled(source, target, align_corners, antialias, None)
+    }
+
+    /// Build one axis of an inter-area image filter. The two spatial axes
+    /// share the expanding policy when either scale exceeds one.
+    pub fn inter_area_weights(
+        source: usize,
+        target: usize,
+        scale: Option<f64>,
+        growing: bool,
+    ) -> Result<Vec<Vec<(usize, f64)>>> {
         if source == 0
             || target == 0
+            || target > isize::MAX as usize / 32
+            || scale.is_some_and(|f| {
+                !f.is_finite() || f <= 0. || (source as f64 * f).floor() as usize != target
+            })
+        {
+            return Err(Error::InvalidShape("invalid inter-area axis".into()));
+        }
+        Ok(interpolation::inter_area(
+            source,
+            target,
+            scale.unwrap_or(target as f64 / source as f64),
+            growing,
+        ))
+    }
+
+    /// Axis coefficients for a requested output extent and an optional original
+    /// scale factor. Pass None to derive the coordinates from the final size.
+    pub fn axis_weights_scaled(
+        self,
+        source: usize,
+        target: usize,
+        align_corners: bool,
+        antialias: bool,
+        factor: Option<f64>,
+    ) -> Result<Vec<Vec<(usize, f64)>>> {
+        if source == 0
+            || target == 0
+            || factor.is_some_and(|f| {
+                !f.is_finite() || f <= 0. || (source as f64 * f).floor() as usize != target
+            })
             || source > isize::MAX as usize / 2
             || target > isize::MAX as usize / 32
         {
             return Err(Error::InvalidShape("invalid interpolation axis".into()));
+        }
+        let scale = if align_corners && !matches!(self, Self::Nearest | Self::NearestExact) {
+            if target > 1 {
+                (source - 1) as f64 / (target - 1) as f64
+            } else {
+                0.
+            }
+        } else {
+            factor.map_or_else(|| source as f64 / target as f64, f64::recip)
+        };
+        if matches!(self, Self::Lanczos) && (!antialias || align_corners) {
+            return Err(Error::InvalidArgument(
+                "Lanczos requires antialiasing and unaligned corners".into(),
+            ));
         }
         if !antialias {
             let (n, out) = (source, target);
@@ -262,13 +331,28 @@ impl InterpolationMode {
             for p in 0..target {
                 let options = match self {
                     InterpolationMode::Nearest => vec![(
-                        ((p as u128 * n as u128 / out as u128) as usize).min(n - 1),
+                        factor
+                            .map_or_else(
+                                || (p as u128 * n as u128 / out as u128) as usize,
+                                |f| (p as f32 * f.recip() as f32) as usize,
+                            )
+                            .min(n - 1),
                         1.0,
                     )],
                     InterpolationMode::NearestExact => vec![(
-                        (((p as f64 + 0.5) * n as f64 / out as f64).floor() as usize).min(n - 1),
+                        factor
+                            .map_or_else(
+                                || ((p as f64 + 0.5) * n as f64 / out as f64).floor() as usize,
+                                |f| ((p as f32 + 0.5) * f.recip() as f32) as usize,
+                            )
+                            .min(n - 1),
                         1.0,
                     )],
+                    InterpolationMode::InterArea => {
+                        return Err(Error::InvalidArgument(
+                            "inter-area weights require both spatial axes".into(),
+                        ));
+                    }
                     InterpolationMode::Area => {
                         let start = (p as u128 * n as u128 / out as u128) as usize;
                         let end = ((p as u128 + 1) * n as u128).div_ceil(out as u128) as usize;
@@ -276,15 +360,14 @@ impl InterpolationMode {
                         (start..end).map(|i| (i, w)).collect()
                     }
                     _ => {
-                        let location = if align_corners {
-                            if out == 1 {
-                                0.0
+                        let location =
+                            if n == out && factor.is_none() && !matches!(self, Self::Bicubic) {
+                                p as f64
+                            } else if align_corners {
+                                p as f64 * scale
                             } else {
-                                p as f64 * (n - 1) as f64 / (out - 1) as f64
-                            }
-                        } else {
-                            (p as f64 + 0.5) * n as f64 / out as f64 - 0.5
-                        };
+                                (p as f64 + 0.5) * scale - 0.5
+                            };
                         if matches!(self, InterpolationMode::Bicubic) {
                             let lo = location.floor() as isize;
                             (-1..=2)
@@ -310,18 +393,12 @@ impl InterpolationMode {
         let radius = match self {
             InterpolationMode::Bilinear => 1.,
             InterpolationMode::Bicubic => 2.,
+            InterpolationMode::Lanczos => 3.,
             _ => {
                 return Err(Error::InvalidArgument(
-                    "antialias requires bilinear or bicubic interpolation".into(),
+                    "antialias requires bilinear, bicubic or Lanczos interpolation".into(),
                 ));
             }
-        };
-        let scale = if !align_corners {
-            source as f64 / target as f64
-        } else if target > 1 {
-            (source - 1) as f64 / (target - 1) as f64
-        } else {
-            0.0
         };
         let stretch = scale.max(1.0);
         let support = radius * stretch;
@@ -334,10 +411,11 @@ impl InterpolationMode {
             let mut total = 0.0;
             for j in start..stop {
                 let distance = (j as f64 + 0.5 - center) / stretch;
-                let w = if radius == 1.0 {
-                    (1.0 - distance.abs()).max(0.0)
-                } else {
-                    cubic_filter(distance, -0.5)
+                let w = match self {
+                    Self::Bilinear => (1.0 - distance.abs()).max(0.0),
+                    Self::Bicubic => cubic_filter(distance, -0.5),
+                    Self::Lanczos => interpolation::lanczos(distance),
+                    _ => unreachable!(),
                 };
                 if w != 0.0 {
                     taps.push((j, w));
@@ -353,7 +431,7 @@ impl InterpolationMode {
     }
 }
 
-/// Antialiased bilinear or bicubic resampling of a floating NCHW image.
+/// Antialiased bilinear, bicubic or Lanczos resampling of a floating NCHW image.
 /// Each separable filter is normalized over the available input pixels at the border.
 pub fn interpolate_antialias(
     input: &Tensor,
@@ -361,23 +439,20 @@ pub fn interpolate_antialias(
     mode: InterpolationMode,
     align_corners: bool,
 ) -> Result<Tensor> {
-    if input.ndim() != 4
-        || input.shape()[2..].contains(&0)
-        || size.contains(&0)
-        || !input.dtype().is_floating()
-    {
-        return Err(Error::InvalidShape(
-            "antialiased interpolation requires floating NCHW and positive spatial sizes".into(),
-        ));
-    }
-    if !matches!(
-        mode,
-        InterpolationMode::Bilinear | InterpolationMode::Bicubic
-    ) {
-        return Err(Error::InvalidArgument(
-            "antialias requires bilinear or bicubic interpolation".into(),
-        ));
-    }
+    resample(input, &size, mode, align_corners, true, None)
+}
+
+fn separable_2d(
+    input: &Tensor,
+    size: &[usize],
+    mode: InterpolationMode,
+    align_corners: bool,
+    factors: Option<&[f64]>,
+) -> Result<Tensor> {
+    let spatial = &input.shape()[2..];
+    let inter_area = matches!(mode, InterpolationMode::InterArea);
+    let factor = |i: usize| factors.map_or_else(|| size[i] as f64 / spatial[i] as f64, |f| f[i]);
+    let growing = inter_area && (0..2).any(|i| factor(i) > 1.);
     let dtype = input.dtype();
     let mut result = if matches!(dtype, crate::DType::BF16 | crate::DType::F16) {
         input.to_dtype(crate::DType::F32)?
@@ -387,7 +462,12 @@ pub fn interpolate_antialias(
     for (axis, target) in [(3, size[1]), (2, size[0])] {
         let mut shape = result.shape();
         let source = shape[axis];
-        if source == target {
+        let track = crate::is_grad_enabled() && result.requires_grad();
+        let scaled = factor(axis - 2) != 1.;
+        let copy = source == target && (!growing || spatial == size || !scaled);
+        // On rounded unchanged axes, PyTorch skips the antialias forward pass
+        // but still uses the explicit scale when building its backward filter.
+        if copy && (!track || inter_area || !scaled || align_corners) {
             continue;
         }
         let stride: usize = shape[axis + 1..].iter().product();
@@ -397,8 +477,17 @@ pub fn interpolate_antialias(
             result = result.reshape(&shape)?;
             continue;
         }
-        let filters = mode.axis_weights(source, target, align_corners, true)?;
-        let track = crate::is_grad_enabled() && result.requires_grad();
+        let filters = if inter_area {
+            interpolation::inter_area(source, target, factor(axis - 2), growing)
+        } else {
+            mode.axis_weights_scaled(
+                source,
+                target,
+                align_corners,
+                true,
+                factors.map(|f| f[axis - 2]),
+            )?
+        };
         if !track && result.dtype() == crate::DType::F32 {
             result = Tensor::cpu_f32_destination(shape, |out| {
                 result.with_f32_data(|v| resize::filter(v, source, stride, &filters, out))
@@ -412,7 +501,11 @@ pub fn interpolate_antialias(
             for taps in &filters {
                 for base in group..group + stride {
                     let indices = taps.iter().map(|&(j, w)| (base + j * stride, w));
-                    values.push(indices.clone().map(|(j, w)| data[j] * w).sum());
+                    values.push(if copy {
+                        data[values.len()]
+                    } else {
+                        indices.clone().map(|(j, w)| data[j] * w).sum()
+                    });
                     if track {
                         edges.push(indices.collect());
                     }
@@ -431,6 +524,17 @@ pub fn interpolate(
     mode: InterpolationMode,
     align_corners: bool,
 ) -> Result<Tensor> {
+    resample(input, output_size, mode, align_corners, false, None)
+}
+
+fn resample(
+    input: &Tensor,
+    output_size: &[usize],
+    mode: InterpolationMode,
+    align_corners: bool,
+    antialias: bool,
+    factors: Option<&[f64]>,
+) -> Result<Tensor> {
     if !input.dtype().is_floating() {
         return Err(Error::InvalidArgument(
             "interpolation requires a floating tensor".into(),
@@ -438,21 +542,44 @@ pub fn interpolate(
     }
     let s = input.shape();
     let d = output_size.len();
-    if !(1..=3).contains(&d) || s.len() != d + 2 || s[2..].contains(&0) || output_size.contains(&0)
+    if !(1..=3).contains(&d) || s.len() != d + 2 || s[1..].contains(&0) || output_size.contains(&0)
     {
         return Err(Error::InvalidShape(
-            "interpolation needs positive NC spatial dimensions".into(),
+            "interpolation requires positive channel and spatial dimensions".into(),
         ));
     }
     let expected = match mode {
         InterpolationMode::Linear => Some(1),
-        InterpolationMode::Bilinear | InterpolationMode::Bicubic => Some(2),
+        InterpolationMode::Bilinear
+        | InterpolationMode::Bicubic
+        | InterpolationMode::InterArea
+        | InterpolationMode::Lanczos => Some(2),
         InterpolationMode::Trilinear => Some(3),
         _ => None,
     };
     if expected.is_some_and(|n| n != d) {
         return Err(Error::InvalidArgument(
             "interpolation mode and spatial rank disagree".into(),
+        ));
+    }
+    if antialias
+        && !matches!(
+            mode,
+            InterpolationMode::Bilinear | InterpolationMode::Bicubic | InterpolationMode::Lanczos
+        )
+    {
+        return Err(Error::InvalidArgument(
+            "antialias requires bilinear, bicubic or Lanczos interpolation".into(),
+        ));
+    }
+    if matches!(mode, InterpolationMode::Lanczos) && (!antialias || align_corners) {
+        return Err(Error::InvalidArgument(
+            "Lanczos requires antialiasing and unaligned corners".into(),
+        ));
+    }
+    if matches!(mode, InterpolationMode::InterArea) && align_corners {
+        return Err(Error::InvalidArgument(
+            "inter-area does not align corners".into(),
         ));
     }
     if matches!(mode, InterpolationMode::Area) {
@@ -463,6 +590,9 @@ pub fn interpolate(
     let count = checked_elements(&output_shape)?;
     if count == 0 {
         return input.take_map(Vec::new(), output_shape);
+    }
+    if antialias || matches!(mode, InterpolationMode::InterArea) {
+        return separable_2d(input, output_size, mode, align_corners, factors);
     }
     let ni: usize = s[2..].iter().product();
     let no: usize = output_size.iter().product();
@@ -477,6 +607,7 @@ pub fn interpolate(
                 | InterpolationMode::NearestExact
         )
         && d == 2
+        && factors.is_none_or(|f| f == [2., 2.])
         && output_size[0] == s[2].saturating_mul(2)
         && output_size[1] == s[3].saturating_mul(2)
     {
@@ -492,12 +623,33 @@ pub fn interpolate(
             })
         });
     }
+    if matches!(
+        mode,
+        InterpolationMode::Nearest | InterpolationMode::NearestExact
+    ) {
+        return interpolation::nearest(
+            input,
+            output_shape,
+            factors,
+            matches!(mode, InterpolationMode::NearestExact),
+        );
+    }
     let x = input.data();
     let mut y = vec![0.0; count];
     let filters = output_size
         .iter()
         .enumerate()
-        .map(|(a, &target)| mode.axis_weights(s[a + 2], target, align_corners, false))
+        .map(|(a, &target)| {
+            mode.axis_weights_scaled(
+                s[a + 2],
+                target,
+                align_corners,
+                false,
+                factors
+                    .filter(|_| target != s[a + 2] || matches!(mode, InterpolationMode::Bicubic))
+                    .map(|f| f[a]),
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut edges = Vec::with_capacity(if track { count } else { 0 });
     if !track && matches!(mode, InterpolationMode::Bilinear) {

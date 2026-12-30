@@ -186,6 +186,11 @@ impl Float8MultiheadAttention {
         dropout: f64,
         recipe: Recipe,
     ) -> Result<Self> {
+        if m.has_extra_tokens() {
+            return Err(crate::Error::InvalidArgument(
+                "float8 attention cannot wrap add_bias_kv or add_zero_attn".into(),
+            ));
+        }
         let embed = m.q_proj.out_features();
         if heads == 0 || embed == 0 || !embed.is_multiple_of(heads) {
             return Err(invalid());

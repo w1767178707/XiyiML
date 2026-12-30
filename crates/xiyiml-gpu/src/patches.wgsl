@@ -5,8 +5,8 @@ struct Layout {
     count:u32, pad0:u32, pad1:u32, pad2:u32,
 }
 @group(0) @binding(0) var<uniform> p:Layout;
-@group(0) @binding(1) var<storage,read> src:array<f32>;
-@group(0) @binding(2) var<storage,read_write> dst:array<f32>;
+@group(0) @binding(1) var<storage,read> src:array<PatchReal>;
+@group(0) @binding(2) var<storage,read_write> dst:array<PatchReal>;
 
 @compute @workgroup_size(128)
 fn unfold(@builtin(global_invocation_id) id:vec3u) {
@@ -16,7 +16,7 @@ fn unfold(@builtin(global_invocation_id) id:vec3u) {
     let plane=col/(p.kh*p.kw);
     let y=(i/p.ow%p.oh)*p.sh+(col/p.kw%p.kh)*p.dh;
     let x=(i%p.ow)*p.sw+(col%p.kw)*p.dw;
-    var value=0.;
+    var value:PatchReal=0.;
     if y>=p.ph && x>=p.pw && y-p.ph<p.h && x-p.pw<p.w {
         value=src[(plane*p.h+(y-p.ph))*p.w+(x-p.pw)];
     }
@@ -42,7 +42,7 @@ fn fold(@builtin(global_invocation_id) id:vec3u) {
     let first_x=tap_start(x,p.ow,p.sw,p.dw);
     let last_y=min(y/p.dh,p.kh-1u);
     let last_x=min(x/p.dw,p.kw-1u);
-    var value=0.;
+    var value:PatchReal=0.;
     for(var ky=first_y;ky<=last_y;ky++){
         let row=y-ky*p.dh;
         if row%p.sh!=0u {continue;}

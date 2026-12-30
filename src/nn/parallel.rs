@@ -44,6 +44,7 @@ struct Execution {
     autocast: crate::amp::AutocastConfig,
     linear: LinearPrecision,
     matmul: cpu::MatmulPrecision,
+    single_vjp: bool,
     attention: super::SdpaBackend,
 }
 impl Execution {
@@ -52,15 +53,18 @@ impl Execution {
             autocast: crate::amp::autocast_config(),
             linear: cpu::linear_precision(),
             matmul: cpu::matmul_precision(),
+            single_vjp: cpu::single_vjp(),
             attention: super::sdpa_backend(),
         }
     }
     fn forward(&self, model: &impl Module, x: &Tensor, track: bool) -> Result<Tensor> {
-        cpu::with_linear_precision(self.linear, || {
-            cpu::with_matmul_precision(self.matmul, || {
-                super::with_sdpa_backend(self.attention, || {
-                    crate::amp::autocast(self.autocast, || {
-                        crate::tensor::set_grad_enabled(track, || model.forward(x))
+        cpu::with_single_vjp(self.single_vjp, || {
+            cpu::with_linear_precision(self.linear, || {
+                cpu::with_matmul_precision(self.matmul, || {
+                    super::with_sdpa_backend(self.attention, || {
+                        crate::amp::autocast(self.autocast, || {
+                            crate::tensor::set_grad_enabled(track, || model.forward(x))
+                        })
                     })
                 })
             })
@@ -101,6 +105,18 @@ fn snapshot(tensors: Vec<(String, Tensor)>) -> Result<Vec<(String, OwnedTensor)>
         .into_iter()
         .map(|(name, t)| Ok((name, OwnedTensor::from_tensor(&t)?)))
         .collect()
+}
+
+fn replica_rng(streams: &[(String, RngState)], rank: usize) -> Vec<(String, RngState)> {
+    let mut rng = streams.to_vec();
+    if rank != 0 {
+        for (_, stream) in &mut rng {
+            stream.state =
+                Rng::new(stream.state ^ (rank as u64).wrapping_mul(0x9e3779b97f4a7c15)).next_u64();
+            stream.spare = None;
+        }
+    }
+    rng
 }
 
 fn make_replica<M: Module>(
@@ -149,14 +165,7 @@ fn make_replica<M: Module>(
     if super::distributed::schema(&parameters) != state.schema {
         return Err(failure("replica parameter shapes or ties differ"));
     }
-    let mut rng = state.rng.clone();
-    if rank != 0 {
-        for (_, stream) in &mut rng {
-            stream.state =
-                Rng::new(stream.state ^ (rank as u64).wrapping_mul(0x9e3779b97f4a7c15)).next_u64();
-            stream.spare = None;
-        }
-    }
+    let rng = replica_rng(&state.rng, rank);
     model.load_rng_states(&rng)?;
     let trainable = super::distributed::named_trainable(&model, &parameters)?;
     if !trainable
@@ -308,6 +317,91 @@ fn apply_layouts(model: &mut dyn Module, layouts: &mut impl Iterator<Item = Step
     }
 }
 
+fn commit_primary(
+    module: &dyn Module,
+    saved: BTreeMap<String, Tensor>,
+    rng: &[(String, RngState)],
+) -> Result<()> {
+    module.validate_rng_states(rng)?;
+    if !saved.is_empty() {
+        let targets = module
+            .named_parameters()
+            .into_iter()
+            .chain(module.named_buffers())
+            .filter(|(n, _)| saved.contains_key(n))
+            .collect::<Vec<_>>();
+        let mut candidate = module.state_dict();
+        candidate.extend(saved.iter().map(|(n, t)| (n.clone(), t.clone())));
+        module.validate_state_dict(&candidate)?;
+        crate::checkpoint::restore_named_tensors(&targets, &saved.into_iter().collect::<Vec<_>>())?;
+    }
+    if !rng.is_empty() {
+        module.load_rng_states(rng)?;
+    }
+    Ok(())
+}
+
+/// Split a batch as in [data_parallel], retaining a single differentiable
+/// CPU graph across all shards. Each shard runs sequentially through
+/// [Module::forward_with_state] with private buffers and RNG streams. Shared
+/// parameters stay connected to their original graph, so higher derivatives
+/// work when all participating operations have graph backward rules.
+/// Only the first shard commits buffer and stream updates after gathering.
+/// Hooks must respect the functional state contract and avoid parameter writes.
+pub fn data_parallel_higher(module: &dyn Module, input: &Tensor, workers: usize) -> Result<Tensor> {
+    replica_layouts(module, workers > 1)?;
+    module.validate_initialized()?;
+    let Some(&batch) = input.shape_ref().first().filter(|_| workers != 0) else {
+        return Err(failure(
+            "DataParallel requires at least one worker and a batched input",
+        ));
+    };
+    crate::autograd::with_forward_state(module, None, || {
+        if workers == 1 || batch <= 1 {
+            return module.forward(input);
+        }
+        let n = batch.min(workers);
+        let streams = module.rng_states();
+        let mut primary = None;
+        let mut outputs = Vec::with_capacity(n);
+        let mut start = 0;
+        for rank in 0..n {
+            let len = batch / n + usize::from(rank < batch % n);
+            let shard = input.narrow(0, start, len)?;
+            let call = crate::func::functional_call_with_rng(
+                module,
+                &BTreeMap::new(),
+                &shard,
+                false,
+                &replica_rng(&streams, rank),
+            )?;
+            if rank == 0 {
+                // Functional buffer copies start at version zero. Avoid replacing
+                // untouched live buffers, which would invalidate earlier graphs.
+                let updates = call
+                    .buffers
+                    .into_iter()
+                    .filter(|(_, buffer)| buffer.version() != 0)
+                    .collect();
+                primary = Some((updates, call.rng_states));
+            }
+            outputs.push(call.output);
+            start += len;
+        }
+        if outputs.iter().any(|out| out.dtype() != outputs[0].dtype()) {
+            return Err(failure("replica output dtypes differ"));
+        }
+        let gathered = if outputs[0].ndim() == 0 {
+            Tensor::stack(&outputs, 0)?
+        } else {
+            Tensor::concat(&outputs, 0)?
+        };
+        let (updates, rng) = primary.expect("non-empty replica set");
+        commit_primary(module, updates, &rng)?;
+        Ok(gathered)
+    })
+}
+
 fn data_parallel_shared<M, F>(
     module: &M,
     input: &Tensor,
@@ -382,26 +476,11 @@ where
     }
     let gathered = OwnedTensor::gather_batch(data)?;
     let (updates, rng) = primary.expect("non-empty replica set");
-    module.validate_rng_states(&rng)?;
-    if !updates.is_empty() {
-        let saved = updates
-            .into_iter()
-            .map(|(n, t)| Ok((n, t.into_tensor()?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let targets = module
-            .named_parameters()
-            .into_iter()
-            .chain(module.named_buffers())
-            .filter(|(n, _)| saved.contains_key(n))
-            .collect::<Vec<_>>();
-        let mut candidate = module.state_dict();
-        candidate.extend(saved.iter().map(|(n, t)| (n.clone(), t.clone())));
-        module.validate_state_dict(&candidate)?;
-        crate::checkpoint::restore_named_tensors(&targets, &saved.into_iter().collect::<Vec<_>>())?;
-    }
-    if !rng.is_empty() {
-        module.load_rng_states(&rng)?;
-    }
+    let saved = updates
+        .into_iter()
+        .map(|(n, t)| Ok((n, t.into_tensor()?)))
+        .collect::<Result<_>>()?;
+    commit_primary(module, saved, &rng)?;
     if !any_grad {
         return Ok(gathered);
     }
@@ -488,6 +567,16 @@ impl<M: fmt::Debug, F> fmt::Debug for DataParallel<M, F> {
     }
 }
 impl<M: Module, F: Fn() -> Result<M> + Send + Sync + 'static> DataParallel<M, F> {
+    /// Retain differentiable CPU shards for higher-order gradients.
+    /// See [data_parallel_higher] for the functional module requirements.
+    pub fn forward_higher(&self, input: &Tensor) -> Result<Tensor> {
+        self.inference
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        data_parallel_higher(&self.module, input, self.workers)
+    }
+
     pub fn new(module: M, workers: usize, factory: F) -> Result<Self> {
         if workers == 0 {
             return Err(failure("DataParallel workers must be positive"));

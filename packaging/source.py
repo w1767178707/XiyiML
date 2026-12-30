@@ -14,20 +14,28 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = {"README.md", "README.en.md", "LICENSE", "rust-toolchain.toml"}
-LIBRARY = {"docs/framework-readiness.md", "docs/snn-gpu-graphs.md",
-           "docs/distributed-training.md", "docs/graph-exchange.md", "docs/gpu-decode.md",
-           "docs/gpu-resume.md", "docs/portable-training.md", "examples/graph_exchange.rs",
-           "tools/check_graph_interop.py", "tools/xiyi_graph.py",
-           "docs/gpu-coverage.md", "docs/gpu.md", "docs/mamba3.md", "examples/mamba3.rs", "docs/snn-conversion.md", "docs/snn-events.md", "docs/snn-stats.md",
-           "docs/real-world.md", "docs/real-sequences.md", "docs/real-spikes.md", "docs/real-results.json",
-           "examples/real_vision.rs", "examples/real_tabular.rs", "examples/real_tabular/cells.rs",
-           "examples/real_spikes.rs", "examples/real_sequences.rs", "packaging/fashion_mnist.py",
-           "tools/prepare_real.py", "tools/prepare_sequences.py", "tools/prepare_spikes.py", "tools/real_world.py",
-           "docs/datasets.md", "docs/workspace.md", "docs/ann-operators.md", "docs/testing.md", "tools/audit_ann_operators.py",
-           "tools/verify_api_contracts.py", "docs/snn.md", "examples/spiking_classifier.rs", "examples/spiking_events.rs",
-           "packaging/export_pytorch_dataset.py", "packaging/prepare_data.py", "examples/deploy_weights.rs",
-           "examples/regression.rs", "examples/text_classification.rs", "examples/yesno.rs", "examples/cpu_operators.rs"}
+
+
+# Share the manifest's allowlist for guides, examples and Python tools.
+# The standalone build handles Rust sources, datasets and fixtures separately.
+def library_files():
+    includes = tomllib.loads((ROOT / "Cargo.toml").read_text("utf-8"))["package"]["include"]
+    return {
+        p.relative_to(ROOT).as_posix()
+        for pattern in includes
+        if pattern.startswith(("/docs/", "/examples/", "/tools/", "/packaging/"))
+        for p in ROOT.glob(pattern.lstrip("/").replace("/**", "/**/*"))
+        if p.is_file() and "__pycache__" not in p.parts
+    }
+
+
+LIBRARY = library_files()
 SOURCE_TOOLS = {
+    "docs/native-bf16.md", "tools/build_native_bf16.py",
+    "tools/check_training_hardware.py", "tools/test_check_training_hardware.py",
+    "tools/compare_snn.py", "tools/rank_snn.py", "tools/test_rank_snn.py",
+    "tools/inspect_packed_checkpoint.py", "tools/test_inspect_packed_checkpoint.py",
+    "tools/test_prepare_bullying10k.py", "tools/probe_snn_cells.py",
     "cli/Cargo.toml", "cli/build.rs", "packaging/standalone.rs",
     "packaging/source.py", "packaging/fashion_mnist.py", "packaging/linux/build.sh", "packaging/windows/build.py",
     "tools/check_source_quickstart.py", "tools/compare_cpu_models.py", "tools/compare_devices.py",
@@ -41,7 +49,7 @@ def rust_files(directory):
 
 def tutorial_files():
     return {f"tutorials/{name}/{file}" for name in ("semeion", "fashion-mnist")
-            for file in ("Cargo.toml", "model.rs", "README.md")}
+            for file in ("Cargo.toml", "model.rs", "README.md", "README.en.md")}
 
 
 def dataset_files():
@@ -51,8 +59,7 @@ def dataset_files():
 def regression_files():
     suffixes = {".rs", ".txt", ".tsv", ".json", ".safetensors", ".py"}
     return {p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").rglob("*")
-            if p.is_file() and p.suffix in suffixes} | {
-        p.relative_to(ROOT).as_posix() for p in (ROOT / "tools").glob("generate_*.py")}
+            if p.is_file() and p.suffix in suffixes}
 
 
 def standalone_files():
@@ -80,7 +87,9 @@ def source_files():
     files.update((gpu / name).as_posix() for name in ("Cargo.toml", "Cargo.lock"))
     for directory in ("src", "examples", "tests"):
         files.update(rust_files(gpu / directory))
-    files.update(p.relative_to(ROOT).as_posix() for p in (ROOT / gpu / "src").rglob("*.wgsl"))
+    for directory, suffixes in [("src", {".wgsl", ".cu", ".cuh"}), ("tests/fixtures", {".tsv", ".py"})]:
+        files.update(p.relative_to(ROOT).as_posix() for p in (ROOT / gpu / directory).rglob("*")
+                     if p.is_file() and p.suffix in suffixes)
     for package in metadata["packages"]:
         if package["id"] in members:
             manifest = Path(package["manifest_path"]).relative_to(ROOT)
@@ -153,10 +162,17 @@ def example_files():
     files["Cargo.toml"] = standalone_manifest()
     files["Cargo.lock"] = (f'version = 4\n\n[[package]]\nname = "xiyiml"\n'
                            f'version = "{package["version"]}"\n').encode()
-    files["README.md"] = ("# XiyiML · " + package["version"] +
-        "\n\n[真实数据训练指南 / Training on real data](docs/real-world.md)\n\n"
-        "离线运行手写数字去噪 / Run the offline digit denoising example\n\n"
-        "```sh\ncargo run --release --offline --locked --example real_vision -- denoise train data runs/digits.safetensors\n```\n").encode()
+    command = "cargo run --release --offline --locked --example real_vision -- denoise train data runs/digits.safetensors"
+    for name, switch, intro, guide in [
+        ("README.md", "**简体中文** · [English](README.en.md)",
+         "在解压目录中训练手写数字去噪模型。训练数据已随包提供，需要先安装 Rust 工具链。",
+         "示例工程、数据准备和结果复现"),
+        ("README.en.md", "[简体中文](README.md) · **English**",
+         "Run the digit denoising example in the extracted directory. The data is included. Install Rust first.",
+         "Examples, dataset preparation and reproduction steps"),
+    ]:
+        files[name] = (f"# XiyiML {package['version']}\n\n{switch}\n\n{intro}\n\n"
+                       f"```sh\n{command}\n```\n\n[{guide}](docs/real-world.md)\n").encode()
     return files
 
 

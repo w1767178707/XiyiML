@@ -131,10 +131,10 @@ impl Module for LinearCrossEntropyLoss {
                 .get("weight")
                 .ok_or_else(|| Error::InvalidArgument("missing class weight buffer".into()))?;
             if weight.shape() != [self.config.num_classes]
-                || weight.data().iter().any(|v| !v.is_finite() || *v < 0.0)
+                || weight.data().iter().any(|v| !v.is_finite())
             {
                 return Err(Error::InvalidArgument(
-                    "class weight buffer must be finite nonnegative [C]".into(),
+                    "class weight buffer must be finite [C]".into(),
                 ));
             }
         }

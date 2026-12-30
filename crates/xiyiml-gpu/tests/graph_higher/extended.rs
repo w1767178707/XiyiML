@@ -131,6 +131,19 @@ fn attention_handles_broadcast_gqa_causal_offsets_and_fully_masked_rows() -> Res
         data(&[2, 3, 4], 11)?,
     ];
     compare(&gpu, &graph, &inputs, &[], false, 4e-5)?;
+    let dropout = nn::Dropout::new(0.3, 732)?;
+    let graph = ForwardGraph::build_multi(3, |g, x| {
+        let y = g.scaled_dot_product_attention_with_dropout(
+            x[0],
+            x[1],
+            x[2],
+            Some(&mask),
+            options,
+            &dropout,
+        )?;
+        Ok(vec![y])
+    })?;
+    compare(&gpu, &graph, &inputs, &[], true, 4e-5)?;
     // Direct grouped heads and a row longer than the cached normalization
     // path. A negative offset makes the first 32 queries fully masked.
     let grouped = ForwardGraph::build_multi(3, |g, x| {

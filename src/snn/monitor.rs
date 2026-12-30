@@ -1,4 +1,5 @@
 //! Detached observation of forward values and gradients from successful backward calls.
+mod tree;
 use crate::{
     DType, Error, Result, Tensor,
     func::FunctionalState,
@@ -11,6 +12,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     rc::Rc,
 };
+pub use tree::{AttachedMonitor, ParameterHooks};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capture {

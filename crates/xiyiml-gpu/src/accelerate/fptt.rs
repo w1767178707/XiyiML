@@ -207,7 +207,7 @@ impl<'m> Accelerated<'m> {
                     | Kernel::TemporalNorm(_)
                     | Kernel::RRelu(_)
                     | Kernel::Dropout(_)
-            )
+            ) || matches!(k, Kernel::Coding(c) if c.stochastic())
         }) {
             return Err(invalid(
                 "use explicit state for stochastic layers or running statistics in FPTT",

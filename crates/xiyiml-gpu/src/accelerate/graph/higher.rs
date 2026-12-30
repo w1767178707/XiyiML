@@ -3,6 +3,9 @@
 use super::*;
 mod attn;
 mod layers;
+mod math;
+mod spike;
+mod temporal_dual;
 use layers::Layer;
 
 /// Directions in declared input order and in [`Accelerated::parameter_ids`]
@@ -178,8 +181,6 @@ impl Accelerated<'_> {
                 if inputs.len() != route.extra_inputs.len() + 1
                     || seeds.is_some_and(|n| n != route.outputs.len())
                     || (!direction.inputs.is_empty() && direction.inputs.len() != inputs.len())
-                    || (!direction.parameters.is_empty()
-                        && direction.parameters.len() != params.iter().map(Vec::len).sum::<usize>())
                 {
                     return Err(invalid("JVP/HVP input, output or parameter count mismatch"));
                 }
@@ -194,24 +195,7 @@ impl Accelerated<'_> {
                         tangent(x, direction.inputs.get(i).copied().flatten())?,
                     ));
                 }
-                let mut directions = direction.parameters.iter().copied();
-                let mut weights = Vec::new();
-                for (layer, host) in layers.iter().zip(params) {
-                    let owned = layer.parameters();
-                    if owned.len() != host.len() {
-                        return Err(invalid("JVP/HVP parameter mapping mismatch"));
-                    }
-                    let mut dw = Vec::new();
-                    for (p, w) in host.iter().zip(owned) {
-                        let d = directions.next().flatten();
-                        if d.is_some() && !p.requires_grad() {
-                            return Err(invalid("JVP/HVP direction supplied for frozen parameter"));
-                        }
-                        dw.push(tangent(w, d)?);
-                    }
-                    weights.push(dw);
-                }
-
+                let weights = parameter_directions(layers, params, direction)?;
                 let mut values = vec![incoming[0].clone()];
                 let mut rules = Vec::with_capacity(seeds.map_or(0, |_| route.steps.len()));
                 for step in &route.steps {
@@ -259,6 +243,7 @@ impl Accelerated<'_> {
                     outputs.push(y.clone());
                 }
                 let mut grads: Vec<_> = params.iter().map(|v| vec![None; v.len()]).collect();
+                let mut add_weight = |l, k, v| add_product(params, &mut grads, l, k, v);
                 for (j, rule) in rules.into_iter().enumerate().rev() {
                     let Some(seed) = adj[j + 1].take() else {
                         continue;
@@ -270,16 +255,6 @@ impl Accelerated<'_> {
                     }
                     let mut feed = |i: usize, g: Dual| {
                         accumulate(&mut adj[i], g.map(|v| v.fold_to(values[i].0.shape()))?)
-                    };
-                    let mut add_weight = |i: usize, k: usize, val: GpuTensor| -> Result<()> {
-                        if params[i][k].requires_grad() {
-                            let slot = &mut grads[i][k];
-                            *slot = Some(match slot.take() {
-                                Some(prev) => GpuTensor::add(&prev, &val)?,
-                                None => val,
-                            });
-                        }
-                        Ok(())
                     };
                     rule.pullback(s, &values, &values[j + 1], seed, &mut feed, &mut add_weight)?;
                 }
@@ -294,6 +269,55 @@ impl Accelerated<'_> {
             },
         )
     }
+}
+
+/// Accumulate the same parameter at multiple graph sites and time windows.
+fn add_product(
+    params: &[Vec<Tensor>],
+    products: &mut [Vec<Option<GpuTensor>>],
+    layer: usize,
+    index: usize,
+    value: GpuTensor,
+) -> Result<()> {
+    if params[layer][index].requires_grad() {
+        let slot = &mut products[layer][index];
+        *slot = Some(match slot.take() {
+            Some(prev) => prev.add(&value)?,
+            None => value,
+        });
+    }
+    Ok(())
+}
+
+fn parameter_directions(
+    layers: &[Kernel<'_>],
+    params: &[Vec<Tensor>],
+    direction: &GraphDirection<'_>,
+) -> Result<Vec<Vec<GpuTensor>>> {
+    if !direction.parameters.is_empty()
+        && direction.parameters.len() != params.iter().map(Vec::len).sum::<usize>()
+    {
+        return Err(invalid("JVP/HVP parameter direction count mismatch"));
+    }
+    let mut directions = direction.parameters.iter().copied();
+    let mut weights = Vec::new();
+    for (layer, host) in layers.iter().zip(params) {
+        let owned = layer.parameters();
+        if owned.len() != host.len() {
+            return Err(invalid("JVP/HVP parameter mapping mismatch"));
+        }
+        let mut dw = Vec::new();
+        for (p, w) in host.iter().zip(owned) {
+            let d = directions.next().flatten();
+            if d.is_some() && !p.requires_grad() {
+                return Err(invalid("JVP/HVP direction supplied for frozen parameter"));
+            }
+            dw.push(tangent(w, d)?);
+        }
+        weights.push(dw);
+    }
+
+    Ok(weights)
 }
 
 fn accumulate(slot: &mut Option<Dual>, g: Dual) -> Result<()> {
@@ -311,11 +335,15 @@ enum Rule<'a> {
     Select(usize),
     Layer(usize, Layer<'a>),
     Attention(Box<attn::Attention>),
+    AttentionProbabilities(usize, f32),
+    GroupedReadout(usize),
     Add(f32),
     Product(Dual, Dual),
     Point(Dual),
+    Row(Dual, Vec<usize>),
     Matmul,
-    Mse(Dual),
+    Regression(Dual),
+    Scan([u32; 4]),
     Softmax(usize, bool),
     Softmin(usize),
     Glu(usize, Box<[Dual; 2]>),
@@ -365,6 +393,25 @@ impl Step {
         let eval = || Routing::eval_step(self, layers, |i| &values[i].0);
         if let Op::Input(i) = self.op {
             return Ok((incoming[i].clone(), Rule::Stop));
+        }
+        if let Op::AttentionProbabilities(v, options, ref mask, tail) = self.op {
+            let k = rhs();
+            let (p, dp, scale) = x.0.gpu.attention_probabilities(
+                [&x.0, &k.0, &values[v].0],
+                Some([&x.1, &k.1]),
+                mask.as_deref(),
+                options,
+                tail,
+            )?;
+            let groups = x.0.head_groups(&k.0, options.enable_gqa);
+            return Ok((Dual(p, dp), Rule::AttentionProbabilities(groups, scale)));
+        }
+        if let Op::GroupedReadout = self.op {
+            let groups = x.0.head_groups(&rhs().0, true);
+            let p = x.grouped(groups, false)?;
+            let v = rhs().grouped(groups, true)?;
+            let y = p.matrix(&v, false, false)?.restore_heads(groups, 0)?;
+            return Ok((y, Rule::GroupedReadout(groups)));
         }
         if let Op::Attention(value, options, heads, ref mask) = self.op {
             let (out, tape) = attn::Attention::forward(
@@ -471,6 +518,18 @@ impl Step {
                 let right = z.mul(&inv)?.scale(-1.)?;
                 return Ok((z, Rule::Product(inv, right)));
             }
+            Op::Function(
+                op @ (F::Minimum | F::Maximum | F::Hypot | F::Atan2 | F::LogAddExp | F::LogAddExp2),
+            ) => return x.binary_rule(rhs(), op, eval()?),
+            Op::Function(
+                op @ (F::Var(..)
+                | F::Std(..)
+                | F::LogSumExp(..)
+                | F::MaxFirst(..)
+                | F::MinFirst(..)
+                | F::Amin(..)
+                | F::Amax(..)),
+            ) => return x.row_rule(op, eval()?),
             Op::Function(F::Matmul) => {
                 let y = rhs();
                 (x.1.matmul(&y.0)?.add(&x.0.matmul(&y.1)?)?, Rule::Matmul)
@@ -479,7 +538,12 @@ impl Step {
                 let y = rhs();
                 let diff = Dual(x.0.sub(&y.0)?, x.1.sub(&y.1)?);
                 let grad = diff.scale(2. / diff.0.numel() as f32)?;
-                (grad.0.mul(&diff.1)?.sum()?, Rule::Mse(grad))
+                (grad.0.mul(&diff.1)?.sum()?, Rule::Regression(grad))
+            }
+            Op::Function(F::Regression(loss)) => return x.regression_rule(rhs(), *loss, eval()?),
+            Op::Function(F::Cumprod(d) | F::LogCumSumExp(d)) => {
+                let log = matches!(self.op, Op::Function(F::LogCumSumExp(_)));
+                return x.scan_rule(*d, log, eval()?);
             }
             Op::Function(F::Softmin(d)) => return x.softmin(*d),
             Op::Function(F::Glu(d)) => return x.glu(*d),
@@ -528,42 +592,7 @@ impl Step {
                     return Ok((y, Rule::Layer(*i, layer)));
                 }
             },
-            Op::Alias
-            | Op::Function(
-                F::Reshape(_)
-                | F::Interpolate(_)
-                | F::InterpolateAntialias(..)
-                | F::Cumsum(_)
-                | F::FlattenRange(..)
-                | F::RestoreFrames
-                | F::ReshapeAs
-                | F::ExpectDim(..)
-                | F::ExpectRank(_)
-                | F::Unsqueeze(_)
-                | F::Squeeze(_)
-                | F::Expand(_)
-                | F::Mean(..)
-                | F::Sum(..)
-                | F::Concat(_)
-                | F::Narrow(..)
-                | F::Select(..)
-                | F::Permute(_)
-                | F::Transpose(..)
-                | F::Flip(_)
-                | F::Repeat(_)
-                | F::Tile(_)
-                | F::Roll(..)
-                | F::Rot90(..)
-                | F::Diff(..)
-                | F::RepeatInterleave(..)
-                | F::SplitHeads(_)
-                | F::MergeHeads
-                | F::Tril(_)
-                | F::Triu(_)
-                | F::Sequence(..)
-                | F::Diagonal(..)
-                | F::DiagEmbed(..),
-            ) => (
+            Op::Alias | Op::AppendAttentionToken(_) | Op::Function(linear_layout!()) => (
                 Routing::eval_step(self, layers, |i| &values[i].1)?,
                 Rule::Layout,
             ),
@@ -587,6 +616,30 @@ impl Rule<'_> {
         match self {
             Self::Stop => Ok(()),
             Self::Parameter(i) => weight(i, 0, g.1),
+            Self::AttentionProbabilities(groups, scale) => {
+                let b = s.b.unwrap();
+                let q = x.grouped(groups, false)?;
+                let k = values[b].grouped(groups, true)?;
+                let ds = out.softmax_pullback(&g, scale)?.grouped(groups, false)?;
+                let dq = ds
+                    .matrix(&k, false, false)?
+                    .map(|t| t.fold_to(q.0.shape()))?;
+                let dk = ds
+                    .matrix(&q, true, false)?
+                    .map(|t| t.fold_to(k.0.shape()))?;
+                feed(s.a, dq.restore_heads(groups, 0)?)?;
+                feed(b, dk.restore_heads(groups, 0)?)
+            }
+            Self::GroupedReadout(groups) => {
+                let b = s.b.unwrap();
+                let p = x.grouped(groups, false)?;
+                let v = values[b].grouped(groups, true)?;
+                let g = g.grouped(groups, false)?;
+                let dp = g.matrix(&v, false, true)?.map(|t| t.fold_to(p.0.shape()))?;
+                let dv = p.matrix(&g, true, false)?.map(|t| t.fold_to(v.0.shape()))?;
+                feed(s.a, dp.restore_heads(groups, 0)?)?;
+                feed(b, dv.restore_heads(groups, 0)?)
+            }
             Self::Attention(tape) => {
                 let [q, k, v] = tape.backward(g)?;
                 feed(s.a, q)?;
@@ -607,6 +660,7 @@ impl Rule<'_> {
                 feed(no, Dual(b, db))
             }
             Self::Point(slope) => feed(s.a, g.mul(&slope)?),
+            Self::Row(slope, shape) => feed(s.a, g.map(|t| t.reshape(&shape))?.mul(&slope)?),
             Self::Add(sign) => {
                 feed(s.b.unwrap(), g.scale(sign)?)?;
                 feed(s.a, g)
@@ -618,7 +672,8 @@ impl Rule<'_> {
                 feed(s.a, g.mul(&a)?)?;
                 feed(s.b.unwrap(), g.mul(&b)?)
             }
-            Self::Mse(grad) => {
+            Self::Scan(p) => feed(s.a, x.scan_reverse(p, out, &g)?),
+            Self::Regression(grad) => {
                 let dx = g.mul(&grad)?;
                 feed(s.b.unwrap(), dx.scale(-1.)?)?;
                 feed(s.a, dx)
@@ -698,6 +753,12 @@ impl Rule<'_> {
                 feed(s.a, dx)
             }
             Self::Layout => {
+                if let Op::AppendAttentionToken(_) = s.op {
+                    if let Some(b) = s.b {
+                        feed(b, g.map(|v| x.0.attention_token_bias_grad(v))?)?;
+                    }
+                    return feed(s.a, g.map(|v| x.0.attention_token_input_grad(v))?);
+                }
                 if let Op::Function(F::Concat(d)) = s.op {
                     let b = s.b.unwrap();
                     feed(

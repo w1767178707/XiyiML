@@ -7,6 +7,9 @@ use crate::{
 };
 use std::{collections::BTreeMap, path::Path, str::FromStr};
 
+mod runtime;
+pub use runtime::{SequenceArchive, SequenceBackend, SequenceBlock, SequenceChild, SequenceResult};
+
 const KEY: &str = "xiyiml.graph";
 const MAX_SLOTS: usize = 65_536;
 const MAX_RANK: usize = 32;
@@ -53,6 +56,55 @@ fn dimensions<T: std::fmt::Display>(items: &[T]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn resize_line(input: usize, layer: &nn::Upsample) -> Result<String> {
+    use nn::InterpolationMode::*;
+    let mode = match layer.mode {
+        Nearest => "nearest",
+        NearestExact => "nearest-exact",
+        Linear => "linear",
+        Bilinear => "bilinear",
+        Trilinear => "trilinear",
+        Bicubic => "bicubic",
+        _ => return Err(invalid("unsupported interpolation mode")),
+    };
+    Ok(format!(
+        "resize {input} {mode} {} {}",
+        u8::from(layer.align_corners),
+        dimensions(&layer.output_size)
+    ))
+}
+
+fn resize(mode: &str, align: &str, dims: &[&str]) -> Result<nn::Upsample> {
+    use nn::InterpolationMode::*;
+    let align_corners = flag(align)?;
+    let mode = match (mode, dims.len()) {
+        ("nearest", 1..=3) if !align_corners => Nearest,
+        ("nearest-exact", 1..=3) if !align_corners => NearestExact,
+        ("linear", 1) => Linear,
+        ("bilinear", 2) => Bilinear,
+        ("trilinear", 3) => Trilinear,
+        ("bicubic", 2) => Bicubic,
+        _ => return Err(invalid("invalid interpolation mode, alignment or rank")),
+    };
+    let output_size = dims
+        .iter()
+        .map(|s| number::<usize>(s))
+        .collect::<Result<Vec<_>>>()?;
+    if output_size.contains(&0)
+        || output_size
+            .iter()
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
+            .is_none_or(|n| n > 32 << 20)
+    {
+        return Err(invalid("invalid interpolation size"));
+    }
+    Ok(nn::Upsample {
+        output_size,
+        mode,
+        align_corners,
+    })
 }
 
 #[derive(Debug)]
@@ -125,6 +177,28 @@ impl ForwardGraph<'_> {
                             l.out_features(),
                             u8::from(l.bias.is_some())
                         )
+                    } else if let Some(norm) = any.downcast_ref::<nn::GroupNorm>() {
+                        if !norm.has_affine() {
+                            return Err(invalid("expected GroupNorm with scale and bias"));
+                        }
+                        format!(
+                            "group_norm {x} {} {} {}",
+                            register()?,
+                            norm.groups(),
+                            norm.eps()
+                        )
+                    } else if let Some(norm) = any.downcast_ref::<nn::LayerNorm>() {
+                        if !norm.has_affine() {
+                            return Err(invalid("expected LayerNorm with scale"));
+                        }
+                        format!(
+                            "layer_norm {x} {} {} {}",
+                            register()?,
+                            u8::from(norm.has_bias()),
+                            norm.eps()
+                        )
+                    } else if let Some(norm) = any.downcast_ref::<nn::RmsNorm>() {
+                        format!("rms_norm {x} {} 0 {}", register()?, norm.eps())
                     } else if let Some(conv) = any.downcast_ref::<nn::Conv2d>() {
                         let c = conv.config();
                         format!(
@@ -171,6 +245,8 @@ impl ForwardGraph<'_> {
                             dimensions(&p),
                             u8::from(include)
                         )
+                    } else if let Some(layer) = any.downcast_ref::<nn::Upsample>() {
+                        resize_line(*x, layer)?
                     } else if let Some(layer) = any.downcast_ref::<nn::Flatten>() {
                         format!("flatten {x} {} -1", layer.start_dim())
                     } else {
@@ -192,7 +268,66 @@ impl ForwardGraph<'_> {
                         format!("{name} {x}")
                     }
                 }
+                GraphOp::WherePositive { otherwise } => {
+                    format!("{} {otherwise}", binary("where")?)
+                }
                 GraphOp::Function(f) => match f {
+                    F::Interpolate(layer) => resize_line(*x, layer)?,
+                    F::Select(d, i) => format!("select {x} {d} {i}"),
+                    F::Narrow(d, start, count) if *count > 0 => {
+                        format!("narrow {x} {d} {start} {count}")
+                    }
+                    F::Expand(shape) => format!("expand {x} {}", dimensions(shape)),
+                    F::Tile(repeats) => format!("tile {x} {}", dimensions(repeats)),
+                    F::Unsqueeze(d) => format!("unsqueeze {x} {d}"),
+                    F::Squeeze(Some(d)) => format!("squeeze {x} {d}"),
+                    F::ExpectDim(d, n, Some(high)) if n == high => {
+                        format!("expect_dim {x} {d} {n}")
+                    }
+                    F::LogSoftmax(d) => format!("log_softmax {x} {d}"),
+                    F::Amin(d, k) => format!("amin {x} {d} {}", u8::from(*k)),
+                    F::Amax(d, k) => format!("amax {x} {d} {}", u8::from(*k)),
+                    F::LogSumExp(d, k) => format!("logsumexp {x} {d} {}", u8::from(*k)),
+                    F::Powf(v) if v.is_finite() => format!("powf {x} {v}"),
+                    F::Clamp(a, b) if a.is_finite() && b.is_finite() && a <= b => {
+                        format!("clamp {x} {a} {b}")
+                    }
+                    F::Cumsum(d) => format!("cumsum {x} {d}"),
+                    F::Tril(k) => format!("tril {x} {k}"),
+                    F::Triu(k) => format!("triu {x} {k}"),
+                    F::Pad(pads, mode) => {
+                        let (tag, value) = match *mode {
+                            nn::PaddingMode::Constant(v) => ("constant", v),
+                            nn::PaddingMode::Reflect => ("reflect", 0.),
+                            nn::PaddingMode::Replicate => ("replicate", 0.),
+                            nn::PaddingMode::Circular => ("circular", 0.),
+                        };
+                        format!("pad {x} {tag} {value} {}", dimensions(pads))
+                    }
+                    F::Minimum => binary("minimum")?,
+                    F::Maximum => binary("maximum")?,
+                    F::Abs => format!("abs {x}"),
+                    F::Neg => format!("neg {x}"),
+                    F::Floor => format!("floor {x}"),
+                    F::Ceil => format!("ceil {x}"),
+                    F::Round => format!("round {x}"),
+                    F::Sign => format!("sign {x}"),
+                    F::Exp => format!("exp {x}"),
+                    F::Log => format!("log {x}"),
+                    F::Sqrt => format!("sqrt {x}"),
+                    F::Reciprocal => format!("reciprocal {x}"),
+                    F::Erf => format!("erf {x}"),
+                    F::Sin => format!("sin {x}"),
+                    F::Cos => format!("cos {x}"),
+                    F::Tan => format!("tan {x}"),
+                    F::Asin => format!("asin {x}"),
+                    F::Acos => format!("acos {x}"),
+                    F::Atan => format!("atan {x}"),
+                    F::Sinh => format!("sinh {x}"),
+                    F::Cosh => format!("cosh {x}"),
+                    F::Asinh => format!("asinh {x}"),
+                    F::Acosh => format!("acosh {x}"),
+                    F::Atanh => format!("atanh {x}"),
                     F::Add => binary("add")?,
                     F::Sub => binary("sub")?,
                     F::Mul => binary("mul")?,
@@ -307,6 +442,54 @@ fn decode_layer(
             }
             layers.insert_layer(name.into(), bn);
         }
+        ("layer_norm" | "rms_norm" | "group_norm", &[option, eps]) => {
+            let eps = number::<f64>(eps)?;
+            let shape = weight.shape();
+            if shape.is_empty()
+                || shape.len() > MAX_RANK
+                || shape.contains(&0)
+                || !eps.is_finite()
+                || eps <= 0.
+                || (weight.dtype() == crate::DType::F32
+                    && (!(eps as f32).is_finite() || eps as f32 <= 0.))
+            {
+                return Err(invalid("invalid normalization shape or epsilon"));
+            }
+            let assign = |target: &Tensor, value: &Tensor| -> Result<()> {
+                if value.shape() != shape || value.dtype() != weight.dtype() {
+                    return Err(invalid("normalization parameter mismatch"));
+                }
+                target.set_requires_grad(false)?;
+                target.assign_tensor(value)
+            };
+            if op == "group_norm" {
+                if shape.len() != 1 {
+                    return Err(invalid("expected a channel vector for GroupNorm"));
+                }
+                let norm = nn::GroupNorm::new(number(option)?, shape[0], eps)?;
+                norm.to_dtype(weight.dtype())?;
+                assign(&norm.weight, &weight)?;
+                assign(&norm.bias, &take("bias")?)?;
+                layers.insert_layer(name.into(), norm);
+            } else if op == "layer_norm" {
+                let has_bias = flag(option)?;
+                let norm = nn::LayerNorm::with_shape(&shape, eps)?.with_bias(has_bias);
+                norm.to_dtype(weight.dtype())?;
+                assign(&norm.weight, &weight)?;
+                if has_bias {
+                    assign(&norm.bias, &take("bias")?)?;
+                }
+                layers.insert_layer(name.into(), norm);
+            } else {
+                if flag(option)? {
+                    return Err(invalid("RMSNorm has no additive bias"));
+                }
+                let norm = nn::RmsNorm::with_shape(&shape, eps)?;
+                norm.to_dtype(weight.dtype())?;
+                assign(&norm.weight, &weight)?;
+                layers.insert_layer(name.into(), norm);
+            }
+        }
         _ => return Err(invalid("invalid layer arguments")),
     }
     Ok(())
@@ -362,9 +545,10 @@ impl GraphArchive {
             let mut other = None;
             let function = |f| Node::Op(GraphOp::Function(f));
             let node = match (*op, tail) {
-                ("linear" | "conv2d" | "batch_norm2d", &[name, ref params @ ..])
-                    if valid_name(name) =>
-                {
+                (
+                    "linear" | "conv2d" | "batch_norm2d" | "layer_norm" | "rms_norm" | "group_norm",
+                    &[name, ref params @ ..],
+                ) if valid_name(name) => {
                     let id = if let Some((kind, signature, index)) = names.get(name) {
                         if kind != op || signature != params {
                             return Err(invalid("inconsistent shared layer signature"));
@@ -397,13 +581,134 @@ impl GraphArchive {
                 ("silu", []) => Node::Op(GraphOp::Layer(&nn::Silu, &nn::Silu)),
                 ("gelu", []) => Node::Op(GraphOp::Layer(&nn::Gelu, &nn::Gelu)),
                 ("identity", []) => Node::Op(GraphOp::Layer(&nn::Identity, &nn::Identity)),
-                ("add" | "sub" | "mul" | "div" | "matmul", [b]) => {
+                ("where", [yes, no]) => {
+                    other = Some(slot(yes, limit)?);
+                    Node::Op(GraphOp::WherePositive {
+                        otherwise: slot(no, limit)?,
+                    })
+                }
+                ("expect_dim", [d, n]) => {
+                    let n = number::<usize>(n)?;
+                    if !(1..=MAX_SLOTS).contains(&n) {
+                        return Err(invalid("invalid fixed dimension"));
+                    }
+                    function(F::ExpectDim(dim(d)?, n, Some(n)))
+                }
+                ("resize", [mode, align, dims @ ..]) => {
+                    function(F::Interpolate(resize(mode, align, dims)?))
+                }
+                ("select", [d, i]) => function(F::Select(axis(d)?, number(i)?)),
+                ("narrow", [d, start, len]) => {
+                    let (start, len) = (number::<usize>(start)?, number::<usize>(len)?);
+                    if len == 0
+                        || start
+                            .checked_add(len)
+                            .is_none_or(|v| v > isize::MAX as usize)
+                    {
+                        return Err(invalid("invalid narrow range"));
+                    }
+                    function(F::Narrow(dim(d)?, start, len))
+                }
+                ("expand" | "tile", args) if !args.is_empty() && args.len() <= MAX_RANK => {
+                    let shape = args
+                        .iter()
+                        .map(|d| number::<usize>(d))
+                        .collect::<Result<Vec<_>>>()?;
+                    let cap = if *op == "expand" { 32 << 20 } else { MAX_SLOTS };
+                    if shape.contains(&0)
+                        || shape
+                            .iter()
+                            .try_fold(1usize, |a, b| a.checked_mul(*b))
+                            .is_none_or(|n| n > cap)
+                    {
+                        return Err(invalid("invalid or excessive expand shape or tile repeats"));
+                    }
+                    function(if *op == "expand" {
+                        F::Expand(shape)
+                    } else {
+                        F::Tile(shape)
+                    })
+                }
+                ("squeeze", [d]) => function(F::Squeeze(Some(axis(d)?))),
+                ("unsqueeze", [d]) => function(F::Unsqueeze(axis(d)?)),
+                ("log_softmax", [d]) => function(F::LogSoftmax(dim(d)?)),
+                ("amin", [d, k]) => function(F::Amin(axis(d)?, flag(k)?)),
+                ("amax", [d, k]) => function(F::Amax(axis(d)?, flag(k)?)),
+                ("logsumexp", [d, k]) => function(F::LogSumExp(axis(d)?, flag(k)?)),
+                ("cumsum", [d]) => function(F::Cumsum(axis(d)?)),
+                ("tril" | "triu", [k]) => {
+                    let offset = number::<isize>(k)?;
+                    if offset.unsigned_abs() > i32::MAX as usize {
+                        return Err(invalid("excessive triangle offset"));
+                    }
+                    function(if *op == "tril" {
+                        F::Tril(offset)
+                    } else {
+                        F::Triu(offset)
+                    })
+                }
+                ("pad", [mode, value, widths @ ..])
+                    if !widths.is_empty()
+                        && widths.len().is_multiple_of(2)
+                        && widths.len() <= 2 * MAX_RANK =>
+                {
+                    let fill = number::<f64>(value)?;
+                    let mode = match *mode {
+                        "constant" if fill.is_finite() => nn::PaddingMode::Constant(fill),
+                        "reflect" if fill == 0. => nn::PaddingMode::Reflect,
+                        "replicate" if fill == 0. => nn::PaddingMode::Replicate,
+                        "circular" if fill == 0. => nn::PaddingMode::Circular,
+                        _ => return Err(invalid("invalid padding mode or fill")),
+                    };
+                    let pads = widths
+                        .iter()
+                        .map(|x| number::<isize>(x))
+                        .collect::<Result<Vec<_>>>()?;
+                    if pads.iter().any(|x| x.unsigned_abs() > 4096)
+                        || pads
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .try_fold(1usize, |n, p| {
+                                n.checked_mul(1 + p[0].max(0) as usize + p[1].max(0) as usize)
+                            })
+                            .is_none_or(|n| n > 1 << 20)
+                    {
+                        return Err(invalid("excessive padding"));
+                    }
+                    function(F::Pad(pads, mode))
+                }
+                ("abs", []) => function(F::Abs),
+                ("neg", []) => function(F::Neg),
+                ("floor", []) => function(F::Floor),
+                ("ceil", []) => function(F::Ceil),
+                ("round", []) => function(F::Round),
+                ("sign", []) => function(F::Sign),
+                ("exp", []) => function(F::Exp),
+                ("log", []) => function(F::Log),
+                ("sqrt", []) => function(F::Sqrt),
+                ("reciprocal", []) => function(F::Reciprocal),
+                ("erf", []) => function(F::Erf),
+                ("sin", []) => function(F::Sin),
+                ("cos", []) => function(F::Cos),
+                ("tan", []) => function(F::Tan),
+                ("asin", []) => function(F::Asin),
+                ("acos", []) => function(F::Acos),
+                ("atan", []) => function(F::Atan),
+                ("sinh", []) => function(F::Sinh),
+                ("cosh", []) => function(F::Cosh),
+                ("asinh", []) => function(F::Asinh),
+                ("acosh", []) => function(F::Acosh),
+                ("atanh", []) => function(F::Atanh),
+                ("add" | "sub" | "mul" | "div" | "minimum" | "maximum" | "matmul", [b]) => {
                     other = Some(slot(b, limit)?);
                     function(match *op {
                         "add" => F::Add,
                         "sub" => F::Sub,
                         "mul" => F::Mul,
                         "div" => F::Div,
+                        "minimum" => F::Minimum,
+                        "maximum" => F::Maximum,
                         _ => F::Matmul,
                     })
                 }
@@ -413,6 +718,20 @@ impl GraphArchive {
                 }
                 ("softmax", [d]) => function(F::Softmax(dim(d)?)),
                 ("transpose", [a, b]) => function(F::Transpose(dim(a)?, dim(b)?)),
+                ("powf", [e]) => {
+                    let e = number::<f64>(e)?;
+                    if !e.is_finite() {
+                        return Err(invalid("non-finite exponent"));
+                    }
+                    function(F::Powf(e))
+                }
+                ("clamp", [a, b]) => {
+                    let (a, b) = (number::<f64>(a)?, number::<f64>(b)?);
+                    if !a.is_finite() || !b.is_finite() || a > b {
+                        return Err(invalid("invalid bounds"));
+                    }
+                    function(F::Clamp(a, b))
+                }
                 ("affine", [a, b]) => {
                     let (a, b) = (number::<f64>(a)?, number::<f64>(b)?);
                     if !a.is_finite() || !b.is_finite() {
@@ -464,7 +783,7 @@ impl GraphArchive {
                 }
                 (
                     "max_pool2d" | "avg_pool2d" | "relu" | "sigmoid" | "tanh" | "silu" | "gelu"
-                    | "identity" | "affine" | "softmax",
+                    | "identity" | "affine" | "softmax" | "resize",
                     _,
                 ) => channels[x],
                 _ => None,

@@ -368,3 +368,30 @@ fn traces_and_streams_reject_malformed_state_without_mutation() -> Result<()> {
     assert!(rnn.single_step_with_state(&x, Some(&invalid)).is_err());
     Ok(())
 }
+
+#[test]
+fn normalized_piecewise_and_fourier_match_spikingjelly_2_1() -> Result<()> {
+    let rule = Surrogate::NormalizedPiecewiseLeakyRelu {
+        width: 0.25,
+        leak: -0.125,
+    };
+    let x = Tensor::parameter(vec![-0.5, -0.25, -0.125, 0., 0.125, 0.25, 0.5], [7])?;
+    let slopes = [-0.125, -0.125, 2., 2., 2., -0.125, -0.125];
+    close(&rule.derivative(&x)?, &slopes);
+    rule.spike(&x)?.sum()?.backward()?;
+    assert_eq!(x.grad().unwrap().as_slice(), slopes);
+    close(
+        &rule.primitive(&x)?,
+        &[0.03125, 0., 0.25, 0.5, 0.75, 1., 0.96875],
+    );
+    assert_eq!(
+        Surrogate::squarewave_fourier_series(4, 4.)?,
+        Surrogate::SquarewaveFourier {
+            terms: 3,
+            period: 4.
+        }
+    );
+    assert!(Surrogate::squarewave_fourier_series(1, 4.).is_err());
+    assert!(Surrogate::squarewave_fourier_series(4, 0.).is_err());
+    Ok(())
+}

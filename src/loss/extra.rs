@@ -45,11 +45,52 @@ pub fn binary_cross_entropy(
             (-x).ln_1p() - x.ln(),
         )
     })?;
+    let x = probabilities.clone();
+    let y = targets.clone();
+    let raw = raw.with_graph_backward(move |g| {
+        let slope = bce_input_slope(&x, &y)?;
+        let target_slope = x.neg()?.log1p()?.sub(&x.log()?)?;
+        Ok(vec![g.mul(&slope)?, g.mul(&target_slope)?])
+    });
     reduce(
         raw.mul(&Tensor::new_with_dtype(weights, raw.shape(), raw.dtype())?)?,
         reduction,
     )
 }
+// PyTorch's probability BCE uses a clamped first derivative and a
+// separate double-backward rule near zero and one.
+fn bce_input_slope(x: &Tensor, y: &Tensor) -> Result<Tensor> {
+    const EPS: f64 = 1e-12;
+    let mut slope = Vec::with_capacity(x.numel());
+    let mut dx = Vec::with_capacity(x.numel());
+    let mut dy = Vec::with_capacity(x.numel());
+    for (p, t) in x.data().into_iter().zip(y.data()) {
+        let product = p * (1. - p);
+        slope.push((p - t) / product.max(f64::from(1e-12_f32)));
+        dx.push((p * p - 2. * p * t + t) / ((p + EPS) * (1. - p + EPS)).powi(2));
+        dy.push(-1. / product.max(EPS));
+    }
+    let p = x.clone();
+    let t = y.clone();
+    Tensor::operation_with_graph(
+        slope,
+        x.shape(),
+        vec![x.clone(), y.clone()],
+        move |g| {
+            let apply = |s: &[f64]| s.iter().zip(g).map(|(s, g)| s * g).collect();
+            Ok(vec![apply(&dx), apply(&dy)])
+        },
+        move |g| {
+            let q = p.neg()?.add_scalar(1.)?;
+            let numerator = p.square()?.sub(&p.mul(&t)?.scale(2.)?)?.add(&t)?;
+            let denom = p.add_scalar(EPS)?.mul(&q.add_scalar(EPS)?)?.square()?;
+            let dx = g.mul(&numerator)?.div(&denom)?;
+            let dy = g.neg()?.div(&p.mul(&q)?.clamp(EPS, 1.)?)?;
+            Ok(vec![dx, dy])
+        },
+    )
+}
+
 pub fn hinge_embedding_loss(
     input: &Tensor,
     targets: &Tensor,

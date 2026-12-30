@@ -41,12 +41,35 @@ The frame layout is `[batch, time, polarity, height, width]`. Labels are an I64 
 | `DvsLip` | `train/<word>/*.npy`, `test/<word>/*.npy`. 两个划分共享词表。Both splits use the same vocabulary. |
 | `EsImageNet` | `train/classN/*.npz`, `val/*.npz`, `vallabel.txt`. 验证集和测试集共用标签，按训练目录字典序编号。Validation and test resolve the same labels in sorted training directory order. |
 | `Hardvs` | `action_001/*.npz`, `train_label.txt`, `test_label.txt`, `val_label.txt` |
-| `Bullying10k` | 按类别递归读取数值型 NPY 或 NPZ，排序后每五个取一个作为测试。Numeric NPY or NPZ recordings in category trees, with every fifth file held out in sorted order. |
+| `Bullying10k` | 读取已分好的 `train/<0..9>` 和 `test/<0..9>`，或递归读取原始类别目录。See [Bullying10K](#bullying10k) for SpikingJelly-compatible splits. |
 | `AuditoryDataset::from_split` | `AuditoryFormat::SpikingHeidelbergDigits` uses `shd_train.h5` and `shd_test.h5`. `SpikingSpeechCommands` uses `ssc_train.h5`, `ssc_valid.h5`, `ssc_test.h5`. |
 
 ASL-DVS 和 N-Caltech101 可用 `EventDataset::from_folders`，NAV Gesture 可用 `EventDataset::nav_gesture`。没有官方划分的数据可调用 `split_to_train_test_set`，按类别及固定种子进行可复现拆分。
 
 Use `EventDataset::from_folders` for ASL-DVS and N-Caltech101, and `EventDataset::nav_gesture` for NAV Gesture. The seeded `split_to_train_test_set` method stratifies by class.
+
+## Bullying10K
+
+已有 SpikingJelly 生成的 `train`、`test` 目录时，直接传入两个目录的共同上级，Rust 会保留原有划分。若有解压后的 `kicking`、`handshake` 等类别目录，可先运行可选的 Python 转换工具。需要 Python 3.9 以上和 NumPy。
+
+```sh
+python tools/prepare_bullying10k.py extracted raw
+python tools/prepare_bullying10k.py extracted repeat --order raw/order.json
+```
+
+工具按照 SpikingJelly 2.1.0 的 `os.listdir` 和 `os.walk` 顺序遍历类别与录制文件，跨类别取全局索引 0、5、10 等作为测试集。文件系统的顺序可能变化。保留首次转换的 `order.json`，即可在别处显式复用。输出目录必须是新目录。转换保留原始文件，拒绝同一划分和类别下重名的输出。
+
+默认只读取数值 NPY。原始数据若含不等长的对象数组，可在**确认来源可信**后附加 `--trusted-pickle`。反序列化 pickle 可能执行代码。转换器按包顺序提取事件的前四列，检查时间、坐标和极性，再输出无需 pickle 的 `t/x/y/p` 数值 NPZ。Rust 读取器始终不执行 pickle。
+
+```rust
+use xiyiml::snn::events::{EventDataset, EventFormat, EventSplit};
+
+let train = EventDataset::from_split("raw", EventFormat::Bullying10k, EventSplit::Train)?;
+let test = EventDataset::bullying10k("raw", EventSplit::Test)?;
+let (events, label) = train.get(0)?;
+```
+
+Direct Rust loading of unsplit numeric category trees keeps the existing **sorted** every-fifth-file split. For SpikingJelly 2.1.0 compatibility use the existing train/test tree or convert the original packets with the commands above. Keep `order.json` to reproduce the enumeration order. Only use `--trusted-pickle` on trusted object arrays as unpickling can execute code.
 
 ## 缓存和转换 / Caching and conversion
 

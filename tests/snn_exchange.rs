@@ -171,6 +171,32 @@ fn malformed_or_oversized_hdf5_is_rejected_before_running() {
 }
 
 #[test]
+fn lava_threshold_modes_preserve_one_tick_neighbors_and_chunked_reset() -> Result<()> {
+    let cfg = NeuronConfig {
+        reset: Reset::Hard(0.),
+        threshold: 1.,
+        ..Default::default()
+    };
+    let tick = 1. / 4096.;
+    for dtype in [DType::F32, DType::F64] {
+        let frame = |values: Vec<f64>| Tensor::new_with_dtype(values, vec![1, 3], dtype);
+        let first = frame(vec![0.5, 0.5, 0.5])?;
+        let next = frame(vec![0.5 - tick, 0.5, 0.5 + tick])?;
+        for (mode, at_threshold) in [
+            (lava::ThresholdMode::Slayer, 0.),
+            (lava::ThresholdMode::Inclusive, 1.),
+        ] {
+            let cell = lava::CubaLif::new(1., 0., cfg, 64, false, dtype)?.with_threshold_mode(mode);
+            let (_, state) = cell.multi_step_with_state(&first, None)?;
+            let (spikes, [_, v]) = cell.multi_step_with_state(&next, Some(&state))?;
+            assert_eq!(spikes.data(), [0., at_threshold, 1.]);
+            assert_eq!(v.data(), [1. - tick, 1. - at_threshold, 0.]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn lava_fixed_point_and_surrogate_gradients_match_spikingjelly() -> Result<()> {
     let rows = FIXTURE
         .lines()

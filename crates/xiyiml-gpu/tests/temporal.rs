@@ -104,7 +104,9 @@ fn synaptic_temporal_layers_match_cpu() -> Result<()> {
     let filter = GpuTemporal::from_cpu(&gpu, &syn)?;
     assert!(filter.vjp(&x, &x.transpose(0, 1)?).is_err());
     syn.set_step_mode(StepMode::Single);
-    assert!(GpuTemporal::from_cpu(&gpu, &syn).is_err());
+    let one = GpuTemporal::from_cpu(&gpu, &syn)?;
+    close(&one.forward(&x)?.to_cpu()?, &x.to_cpu()?.data());
+    close(&one.vjp(&x, &x)?.grad_input.to_cpu()?, &x.to_cpu()?.data());
     Ok(())
 }
 

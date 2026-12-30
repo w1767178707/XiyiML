@@ -1,10 +1,63 @@
 use super::*;
 mod fusion;
 mod gradients;
+mod memory;
+pub use memory::{SpikeCalibration, SpikeNetworkPlan, SpikeTrainer};
+mod monitor;
+mod telemetry;
+pub use telemetry::{GpuLayerSample, GpuMemory};
+mod stream;
+pub use monitor::{GpuMonitor, GpuRecord};
+pub use stream::{SpikeStream, SpikeTape, SpikeTapeGradients};
+mod packed;
+pub use packed::{
+    Accelerated16, GraphGradients16, SpikeStream16, SpikeTape16, SpikeTapeGradients16,
+};
+// These operations are linear in the data input. Their tangent uses
+// the same routing and their adjoint is implemented by Step::layout_vjp.
+// Keep the match exhaustive. Constant padding needs a zero-padded tangent.
+macro_rules! linear_layout {
+    () => {
+        F::Reshape(_)
+            | F::FlattenRange(..)
+            | F::RestoreFrames
+            | F::ReshapeAs
+            | F::ExpectDim(..)
+            | F::ExpectRank(_)
+            | F::Unsqueeze(_)
+            | F::Squeeze(_)
+            | F::Expand(_)
+            | F::Mean(..)
+            | F::Sum(..)
+            | F::Concat(_)
+            | F::Narrow(..)
+            | F::Select(..)
+            | F::Permute(_)
+            | F::Transpose(..)
+            | F::Flip(_)
+            | F::Repeat(_)
+            | F::Tile(_)
+            | F::Roll(..)
+            | F::Rot90(..)
+            | F::Diff(..)
+            | F::RepeatInterleave(..)
+            | F::SplitHeads(_)
+            | F::MergeHeads
+            | F::Tril(_)
+            | F::Triu(_)
+            | F::Sequence(..)
+            | F::Diagonal(..)
+            | F::AffineGrid(..)
+            | F::Interpolate(_)
+            | F::InterpolateAntialias(..)
+            | F::Cumsum(_)
+            | F::DiagEmbed(..)
+    };
+}
 mod higher;
 pub use higher::GraphDirection;
 mod ottt;
-pub use ottt::GpuOttt;
+pub use ottt::{GpuOttt, GpuOtttAdam};
 mod snn;
 pub use fusion::FusionReport;
 pub use gradients::GraphGradients;
@@ -24,6 +77,9 @@ enum Op {
     Function(F),
     Select(usize),
     Attention(usize, nn::AttentionOptions, usize, Option<Box<GpuTensor>>),
+    AttentionProbabilities(usize, nn::AttentionOptions, Option<Box<GpuTensor>>, u32),
+    AppendAttentionToken(bool),
+    GroupedReadout,
     Angles(Option<usize>),
     Coefficients(usize),
     Gated(Activation, Option<usize>),
@@ -35,7 +91,10 @@ enum Op {
 impl Op {
     fn third(&self) -> Option<usize> {
         match self {
-            Self::Select(i) | Self::Attention(i, ..) | Self::Coefficients(i) => Some(*i),
+            Self::Select(i)
+            | Self::Attention(i, ..)
+            | Self::AttentionProbabilities(i, ..)
+            | Self::Coefficients(i) => Some(*i),
             Self::Angles(i) | Self::Gated(_, i) => *i,
             _ => None,
         }
@@ -170,7 +229,7 @@ impl<'a> Builder<'a> {
                         leaf.module.module_type_name()
                     )));
                 }
-                match self.apply(gpu, *slot, &leaf, program_for(&leaf)?)? {
+                match self.apply(gpu, *slot, &leaf, program_f32(&leaf)?)? {
                     Binding::Slot(i) => *slot = i,
                     Binding::Graph(graph, values) => {
                         active.insert(id);
@@ -235,6 +294,62 @@ impl<'a> Builder<'a> {
                     right,
                     Op::Attention(values[*value], *options, 0, None),
                 ),
+                GraphOp::ConfiguredAttention {
+                    value,
+                    options,
+                    mask,
+                    dropout,
+                    extras,
+                } => {
+                    let mut k = right.unwrap();
+                    let mut v = values[*value];
+                    let mut causal_tail = 0;
+                    if let Some(layer) = extras {
+                        let zero = layer.adds_zero_attention();
+                        let pair = layer.bias_kv();
+                        for (i, slot) in [&mut k, &mut v].into_iter().enumerate() {
+                            let param = pair.map(|b| self.weight(gpu, b[i].clone())).transpose()?;
+                            *slot = self.push(*slot, param, Op::AppendAttentionToken(zero));
+                        }
+                        if options.causal {
+                            causal_tail = u32::from(zero) + u32::from(pair.is_some());
+                        }
+                    }
+                    let mask = mask
+                        .as_ref()
+                        .map(|m| gpu.upload_attention_mask(m).map(Box::new))
+                        .transpose()?;
+                    if !dropout.is_active() && causal_tail == 0 {
+                        self.push(left, Some(k), Op::Attention(v, *options, 0, mask))
+                    } else {
+                        let p = self.push(
+                            left,
+                            Some(k),
+                            Op::AttentionProbabilities(v, *options, mask, causal_tail),
+                        );
+                        // Keep dropout as an ordinary stochastic node: repeated calls
+                        // share a stream, but each call retains its own backward seed.
+                        let dropped = if dropout.is_active() {
+                            let leaf = Leaf {
+                                name: format!("{}.{}.dropout", frame.name, frame.next),
+                                module: *dropout,
+                                any: *dropout,
+                            };
+                            let Binding::Slot(dropped) = self.apply(gpu, p, &leaf, None)? else {
+                                return Err(invalid("expected a native dropout kernel"));
+                            };
+                            dropped
+                        } else {
+                            p
+                        };
+                        let readout = if options.enable_gqa {
+                            Op::GroupedReadout
+                        } else {
+                            Op::Function(F::Matmul)
+                        };
+                        self.push(dropped, Some(v), readout)
+                    }
+                }
                 GraphOp::MaskedAttention {
                     value,
                     options,
@@ -354,6 +469,7 @@ impl<'a> Builder<'a> {
         let lowered = match previous.map(|i| &self.layers[i]) {
             Some(Kernel::PoolNd(op)) if op.is_fractional() => Some(Kernel::PoolNd(op.clone())),
             Some(Kernel::Dropout(op)) => Some(Kernel::Dropout(op.clone())),
+            Some(Kernel::Coding(c)) if c.stochastic() => Some(Kernel::Coding(c.clone())),
             Some(Kernel::RRelu(op)) => Some(Kernel::RRelu(op.clone())),
             _ => gpu.lower(leaf.any)?,
         };
@@ -399,6 +515,20 @@ impl<'a> Builder<'a> {
             Op::Layer(self.layers.len() - 1),
         )))
     }
+}
+
+pub(super) fn program_f32<'a>(leaf: &Leaf<'a>) -> Result<Option<ForwardGraph<'a>>> {
+    if leaf
+        .any
+        .downcast_ref::<xiyiml::snn::layer::FrameBatchNorm2d>()
+        .is_some_and(|bn| bn.is_dynamic())
+        || leaf
+            .any
+            .is::<xiyiml::snn::layer::MultiStep<nn::BatchNorm2d>>()
+    {
+        return Ok(None);
+    }
+    program_for(leaf)
 }
 
 pub(crate) fn program_for<'a>(leaf: &Leaf<'a>) -> Result<Option<ForwardGraph<'a>>> {
@@ -500,7 +630,7 @@ impl Gpu {
         model.validate_initialized()?;
         let mut list = Vec::new();
         leaves(model, model, "", &mut list);
-        let programs = list.iter().map(program_for).collect::<Result<Vec<_>>>()?;
+        let programs = list.iter().map(program_f32).collect::<Result<Vec<_>>>()?;
         compile(self, model, list, programs, false, Some(registry.clone()))
     }
 
@@ -574,6 +704,7 @@ fn finish<'a>(
     }
     Ok(Accelerated {
         cache: Default::default(),
+        mode_override: None,
         gpu: gpu.clone(),
         source,
         plan: Plan::Graph(builder.layers, builder.graph),
@@ -632,6 +763,18 @@ impl Routing {
             Op::Gated(act, skip) => x.gated_mul(*act, y(), skip.map(&at))?,
             Op::Attention(v, o, h, mask) => {
                 attention::Heads::new(x, y(), at(*v), *h)?.forward(*o, mask.as_deref())?
+            }
+            Op::AppendAttentionToken(zero) => x.append_attention_token(step.b.map(&at), *zero)?,
+            Op::AttentionProbabilities(v, o, mask, tail) => {
+                x.gpu
+                    .attention_probabilities([x, y(), at(*v)], None, mask.as_deref(), *o, *tail)?
+                    .0
+            }
+            Op::GroupedReadout => {
+                let groups = x.head_groups(y(), true);
+                x.group_heads(groups, false)?
+                    .matmul(&y().group_heads(groups, true)?)?
+                    .ungroup_heads(groups)?
             }
             Op::Angles(prior) => x.mamba3_angles(y(), prior.map(&at))?,
             Op::Coefficients(trap) => x.mamba3_coefficients(y(), at(*trap))?,
@@ -702,6 +845,10 @@ impl Routing {
                 F::LogSoftmax(axis) => x.log_softmax(*axis)?,
                 F::Softmin(dim) => x.softmin(*dim)?,
                 F::Glu(dim) => x.glu(*dim)?,
+                F::GridSample(mode, padding, align) => {
+                    x.grid_sample(y(), *mode, *padding, *align)?
+                }
+                F::AffineGrid(size, align) => x.affine_grid(size, *align)?,
                 F::Pad(padding, mode) => x.pad(padding, *mode)?,
                 F::Interpolate(l) => x.interpolate(&l.output_size, l.mode, l.align_corners)?,
                 F::InterpolateAntialias(size, mode, align) => {
@@ -855,14 +1002,35 @@ impl Routing {
     }
 
     fn evaluate(&self, layers: &[Kernel<'_>], inputs: &[&GpuTensor]) -> Result<Vec<GpuTensor>> {
+        self.evaluate_layers(layers, inputs, |op, x| op.run(x))
+    }
+
+    fn evaluate_layers(
+        &self,
+        layers: &[Kernel<'_>],
+        inputs: &[&GpuTensor],
+        apply: impl FnMut(&Kernel<'_>, &GpuTensor) -> Result<GpuTensor>,
+    ) -> Result<Vec<GpuTensor>> {
+        self.evaluate_traced(layers, inputs, apply, |_| Ok(()))
+    }
+
+    fn evaluate_traced(
+        &self,
+        layers: &[Kernel<'_>],
+        inputs: &[&GpuTensor],
+        mut apply: impl FnMut(&Kernel<'_>, &GpuTensor) -> Result<GpuTensor>,
+        mut begin: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Vec<GpuTensor>> {
         if inputs.len() != self.extra_inputs.len() + 1 {
             return Err(invalid("graph input count mismatch"));
         }
         let mut values = Vec::with_capacity(self.steps.len() + 1);
         values.push(inputs[0].clone());
         for step in &self.steps {
+            begin(values.len())?;
             values.push(match step.op {
                 Op::Input(i) => inputs[i].clone(),
+                Op::Layer(i) => apply(&layers[i], &values[step.a])?,
                 _ => Self::eval_step(step, layers, |i| &values[i])?,
             });
         }
@@ -891,6 +1059,26 @@ impl Routing {
         }
         Ok(())
     }
+    pub(super) fn replayable_inference(&self) -> bool {
+        self.extra_inputs.is_empty()
+            && self.state_count == 0
+            && self.outputs.len() == 1
+            && self.steps.iter().all(|s| {
+                matches!(
+                    s.op,
+                    Op::Input(_)
+                        | Op::Detach
+                        | Op::Layer(_)
+                        | Op::Function(_)
+                        | Op::Select(_)
+                        | Op::Gated(..)
+                        | Op::Pointwise(_)
+                        | Op::FusedMse
+                        | Op::Alias
+                )
+            })
+    }
+
     pub(super) fn forward(&self, layers: &[Kernel<'_>], input: &GpuTensor) -> Result<GpuTensor> {
         self.require_single()?;
         if self.resizes.is_empty() && self.products.is_empty() {
@@ -969,6 +1157,15 @@ impl Routing {
     // The predicate of where_positive is a discrete choice with no VJP.
     // It cannot be the only path between the loss and trainable parameters.
     fn active(&self, params: &[Vec<Tensor>], inputs: bool) -> Vec<bool> {
+        self.active_with_states(params, inputs, |_| false)
+    }
+
+    fn active_with_states(
+        &self,
+        params: &[Vec<Tensor>],
+        inputs: bool,
+        stateful: impl Fn(usize) -> bool,
+    ) -> Vec<bool> {
         let mut active = Vec::with_capacity(self.steps.len() + 1);
         active.push(inputs);
         for s in &self.steps {
@@ -976,7 +1173,7 @@ impl Routing {
                 Op::Input(_) => inputs,
                 Op::Detach => false,
                 _ => {
-                    matches!(s.op, Op::Layer(i) if params[i].iter().any(Tensor::requires_grad))
+                    stateful(active.len()) || matches!(s.op, Op::Layer(i) if params[i].iter().any(Tensor::requires_grad))
                         || (!matches!(s.op, Op::Select(_)) && active[s.a])
                         || (!matches!(s.op, Op::Function(F::RestoreFrames | F::ReshapeAs))
                             && s.b.is_some_and(|b| active[b]))
@@ -1031,10 +1228,29 @@ impl Routing {
         opt: Option<mlp::Update<'_>>,
         input_grads: bool,
     ) -> Result<GraphGradients> {
+        self.backward_observed(
+            layers,
+            params,
+            tape,
+            seeds,
+            opt,
+            (input_grads, |_, _: &GpuTensor| Ok(())),
+        )
+    }
+
+    fn backward_observed(
+        &self,
+        layers: &mut [Kernel<'_>],
+        params: &[Vec<Tensor>],
+        tape: &[GpuTensor],
+        seeds: &[GpuTensor],
+        opt: Option<mlp::Update<'_>>,
+        (input_grads, mut observe): (bool, impl stream::BackwardObserver),
+    ) -> Result<GraphGradients> {
         if seeds.len() != self.outputs.len() {
             return Err(invalid("provide one gradient per graph output"));
         }
-        let active = self.active(params, input_grads);
+        let active = self.active_with_states(params, input_grads, |slot| observe.stateful(slot));
         let mut pending: Vec<_> = self
             .reused
             .iter()
@@ -1063,6 +1279,7 @@ impl Routing {
             if matches!(s.op, Op::Input(_)) {
                 continue;
             }
+            let voltage = observe.visit(j + 1, &tape[j + 1], &mut grads[j + 1])?;
             let Some(dy) = grads[j + 1].take() else {
                 continue;
             };
@@ -1156,6 +1373,66 @@ impl Routing {
                         }
                     }
                 }
+                Op::AppendAttentionToken(_) => {
+                    if active[s.a] {
+                        feed(s.a, x.attention_token_input_grad(&dy)?)?;
+                    }
+                    if let Some(b) = s.b
+                        && active[b]
+                    {
+                        feed(b, x.attention_token_bias_grad(&dy)?)?;
+                    }
+                }
+                Op::AttentionProbabilities(_, options, ..) => {
+                    let b = s.b.unwrap();
+                    let p = &tape[j + 1];
+                    let groups = x.head_groups(y(), options.enable_gqa);
+                    let width = *x.shape().last().unwrap();
+                    let scale = options.scale.unwrap_or_else(|| 1. / (width as f64).sqrt());
+                    let ds = p
+                        .softmax_vjp(p.shape().len() - 1, &dy)?
+                        .scale(scale as f32)?
+                        .group_heads(groups, false)?;
+                    let q = x.group_heads(groups, false)?;
+                    let k = y().group_heads(groups, true)?;
+                    if active[s.a] {
+                        feed(
+                            s.a,
+                            ds.matmul(&k)?.fold_to(q.shape())?.ungroup_heads(groups)?,
+                        )?;
+                    }
+                    if active[b] {
+                        feed(
+                            b,
+                            ds.matrix_product(&q, true, false)?
+                                .fold_to(k.shape())?
+                                .ungroup_heads(groups)?,
+                        )?;
+                    }
+                }
+                Op::GroupedReadout => {
+                    let b = s.b.unwrap();
+                    let groups = x.head_groups(y(), true);
+                    let p = x.group_heads(groups, false)?;
+                    let v = y().group_heads(groups, true)?;
+                    let g = dy.group_heads(groups, false)?;
+                    if active[s.a] {
+                        feed(
+                            s.a,
+                            g.matrix_product(&v, false, true)?
+                                .fold_to(p.shape())?
+                                .ungroup_heads(groups)?,
+                        )?;
+                    }
+                    if active[b] {
+                        feed(
+                            b,
+                            p.matrix_product(&g, true, false)?
+                                .fold_to(v.shape())?
+                                .ungroup_heads(groups)?,
+                        )?;
+                    }
+                }
                 Op::Attention(v, o, h, mask) => {
                     let b = s.b.unwrap();
                     let grad = attention::Heads::new(x, y(), &tape[*v], *h)?.backward(
@@ -1175,17 +1452,17 @@ impl Routing {
                 }
                 Op::Layer(i) => {
                     let need_input = active[s.a] && !matches!(layers[*i], Kernel::Embedding(_));
-                    if let Some(dx) = layers[*i].reverse(
-                        x,
-                        &tape[j + 1],
-                        dy,
-                        &params[*i],
-                        training::LayerStep {
-                            opt,
-                            accumulated: pending[*i].as_mut(),
-                        },
-                        need_input,
-                    )? && need_input
+                    let mut update = training::LayerStep {
+                        opt,
+                        accumulated: pending[*i].as_mut(),
+                    };
+                    let dx = if let Some(boundary) = voltage {
+                        Some(boundary.reverse(&layers[*i], x, &dy, &params[*i], &mut update)?)
+                    } else {
+                        layers[*i].reverse(x, &tape[j + 1], dy, &params[*i], update, need_input)?
+                    };
+                    if let Some(dx) = dx
+                        && need_input
                     {
                         feed(s.a, dx)?;
                     }
@@ -1201,6 +1478,17 @@ impl Routing {
                             if active[b] {
                                 feed(b, du)?;
                             }
+                        }
+                        continue;
+                    }
+                    if let F::GridSample(mode, padding, align) = f {
+                        let b = s.b.unwrap();
+                        let (dx, dg) = x.grid_sample_vjp(y(), *mode, *padding, *align, &dy)?;
+                        if active[s.a] {
+                            feed(s.a, dx)?;
+                        }
+                        if active[b] {
+                            feed(b, dg)?;
                         }
                         continue;
                     }
@@ -1242,43 +1530,13 @@ impl Routing {
                     }
                     if active[s.a] {
                         let dx = match f {
-                            F::Reshape(_)
-                            | F::FlattenRange(..)
-                            | F::RestoreFrames
-                            | F::ReshapeAs
-                            | F::ExpectDim(..)
-                            | F::ExpectRank(_)
-                            | F::Unsqueeze(_)
-                            | F::Squeeze(_)
-                            | F::Expand(_)
-                            | F::Mean(..)
-                            | F::Sum(..)
-                            | F::Concat(_)
-                            | F::Narrow(..)
-                            | F::Select(..)
-                            | F::Permute(_)
-                            | F::Transpose(..)
-                            | F::Flip(_)
-                            | F::Repeat(_)
-                            | F::Tile(_)
-                            | F::Roll(..)
-                            | F::Rot90(..)
-                            | F::Diff(..)
-                            | F::RepeatInterleave(..)
-                            | F::SplitHeads(_)
-                            | F::MergeHeads
-                            | F::Tril(_)
-                            | F::Triu(_)
-                            | F::Sequence(..)
-                            | F::Diagonal(..)
-                            | F::Pad(..)
-                            | F::Interpolate(_)
-                            | F::InterpolateAntialias(..)
-                            | F::Cumsum(_)
-                            | F::DiagEmbed(..) => s.layout_vjp(x, &dy)?,
+                            linear_layout!() | F::Pad(..) => s.layout_vjp(x, &dy)?,
 
                             F::HeavyTail => x.heavy_tail_activation_vjp(&dy)?,
-                            F::Flow(_) | F::Mamba3Rotary(_) | F::Regression(_) => unreachable!(),
+                            F::GridSample(..)
+                            | F::Flow(_)
+                            | F::Mamba3Rotary(_)
+                            | F::Regression(_) => unreachable!(),
                             F::Square => dy.mul(x)?.scale(2.)?,
                             F::Exp => dy.mul(&tape[j + 1])?,
                             F::Log => dy.div(x)?,
@@ -1435,6 +1693,7 @@ impl Step {
             return dy.reshape(x.shape());
         };
         Ok(match f {
+            F::AffineGrid(size, align) => x.affine_grid_vjp(size, *align, dy)?,
             F::Pad(padding, mode) => x.pad_vjp(padding, *mode, dy)?,
             F::Interpolate(l) => x.interpolate_vjp(&l.output_size, l.mode, l.align_corners, dy)?,
             F::InterpolateAntialias(size, mode, align) => {

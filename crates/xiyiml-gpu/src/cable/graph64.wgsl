@@ -13,6 +13,19 @@ fn sigmoid64(a:f64)->f64 {
     return select(v,1.0,a>=0.0)/(1.0+v);
 }
 
+fn arithmetic64(op:u32,a:f64,b:f64)->f64 {
+    switch op {
+        case 0u: {return select(a,0.0,a<0.0);}
+        case 4u: {return a*cfg.scale+cfg.shift;}
+        case 5u: {return a*a;}
+        case 8u: {return a+b;}
+        case 9u: {return a-b;}
+        case 10u: {return a*b;}
+        case 11u: {return a/b;}
+        default: {return -a*b;}
+    }
+}
+
 @compute @workgroup_size(64)
 fn point(@builtin(global_invocation_id) id:vec3u){
     let i=index(id);
@@ -37,24 +50,20 @@ fn point(@builtin(global_invocation_id) id:vec3u){
     let op=cfg.dims.y;
     var v:f64;
     switch op {
-        case 0u: {v=max(a,0.0);}
+        case 0u,4u,5u,8u,9u,10u,11u,12u: {v=arithmetic64(op,a,b);}
         case 1u: {v=sigmoid64(a);}
         case 2u: {
             if abs(a)<0.0001 {v=a*(1.0-a*a/3.0);}
             else {let e=real_exp(-2.0*abs(a));v=sign(a)*(1.0-e)/(1.0+e);}
         }
         case 3u: {v=a*sigmoid64(a);}
-        case 4u: {v=a*cfg.scale+cfg.shift;}
-        case 5u: {v=a*a;}
         case 6u: {v=real_exp(a);}
         case 7u: {v=sqrt(a);}
-        case 8u: {v=a+b;}
-        case 9u: {v=a-b;}
-        case 10u: {v=a*b;}
-        case 11u: {v=a/b;}
-        case 12u: {v=-a*b;}
         case 13u: {v=select(b,0.0,a>0.0);}
-        case 16u: {v=select(0.0,b,a>0.0);}
+        // A where mask uses a strictly positive test. CUDA ReLU backward
+        // clears the seed for a <= 0, so a NaN primal keeps the seed.
+        case 15u: {v=select(0.0,b,a>0.0);}
+        case 16u: {v=select(b,0.0,a<=0.0);}
         case 17u: {v=b*a*(1.0-a);}
         case 18u: {v=b*(1.0-a*a);}
         case 19u: {let s=sigmoid64(a);v=b*s*(1.0+a*(1.0-s));}
@@ -69,7 +78,12 @@ fn point(@builtin(global_invocation_id) id:vec3u){
         case 37u: {v=2.0*b;}
         case 38u: {v=a*b;}
         case 39u: {v=-0.25*b/(a*a*a);}
-        default: {v=a;}
+        case 208u,209u,210u,211u,212u,213u: {v=pair64(op,a,b,u32(cfg.scale));}
+        default: {
+            let order=((op-64u)%48u)/16u;
+            let values=scalar64(op-16u*order,a,cfg.scale,cfg.shift);
+            v=select(values[order]*b,values.x,order==0u);
+        }
     }
     result[i]=v;
 }
@@ -113,8 +127,22 @@ fn product(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) t:ve
     }
     let row=tile/cols*16u+t.y;
     let col=tile%cols*16u+t.x;
-    let slot=t.y*16u+t.x;
     var total:f64=0.0;
+    // A short contraction or a narrow matrix wastes most lanes in a 16x16
+    // tile. Read the live terms directly in the same order, without barriers.
+    if k<=8u || ((m<=4u || n<=4u) && k<=64u) {
+        if row<m && col<n {
+            for(var i=0u;i<k;i++) {
+                let a=x[start_a+select(row*k+i,i*m+row,(flags&1u)!=0u)];
+                let b=y[start_b+select(i*n+col,col*k+i,(flags&2u)!=0u)];
+                total=fma(a,b,total);
+            }
+            if (flags&4u)!=0u {total+=aux[col];}
+            result[start_out+row*n+col]=total;
+        }
+        return;
+    }
+    let slot=t.y*16u+t.x;
     for(var offset=0u;offset<k;offset+=16u){
         let j=offset+t.x;
         let i=offset+t.y;
@@ -137,10 +165,30 @@ fn product(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) t:ve
 var<workgroup> partial:array<f64,64>;
 @compute @workgroup_size(64)
 fn reduce_axis(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
-    let row=group.x+65535u*group.y;
-    if row>=cfg.dims.x {return;}
+    let block=group.x+65535u*group.y;
     let width=cfg.dims.y;
     let inner=cfg.dims.z;
+    // One output per lane for short axes. Preserve the old tree's 4,2,1
+    // pairing (including zero padding), so cancellation behaves consistently.
+    if width<=8u {
+        let row=block*64u+lane;
+        if row>=cfg.dims.x {return;}
+        let start=row/inner*inner*width+row%inner;
+        var a=x[start];
+        var b=x[start+inner]; // width one is a host-side view
+        var c:f64=0.0;
+        var d:f64=0.0;
+        if width>=3u {c=x[start+2u*inner];}
+        if width>=4u {d=x[start+3u*inner];}
+        if width>=5u {a+=x[start+4u*inner];}
+        if width>=6u {b+=x[start+5u*inner];}
+        if width>=7u {c+=x[start+6u*inner];}
+        if width==8u {d+=x[start+7u*inner];}
+        result[row]=(0.0+((a+c)+(b+d)))*cfg.scale;
+        return;
+    }
+    let row=block;
+    if row>=cfg.dims.x {return;}
     let start=row/inner*inner*width+row%inner;
     var sum:f64=0.0;
     for(var j=lane;j<width;j+=64u){sum+=x[start+j*inner];}

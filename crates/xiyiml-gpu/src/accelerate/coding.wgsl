@@ -33,6 +33,10 @@ fn quant(@builtin(global_invocation_id) id:vec3u) {
             index /= size;
         }
     }
+    if p.work.w == 2u {
+        dst[i] = round(x[left] / p.val.x) * p.val.x;
+        return;
+    }
     let v = round(x[left]*p.val.x)/p.val.x;
     dst[i] = select(v*param[right]+aux[right],v,p.work.w != 0u);
 }

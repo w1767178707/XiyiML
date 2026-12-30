@@ -41,8 +41,12 @@ fn pad_and_crop_border_adjoints() -> Result<()> {
             &[0, 0],
             &[-2, 0, 0, 1],
             &[1, 0, 0, 1, 1, 1],
+            &[3, 1, 1, 2, 1, 0],
+            &[0, 2, 2, 0, 0, 1],
+            &[1, -1, 0, 1, 1, 0],
+            &[0, 0, 1, 0, 0, 1, 1, 0],
         ] {
-            let x = data(&[2, 3, 4], 7)?;
+            let x = data(&[2, 2, 3, 4], 7)?;
             x.set_requires_grad(true)?;
             let y = nn::pad(&x, p, mode)?;
             let grad = data(&y.shape(), 2)?;

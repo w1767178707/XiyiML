@@ -6,6 +6,7 @@ impl Node {
         self.parents.clone_from(&from.parents);
         self.backward.clone_from(&from.backward);
         self.graph_backward.clone_from(&from.graph_backward);
+        self.tensor_vjp.clone_from(&from.tensor_vjp);
         self.optional_backward.clone_from(&from.optional_backward);
         self.optional_graph_backward
             .clone_from(&from.optional_graph_backward);

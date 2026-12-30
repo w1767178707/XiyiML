@@ -1,5 +1,8 @@
 //! Time-major conversion of transformer and custom evaluation graphs.
+mod classifier;
+mod hf;
 pub mod qwen2;
+pub use classifier::HfClassifier;
 mod sta;
 mod trace;
 mod zip;

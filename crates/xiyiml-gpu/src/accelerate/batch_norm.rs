@@ -1,8 +1,11 @@
 use super::*;
 use training::LayerStep;
+mod frame;
 
 #[derive(Debug, Clone)]
 pub(super) struct BatchNorm {
+    pub(super) framewise: bool,
+    pub(super) local_training: bool,
     pub(super) dimensions: usize,
     pub(super) channels: usize,
     pub(super) eps: f32,
@@ -41,10 +44,23 @@ pub(super) fn upload_count(gpu: &Gpu, counter: &Tensor, training: bool) -> Resul
 
 impl BatchNorm {
     pub(super) fn lower(gpu: &Gpu, any: &dyn Any) -> Result<Option<Self>> {
+        let sync = any.downcast_ref::<nn::SyncBatchNorm>();
+        if sync.is_some_and(|s| s.process_group().world_size() > 1 && s.is_training()) {
+            return Err(invalid(
+                "use GpuTensor::sync_batch_norm for multi-rank training outside a captured graph",
+            ));
+        }
+        let frames = any
+            .downcast_ref::<xiyiml::snn::layer::FrameBatchNorm2d>()
+            .filter(|v| v.is_dynamic());
+        let ordered = any.downcast_ref::<xiyiml::snn::layer::MultiStep<nn::BatchNorm2d>>();
         let layer = any
             .downcast_ref::<nn::BatchNorm1d>()
             .or_else(|| any.downcast_ref::<nn::BatchNorm2d>().map(|l| &**l))
-            .or_else(|| any.downcast_ref::<nn::BatchNorm3d>().map(|l| &**l));
+            .or_else(|| any.downcast_ref::<nn::BatchNorm3d>().map(|l| &**l))
+            .or_else(|| frames.map(|v| &*v.module))
+            .or_else(|| ordered.map(|v| &*v.module))
+            .or_else(|| sync.map(nn::SyncBatchNorm::local_norm));
         let Some(l) = layer else { return Ok(None) };
         let eps = l.eps() as f32;
         if !eps.is_finite() || eps <= 0. {
@@ -73,7 +89,9 @@ impl BatchNorm {
             running.push((counter.clone(), upload_count(gpu, counter, mode == 1)?));
         }
         Ok(Some(Self {
-            dimensions: l.dimensions(),
+            framewise: frames.is_some() || ordered.is_some(),
+            local_training: sync.is_none_or(|s| s.process_group().world_size() == 1),
+            dimensions: if sync.is_some() { 0 } else { l.dimensions() },
             channels,
             eps,
             momentum: l.running_momentum().unwrap_or(-1.) as f32,
@@ -83,21 +101,36 @@ impl BatchNorm {
         }))
     }
 
-    pub(super) fn config(&self, x: &GpuTensor, dx: bool) -> Result<[u32; 8]> {
-        let shape = x.shape();
-        if !(shape.len() == self.dimensions + 2 || (self.dimensions == 1 && shape.len() == 2))
-            || shape[1] != self.channels
+    pub(super) fn checked_samples(
+        shape: &[usize],
+        numel: usize,
+        dimensions: usize,
+        channels: usize,
+        mode: u32,
+    ) -> Result<usize> {
+        if !(match dimensions {
+            0 => shape.len() >= 2,
+            1 => matches!(shape.len(), 2 | 3),
+            d => shape.len() == d + 2,
+        }) || shape[1] != channels
         {
             return Err(Error::InvalidShape(
                 "batch norm input rank/channels mismatch".into(),
             ));
         }
-        let samples = x.numel() / self.channels;
-        if self.mode != 2 && samples < 2 {
+        let samples = numel / channels;
+        if mode != 2 && samples < 2 {
             return Err(Error::InvalidShape(
                 "batch norm training requires two values per channel".into(),
             ));
         }
+        Ok(samples)
+    }
+
+    pub(super) fn config(&self, x: &GpuTensor, dx: bool) -> Result<[u32; 8]> {
+        let shape = x.shape();
+        let samples =
+            Self::checked_samples(shape, x.numel(), self.dimensions, self.channels, self.mode)?;
         Ok([
             self.channels as u32,
             (samples / shape[0]) as u32,
@@ -117,6 +150,9 @@ impl BatchNorm {
     }
 
     pub(super) fn forward(&self, x: &GpuTensor) -> Result<GpuTensor> {
+        if self.framewise {
+            return self.frame_forward(x);
+        }
         let p = self.config(x, false)?;
         let gpu = &x.gpu;
         let mean = self.history(gpu, 0)?;
@@ -176,6 +212,9 @@ impl BatchNorm {
         grad: &GpuTensor,
         need_input: bool,
     ) -> Result<(Option<GpuTensor>, [GpuTensor; 2])> {
+        if self.framewise {
+            return self.frame_gradients(x, grad, need_input);
+        }
         let p = self.config(x, need_input)?;
         let gpu = &x.gpu;
         let mean = self.history(gpu, 0)?;

@@ -8,7 +8,14 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 from torch import nn
+from torch.nn import functional as F
 from xiyi_graph import export_graph, load_graph
+
+
+class Triangles(nn.Module):
+    def forward(self, x):
+        y = F.pad(x, (1, 2, 0, 1), mode="constant", value=-0.25)
+        return torch.triu(y, diagonal=1) + y.tril()
 
 
 class Branches(torch.nn.Module):
@@ -38,6 +45,91 @@ def classifier():
     )
 
 
+class FunctionalClassifier(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(2, 4, 3, padding=(2, 1), dilation=(2, 1), groups=2)
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.dropout = nn.Dropout(0.2)
+        self.head = nn.Linear(4, 3)
+        self.register_buffer("skip", torch.eye(3))
+
+    def forward(self, x):
+        x = F.conv2d(x, self.conv.weight, self.conv.bias, padding=(2, 1), dilation=(2, 1), groups=2)
+        x = F.max_pool2d(F.relu(x), 2)
+        x = F.avg_pool2d(x, 3, stride=2, padding=1, count_include_pad=False)
+        features = self.dropout(self.pool(x)).flatten(1)
+        other = F.dropout(F.adaptive_avg_pool2d(x, (1, 1)), training=self.training).flatten(1)
+        branch = F.linear(input=other, weight=self.head.weight, bias=self.head.bias)
+        return self.head(features) + F.linear(branch, self.skip)
+
+
+class DynamicWeight(nn.Module):
+    def forward(self, x, weight):
+        return F.linear(x, weight)
+
+
+class ExportedOps(nn.Module):
+    def forward(self, x, y):
+        data = torch.cat((x, y), dim=-1)
+        u = torch.sigmoid(F.gelu(data)) + torch.tanh(F.silu(data))
+        return u.softmax(-1), u.mean(dim=-1), u.sum(dim=1, keepdim=True)
+
+
+def reject_unsupported_programs(path):
+    class BufferMutation(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            self.count.add_(1.)
+            return x.relu()
+
+    class DictionaryOutput(nn.Module):
+        def forward(self, x):
+            return {"result": x.relu()}
+
+    sample = torch.ones(3, 3)
+    export = torch.export.export
+    mutation = export(BufferMutation(), (sample,))
+    cases = (
+        mutation, mutation.run_decompositions(),
+        export(nn.ReLU(inplace=True), (sample.clone(),)),
+        export(nn.ReLU(), (sample,), dynamic_shapes=({0: torch.export.Dim("batch", min=2, max=8)},)),
+        export(nn.ReLU(), (), {"input": sample}),
+        export(DictionaryOutput(), (sample,)),
+        export(nn.GELU(approximate="tanh"), (sample,)),
+        export(nn.Dropout().train(), (sample,)),
+        export(nn.MaxPool2d(2, ceil_mode=True), (torch.ones(1, 2, 5, 5),)),
+        export(DynamicWeight(), (sample, torch.eye(3))),
+    )
+    previous = path.read_bytes()
+    for program in cases:
+        try:
+            export_graph(program, path)
+        except ValueError:
+            assert path.read_bytes() == previous
+        else:
+            raise AssertionError(f"unexpected ExportedProgram conversion: {program.graph}")
+    return len(cases)
+
+
+def check_fx(path):
+    net = FunctionalClassifier().eval()
+    for dtype in (torch.float64, torch.float32):
+        net.to(dtype)
+        traced = torch.fx.symbolic_trace(net)
+        export_graph(traced if dtype == torch.float32 else net, path)
+        loaded = load_graph(path)
+        # One copy of the head is shared between nn.Linear and F.linear.
+        assert len(list(loaded.buffers())) == 5
+        for shape in [(1, 2, 8, 8), (3, 2, 11, 14), (7, 2, 12, 9)]:
+            x = torch.randn(shape, dtype=dtype)
+            torch.testing.assert_close(loaded(x), net(x))
+    return net
+
+
 def invalid_cases():
     for bad in ("unknown 0", "linear 0 absent 3 2 1", "add 1 2", "reshape 0 -1 -1",
                 "max_pool2d 0 2 2 0 1 1 1", "avg_pool2d 0 2 2 1 1 1 1 3"):
@@ -50,6 +142,18 @@ def invalid_cases():
     yield valid + "\nrelu 2\nmax_pool2d 3 2 2 2 2 0 0\n" + valid.replace("0 a", "4 a"), conv
     yield valid + "\n" + valid[:-1] + "2", conv
     yield valid.replace("0 2 3", "1 2 3"), {**conv, "a.bias": torch.ones(4, dtype=torch.float64)}
+    for bad in ("pad 0 constant 0 1", "pad 0 constant 0 -4097 3", "pad 0 reflect 1 1 1",
+                "pad 0 unsupported 0 1 1", "pad 0 constant 0 4096 4096 500 0", "triu 0 2147483648",
+                "tril 0 0 1", "resize 0 nearest 1 4 4", "resize 0 bilinear 0 2", "resize 0 linear 0 0",
+                "resize 0 trilinear 0 500 500 500"):
+        yield bad, {}
+    norm = {"n.weight": torch.ones(2, 3)}
+    yield "layer_norm 0 n 1 1e-5", {**norm, "n.bias": torch.zeros(6)}
+    yield "layer_norm 0 n 0 1e-80", norm
+    yield "group_norm 0 n 1 1e-5", {**norm, "n.bias": torch.zeros(2, 3)}
+    yield "group_norm 0 n 3 1e-5", {"n.weight": torch.ones(4), "n.bias": torch.zeros(4)}
+    yield "rms_norm 0 n 1 1e-5", norm
+    yield "rms_norm 0 n 0 1e-5", {"n.weight": torch.ones(())}
     bn = {"b." + name: torch.ones(4) for name in ("weight", "bias", "running_mean", "running_var")}
     for eps in ("nan", "0", "-0.01", "1e-80", "1e80"):
         yield f"batch_norm2d 0 b 4 {eps}", bn
@@ -118,15 +222,65 @@ def main():
                         save_file({str(i): x for i, x in enumerate(inputs)}, str(data))
                         gpu_cases.append((path, data, key + "_gpu", expected))
 
+        path = Path(temp) / "fx.safetensors"
+        net = check_fx(path)
+        subprocess.run([exe, "validate", path], check=True)
+        for batch in (1, 3, 7):
+            x = torch.arange(128 * batch).reshape(batch, 2, 8, 8).float()
+            x = (x % 47) / 16 - 1
+            expected = net(x)
+            compare("torch_fx_cpu", expected, rust("predict-cnn", batch))
+            if args.gpu_binary:
+                data = Path(temp) / f"fx_{batch}.safetensors"
+                save_file({"0": x}, str(data))
+                gpu_cases.append((path, data, "torch_fx_gpu", expected))
+
+        # torch.export guards are not serialized. Exercise each archive only
+        # with the exact shape and dtype used for its original capture.
+        x = torch.arange(9).reshape(3, 3).float()
+        dense = (x / 4 - 1, 1 - x / 8)
+        images = ((torch.arange(384).reshape(3, 2, 8, 8).float() % 47) / 16 - 1,)
+        for net in (Triangles(), nn.Sequential(nn.ReflectionPad2d(1), nn.ReplicationPad2d(2),
+                                                nn.CircularPad2d(1), nn.ZeroPad2d(1))):
+            path = Path(temp) / "fx_pad.safetensors"
+            export_graph(net.eval(), path)
+            torch.testing.assert_close(load_graph(path)(*images), net(*images))
+        for kind, net, inputs in (("dense", Branches(), dense), ("ops", ExportedOps(), dense),
+                                  ("triangles", Triangles(), images),
+                                  ("resize", nn.Upsample((16, 16), mode="bilinear", align_corners=False), images),
+                                  ("norm", nn.Sequential(nn.GroupNorm(1, 2), nn.LayerNorm([8, 8], bias=False), nn.RMSNorm(8)), images),
+                                  ("cnn", classifier(), images), ("functional", FunctionalClassifier(), images)):
+            path = Path(temp) / f"ep_{kind}.safetensors"
+            program = torch.export.export(net.eval(), inputs)
+            expected = program.module()(*inputs)
+            export_graph(program, path)
+            loaded = load_graph(path)
+            torch.testing.assert_close(loaded(*inputs), expected)
+            if kind == "dense":
+                assert len(list(loaded.buffers())) == 3
+            action = "predict-cnn" if len(inputs) == 1 else "predict"
+            compare(f"torch_export_{kind}_cpu", expected, rust(action, 3))
+            if args.gpu_binary:
+                data = Path(temp) / f"ep_{kind}_inputs.safetensors"
+                save_file({str(i): x for i, x in enumerate(inputs)}, str(data))
+                gpu_cases.append((path, data, f"torch_export_{kind}_gpu", expected))
         if gpu_cases:
             pairs = [p for model, data, _, _ in gpu_cases for p in (model, data)]
             output = subprocess.check_output([args.gpu_binary.resolve(), *pairs], text=True)
             for (_, _, key, expected), line in zip(gpu_cases, output.splitlines(), strict=True):
                 compare(key, expected, json.loads(line))
 
+        path = Path(temp) / "ep_double.safetensors"
+        inputs = tuple(x.double() for x in dense)
+        program = torch.export.export(Branches().double().eval(), inputs)
+        export_graph(program, path)
+        torch.testing.assert_close(load_graph(path)(*inputs), program.module()(*inputs))
+        subprocess.run([exe, "validate", path], check=True)
+        unsupported_programs = reject_unsupported_programs(path)
         for unsupported in (nn.BatchNorm2d(2), nn.BatchNorm2d(2, track_running_stats=False).eval(),
                             nn.Conv2d(1, 2, 3, padding_mode="reflect"), nn.MaxPool2d(2, ceil_mode=True),
-                            nn.AvgPool2d(2, divisor_override=3)):
+                            nn.AvgPool2d(2, divisor_override=3), nn.Dropout(), nn.AdaptiveAvgPool2d(2),
+                            DynamicWeight(), FunctionalClassifier().train()):
             old = path.read_bytes()
             try:
                 export_graph(unsupported, path)
@@ -145,7 +299,8 @@ def main():
                 raise AssertionError(f"Python accepted {bad}")
             rejected = subprocess.run([exe, "validate", path], capture_output=True)
             assert rejected.returncode == 1 and b"Error:" in rejected.stderr, (bad, rejected)
-    print(json.dumps({"max_abs": errors, "batches": [1, 3, 7], "invalid_rejected": len(invalid)}))
+    print(json.dumps({"max_abs": errors, "batches": [1, 3, 7], "invalid_rejected": len(invalid),
+                      "exported_programs_rejected": unsupported_programs}))
 
 
 if __name__ == "__main__":
